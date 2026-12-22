@@ -37,6 +37,9 @@ pub const NATIVE_PROBE_TIMEOUT_NS: u64 = 60_000_000_000u64
 struct NativeMemoFile {
     digest: blood.Hash
     ponce: bool
+    /// `true` after C preprocessor scanning (`np_memo_scan`); `false` for raw digest-only entries
+    /// (raw `.s` sources and `asm_deps`), which `np_memo_prefetch` upgrades by scanning on demand.
+    priv scanned: bool = true
     mutes_dt: bool = false
     sys_hdr: bool = false
     has_dt_macro: bool = false
@@ -73,6 +76,302 @@ pub fn NativeProbeMemo.new() -> NativeProbeMemo {
     NativeProbeMemo { files: Map.new(), dirs: Map.new(), dotdot_deps: Map.new(), resolved: Map.new() }
 }
 
+/// Whether `resolve_asm_deps` streams digests only, tracks lookup keys for on-demand
+/// `.include` scanning (never retaining `.incbin` bytes), or retains single-open `O_NOFOLLOW`
+/// bytes for `--emit=ir` staging.
+@derive(Copy, Eq)
+priv enum AsmDepBytes {
+    DigestOnly
+    IndexOnly
+    RetainAll
+}
+
+/// Whether `normalize_asm_cmp_key` targets the host filesystem or an in-memory virtual disk.
+@derive(Copy, Eq)
+priv enum AsmDiskKind {
+    System
+    Virtual
+}
+
+priv fn native_asm_disk_kind(disk: blood.drive_core.Disk) -> AsmDiskKind {
+    if disk.is_system() { .System } else { .Virtual }
+}
+
+/// Resolved, confined, and hashed `asm_deps` for one assembly source.
+priv struct ResolvedAsmDeps {
+    priv digest: blood.Hash = blood.zero_hash()
+    priv paths: Vec<str> = []
+    priv digests_by_path: Map<str, blood.Hash> = Map.new()
+    priv by_cmp_path: Map<str, str> = Map.new()
+    priv by_cmp_bytes: Map<str, Vec<u8>> = Map.new()
+    priv root_key: str = ""
+}
+
+priv fn normalize_asm_cmp_key(path: str, kind: AsmDiskKind) -> str {
+    match kind {
+        .System => np_cmp_key(np_lexical_abs_preserve_case(path))
+        .Virtual => np_clean_dir_slashes(std.path.normalize_in(.Posix, blood.drive_core.path_to_slashes(path)))
+    }
+}
+
+priv const ASM_STREAM_HASH_CHUNK: u64 = 65_536
+
+/// Stream-hash `path` under `b2.native.file.v1` through a single `O_NOFOLLOW` regular-file open
+/// using a fixed chunk buffer so large `.incbin` blobs are never loaded whole into RAM.
+priv fn stream_hash_regular_asm_file(path: str) -> Option<blood.Hash> needs { std.os.Libc } {
+    let .Some((fd, _, len)) = emit_open_regular_file(path) else { return .None }
+    let raw_fd: i32 = fd.raw
+    defer { std.os.close_quiet(move fd) }
+    if len >= std.sys.MAX_FILE_LEN { return .None }
+    let hasher = std.hash.Blake3.derive_key("b2.native.file.v1")
+    let buf_cap = if len < ASM_STREAM_HASH_CHUNK { len } else { ASM_STREAM_HASH_CHUNK }
+    let chunk = if buf_cap == 0 { std.bytes.Bytes.new() } else { std.bytes.Bytes.with_capacity(buf_cap) }
+    let off: u64 = 0
+    while off < len {
+        chunk.clear()
+        let rem = len - off
+        let step = if rem < ASM_STREAM_HASH_CHUNK { rem } else { ASM_STREAM_HASH_CHUNK }
+        let got = try { chunk.read_at(raw_fd, off, step)? } catch {
+            std.os.Errno { .. } => return .None
+        }
+        if got == 0 || got > step { return .None }
+        hasher.update(chunk.view_of())
+        off += got
+    }
+    .Some(blood.hash_from_bytes(hasher.finish()))
+}
+
+priv fn host_file_is_missing(path: str) -> bool needs { std.os.Libc } {
+    try {
+        provide { std.sys.SystemFs } { let _ = std.sys.Fs.stat(path)?; false }
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound
+    }
+}
+
+priv struct AsmDepConfinement {
+    priv root_key: str
+    priv dep_path: str
+    priv raw_dep: str
+    priv src_path: str
+}
+
+priv fn check_asm_path_confined(
+    mut memo: NativeProbeMemo,
+    check: AsmDepConfinement,
+) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    if check.root_key == "" { return }
+    let .Some(canon_dep) = np_canon_path(mut memo, check.dep_path) else {
+        if host_file_is_missing(check.dep_path) {
+            fail blood.drive_core.IoFailed { path: "missing asm_deps entry `${check.raw_dep}` (for ${check.src_path})", code: std.os.ENOENT }
+        }
+        fail blood.drive_core.IoFailed { path: "refused asm_deps entry `${check.raw_dep}` (for ${check.src_path}): could not resolve path", code: std.os.EPERM }
+    }
+    if !np_path_within(check.root_key, np_cmp_key(canon_dep)) {
+        fail blood.drive_core.IoFailed { path: "refused asm_deps entry `${check.raw_dep}` (for ${check.src_path}): resolves outside package root", code: std.os.EPERM }
+    }
+}
+
+/// Resolve, verify (canonical confinement inside `cwd` checked before reading, plus `O_NOFOLLOW`
+/// regular-file open on host disks), and hash each entry of `asm_deps` under
+/// `b2.native.asm-deps.v1`, recording each file's `b2.native.file.v1` digest into `memo.files`
+/// when absent so `NativeBuildProof` and `BuildFast` watch it too.
+priv fn resolve_asm_deps(
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+    cwd: str,
+    src_path: str,
+    asm_deps: Vec<str>,
+    bytes_mode: AsmDepBytes,
+) -> ResolvedAsmDeps needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let kind = native_asm_disk_kind(disk)
+    let sys = kind is .System
+    let root_key = ""
+    if sys && cwd != "" {
+        let .Some(canon_root) = np_canon_path(mut memo, cwd) else {
+            fail blood.drive_core.IoFailed { path: "refused assembly source `${src_path}`: invalid package root `${cwd}`", code: std.os.EPERM }
+        }
+        let is_dir = np_stat_follow(cwd) is .Some(st) && st.kind is .Dir
+        if !is_dir || np_is_fs_root(canon_root) {
+            fail blood.drive_core.IoFailed { path: "refused assembly source `${src_path}`: invalid package root `${cwd}`", code: std.os.EPERM }
+        }
+        root_key = np_cmp_key(canon_root)
+    }
+    if asm_deps.len() == 0 {
+        return ResolvedAsmDeps { root_key }
+    }
+    let digests_by_path = Map.new<str, blood.Hash>()
+    let paths: Vec<str> = Vec.with_capacity(asm_deps.len())
+    let by_cmp_path = Map.new<str, str>()
+    let by_cmp_bytes = Map.new<str, Vec<u8>>()
+    for raw_dep in asm_deps {
+        if raw_dep == "" || native_source_path_hazard(raw_dep) || np_path_has_dotdot_seg(raw_dep) {
+            fail blood.drive_core.IoFailed { path: "refused asm_deps entry `${raw_dep}` (for ${src_path}): path must stay inside its package", code: std.os.EPERM }
+        }
+        let dep_path = if sys { np_lexical_abs_preserve_case(raw_dep) } else { raw_dep.clone() }
+        if digests_by_path.contains(dep_path) { continue }
+        if sys {
+            check_asm_path_confined(mut memo, AsmDepConfinement { root_key: root_key.clone(), dep_path: dep_path.clone(), raw_dep: raw_dep.clone(), src_path: src_path.clone() })?
+        }
+        let (dig, retained): (blood.Hash, Option<Vec<u8>>) = if sys {
+            match bytes_mode {
+                .RetainAll => match obj_receipt_read_bounded(dep_path, std.sys.MAX_FILE_LEN) {
+                    .Some(bs) => (blood.digest("b2.native.file.v1", bs.view_of()), .Some(bs))
+                    .None => {
+                        if host_file_is_missing(dep_path) {
+                            fail blood.drive_core.IoFailed { path: "missing asm_deps entry `${raw_dep}` (for ${src_path})", code: std.os.ENOENT }
+                        }
+                        fail blood.drive_core.IoFailed { path: "refused asm_deps entry `${raw_dep}` (for ${src_path}): must be a regular non-symlink file inside its package", code: std.os.EPERM }
+                    }
+                }
+                .DigestOnly | .IndexOnly => match stream_hash_regular_asm_file(dep_path) {
+                    .Some(h) => (h, .None)
+                    .None => {
+                        if host_file_is_missing(dep_path) {
+                            fail blood.drive_core.IoFailed { path: "missing asm_deps entry `${raw_dep}` (for ${src_path})", code: std.os.ENOENT }
+                        }
+                        fail blood.drive_core.IoFailed { path: "refused asm_deps entry `${raw_dep}` (for ${src_path}): must be a regular non-symlink file inside its package", code: std.os.EPERM }
+                    }
+                }
+            }
+        } else {
+            let bs = np_disk_read_regular(mut disk, dep_path)?
+            let h = blood.digest("b2.native.file.v1", bs.view_of())
+            let keep: Option<Vec<u8>> = if bytes_mode is .RetainAll { .Some(bs) } else { .None }
+            (h, keep)
+        }
+        let _ = np_memo_put_raw_digest_if_absent(mut memo, dep_path, dig)
+        digests_by_path.insert(dep_path.clone(), dig)
+        paths.push(dep_path.clone())
+        if !(bytes_mode is .DigestOnly) {
+            let ck = normalize_asm_cmp_key(dep_path, kind)
+            by_cmp_path.insert(ck.clone(), dep_path)
+            if retained is .Some(bs) {
+                by_cmp_bytes.insert(ck, bs)
+            }
+        }
+    }
+    paths.sort()
+    let hasher = std.hash.Blake3.derive_key("b2.native.asm-deps.v1")
+    for p in paths {
+        if digests_by_path.get_cloned(p) is .Some(dig) {
+            np_hash_field(mut hasher, p)
+            np_hash_field(mut hasher, dig.hex())
+        }
+    }
+    ResolvedAsmDeps {
+        digest: blood.hash_from_bytes(hasher.finish()),
+        paths,
+        digests_by_path,
+        by_cmp_path,
+        by_cmp_bytes,
+        root_key,
+    }
+}
+
+priv fn is_escaping_asm_ref(p: str) -> bool {
+    p == "" || p.starts_with("/") || p.starts_with("~") || p.contains("\\") || p.contains(":") || np_path_has_dotdot_seg(p)
+}
+
+/// Read a declared `.include` target on demand via `O_NOFOLLOW`, checking its digest still matches
+/// the one recorded by [[resolve_asm_deps]] so `.incbin` blobs are never retained in RAM.
+priv fn read_asm_include_bytes(
+    mut disk: blood.drive_core.Disk,
+    dep_abs: str,
+    asm_deps: ResolvedAsmDeps,
+    mut memo: NativeProbeMemo,
+) -> Vec<u8> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let sys = disk.is_system()
+    if sys {
+        check_asm_path_confined(mut memo, AsmDepConfinement { root_key: asm_deps.root_key.clone(), dep_path: dep_abs.clone(), raw_dep: dep_abs.clone(), src_path: dep_abs.clone() })?
+        let .Some(bs) = obj_receipt_read_bounded(dep_abs, std.sys.MAX_FILE_LEN) else {
+            fail blood.drive_core.IoFailed { path: "refused asm_deps entry `${dep_abs}`: must be a regular non-symlink file inside its package", code: std.os.EPERM }
+        }
+        if asm_deps.digests_by_path.get_cloned(dep_abs) is .Some(want) {
+            if !blood.digest("b2.native.file.v1", bs.view_of()).eq(want) {
+                fail blood.drive_core.IoFailed { path: "asm_deps entry `${dep_abs}` changed while scanning", code: std.os.EAGAIN }
+            }
+        }
+        bs
+    } else {
+        try {
+            np_disk_read_regular(mut disk, dep_abs)?
+        } catch {
+            NotFound => fail blood.drive_core.IoFailed { path: "missing asm_deps entry `${dep_abs}`", code: std.os.ENOENT }
+            err => fail err
+        }
+    }
+}
+
+/// Verify every `.include` and `.incbin` directive reachable from `src_path` (following `.include`
+/// transitively into declared `asm_deps`, reading `.include` files on demand and never reading or
+/// scanning `.incbin` binary blobs) is confined inside `cwd` and explicitly listed in `asm_deps`.
+/// Returns `.Some(token)` naming the first token that requires fail-closed handling so the caller
+/// marks the job uncached (`force: true, uncertain: true`) or reports it in `--emit=ir`.
+priv fn verify_asm_refs(
+    mut disk: blood.drive_core.Disk,
+    src_path: str,
+    initial_bytes: [u8],
+    cwd: str,
+    syntax: AsmSyntax,
+    asm_deps: ResolvedAsmDeps,
+    mut memo: NativeProbeMemo,
+) -> Option<str> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let kind = native_asm_disk_kind(disk)
+    let sys = kind is .System
+    let first_scan = scan_asm_file_refs(initial_bytes, syntax)
+    let computed_tok: Option<str> = if first_scan.has_computed { .Some(first_scan.computed_tok.clone()) } else { .None }
+    let queue_owner: Vec<str> = []
+    let queue_key: Vec<str> = []
+    let visited = Set.new<str>()
+    let check_refs: Vec<(str, AsmRefKind, str)> = [(src_path.clone(), k, r.clone()) for (k, r) in first_scan.refs]
+    let ci: u64 = 0
+    let qi: u64 = 0
+    loop {
+        while ci < check_refs.len() {
+            let (owner, ref_kind, ref_p) = check_refs[ci]
+            ci += 1
+            if is_escaping_asm_ref(ref_p) {
+                fail blood.drive_core.IoFailed { path: "assembly directive .incbin/.include '${ref_p}' must stay inside its package", code: std.os.EPERM }
+            }
+            let cand = if cwd != "" { blood.drive_core.path_join_sep(cwd, ref_p) } else { ref_p.clone() }
+            let cmp_k = normalize_asm_cmp_key(cand, kind)
+            match asm_deps.by_cmp_path.get_cloned(cmp_k) {
+                .Some(dep_abs) => {
+                    if ref_kind is .Include && visited.insert(dep_abs.clone()) {
+                        queue_owner.push(dep_abs)
+                        queue_key.push(cmp_k)
+                    }
+                }
+                .None => {
+                    if sys && asm_deps.root_key != "" {
+                        if np_canon_path(mut memo, cand) is .Some(canon_c) && !np_path_within(asm_deps.root_key, np_cmp_key(canon_c)) {
+                            fail blood.drive_core.IoFailed { path: "assembly directive .incbin/.include '${ref_p}' must stay inside its package", code: std.os.EPERM }
+                        }
+                    }
+                    fail blood.drive_core.IoFailed { path: "assembly source '${owner}' uses .include/.incbin '${ref_p}'; declare it in Link.asm_deps so incremental builds track it", code: std.os.EPERM }
+                }
+            }
+        }
+        if qi >= queue_key.len() { break }
+        let next_owner = queue_owner[qi]
+        let next_key = queue_key[qi]
+        qi += 1
+        let sub = match asm_deps.by_cmp_bytes.get_view(next_key) {
+            .Some(dep_bytes) => scan_asm_file_refs(dep_bytes.view_of(), syntax)
+            .None => {
+                let dep_bytes = read_asm_include_bytes(mut disk, next_owner, asm_deps, mut memo)?
+                scan_asm_file_refs(dep_bytes.view_of(), syntax)
+            }
+        }
+        if sub.has_computed && computed_tok is .None { computed_tok = .Some(sub.computed_tok.clone()) }
+        for (k, r) in sub.refs {
+            check_refs.push((next_owner.clone(), k, r.clone()))
+        }
+    }
+    computed_tok
+}
+
 /// One source whose receipt missed, waiting for its probe.
 priv struct NativePendingProbe {
     priv slot: u64
@@ -82,6 +381,9 @@ priv struct NativePendingProbe {
     priv external: bool = false
     priv pkg: str = ""
     priv confine_root: str = ""
+    priv lang: NativeLang = .C
+    priv cwd: str = ""
+    priv asm_deps: ResolvedAsmDeps = ResolvedAsmDeps {}
 }
 
 /// What one probe settled for its source.
@@ -102,13 +404,8 @@ priv fn np_null_out() -> str {
 
 /// One source's probe: preprocess only, writing the depfile, header-include log, and primary output
 /// per `outs`, with `NATIVE_DATE_TIME_FLAGS` after every package flag and `-I`.
-priv fn np_probe_argv_to(
-    plan: NativePlan,
-    src_path: str,
-    flags: Vec<str>,
-    outs: NativeCcOutputs,
-) -> Vec<str> {
-    native_cc_argv(plan.cc_path, "-E", plan.target_flag, flags, plan.include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, outs)
+priv fn np_probe_argv_to_lang(cc_path: str, plan: NativePlan, lang: NativeLang, src_path: str, flags: Vec<str>, include_dirs: Vec<str>, outs: NativeCcOutputs) -> Vec<str> {
+    native_cc_argv_lang(cc_path, "-E", lang, plan.target_flag, flags, include_dirs, NATIVE_DATE_TIME_FLAGS, src_path, outs)
 }
 
 /// Whether a probe's translation unit reads the clock: Clang reported a date or time macro, or a
@@ -225,6 +522,7 @@ priv fn np_posix_bs_verdict(
     for p in deps.paths {
         if pure_embeds.contains(p) { continue }
         let .Some(f) = memo.files.get_view(p) else { return .RefuseExt }
+        if !f.scanned { return .RefuseExt }
         match f.posix_bs {
             .RefuseExt => return .RefuseExt
             .Force => { force = true }
@@ -238,10 +536,11 @@ priv fn np_posix_bs_verdict(
 }
 
 /// Whether any preprocessed file in `paths`, read into `memo`, silences `-Wdate-time` (`np_mutes_date_time`).
+/// Fails closed if an entry has not been C-scanned yet.
 priv fn np_any_mutes(memo: view NativeProbeMemo, paths: Vec<str>, pure_embeds: Set<str>) -> bool {
     for p in paths {
         if pure_embeds.contains(p) { continue }
-        if memo.files.get_view(p) is .Some(f) && f.mutes_dt { return true }
+        if memo.files.get_view(p) is .Some(f) && (!f.scanned || f.mutes_dt) { return true }
     }
     false
 }
@@ -268,6 +567,7 @@ priv fn np_any_local_sys_mute(
     for p in paths {
         if pure_embeds.contains(p) { continue }
         let .Some(f) = memo.files.get_view(p) else { continue }
+        if !f.scanned { return true }
         if f.sys_hdr { need_sys = true }
         if f.has_dt_macro { need_dt = true }
     }
@@ -321,6 +621,7 @@ priv fn np_read_probe(
     inc_path: str,
     src_path: str,
     flags: Vec<str>,
+    base_cwd: str,
     date_time: bool,
 ) -> Option<NpReadProbe> needs { std.os.Libc } {
     let text = try {
@@ -330,9 +631,9 @@ priv fn np_read_probe(
         blood.drive_core.IoFailed { .. } => return .None
         std.Malformed { .. } => return .None
     }
-    let .Some(deps) = np_parse_depfile_strict_deps(text.clone(), src_path) else { return .None }
+    let .Some(deps) = np_parse_depfile_strict_deps_in(text, src_path, base_cwd) else { return .None }
     let (pure_opt, bs_inc_paths, inc_log): (Option<Set<str>>, Vec<(str, str)>, NpIncLogState) = match np_resolve_inc_log(
-        mut disk, deps, src_path, inc_path, flags, mut memo,
+        mut disk, deps, src_path, inc_path, flags, mut memo, base_cwd,
     ) {
         .Pure { pure_embeds, bs_inc_paths } => (.Some(pure_embeds), bs_inc_paths, .Pure)
         .Modules { bs_inc_paths } => (.None, bs_inc_paths, .Unavailable)
@@ -351,15 +652,156 @@ priv fn np_read_probe(
     .Some(NpReadProbe { text, deps, pure_embeds: pure_opt, hdr, ponce, bs_inc_paths, inc_log })
 }
 
-priv fn np_probe_failed(why: str) -> NativeProbed {
+priv fn np_probe_failed(why: str, lang: NativeLang) -> NativeProbed {
     let wb = std.bytes.of_str(why)
-    NativeProbed { hdr: blood.digest("b2.native.dep-err.v1", wb.view_of()), force: true }
+    NativeProbed { hdr: blood.digest("b2.native.dep-err.v1", wb.view_of()), force: true, uncertain: lang is .AsmCpp }
+}
+
+/// Whether `build_probe_command` writes preprocessed output to a captured file (anchored against
+/// caller cwd when spawning in a non-empty `cwd`) or discards it to the platform null device.
+@derive(Copy, Eq)
+priv enum ProbeOutputMode {
+    Null
+    File
+}
+
+priv fn probe_timeout_ns(base_ns: u64) -> u64 needs { std.os.Libc } {
+    if base_ns != NATIVE_PROBE_TIMEOUT_NS { return base_ns }
+    let parsed: Option<u64> = try std.num.parse_u64(blood.drive_core.env_text("BLOOD_NATIVE_PROBE_TIMEOUT_MS").trim())
+    match parsed {
+        .Some(ms) if ms > 0 && ms <= NATIVE_PROBE_TIMEOUT_NS / 1_000_000 => ms * 1_000_000
+        _ => base_ns
+    }
+}
+
+priv fn build_probe_command(
+    plan: NativePlan,
+    lang: NativeLang,
+    src_path: str,
+    flags: Vec<str>,
+    include_dirs: Vec<str>,
+    outs: NativeCcOutputs,
+    output_mode: ProbeOutputMode,
+    cwd: str,
+    env: Vec<str>,
+    timeout_ns: u64,
+) -> std.sys.Command {
+    let cc_p = native_cc_path_for_cwd(plan.cc_path, cwd)
+    let src_p = if lang is .C { native_abs_for_cwd(src_path, cwd) } else { native_src_for_cwd(src_path, cwd) }
+    let dep_p = native_abs_for_cwd(outs.dep, cwd)
+    let inc_log_p = if outs.inc != "" { native_abs_for_cwd(outs.inc, cwd) } else { "" }
+    let pp_p = match output_mode {
+        .File => native_abs_for_cwd(outs.out, cwd)
+        .Null => outs.out
+    }
+    let inc_p = native_dirs_for_cwd(include_dirs, cwd)
+    let abs_outs = NativeCcOutputs { dep: dep_p, inc: inc_log_p, out: pp_p }
+    let argv = if lang is .AsmCpp && cwd != "" {
+        let flags_p = native_anchor_search_flags(flags)
+        np_probe_argv_to_lang(cc_p, plan, lang, src_p, flags_p, inc_p, abs_outs)
+    } else {
+        np_probe_argv_to_lang(cc_p, plan, lang, src_p, flags, inc_p, abs_outs)
+    }
+    let cmd = native_cc_command_in(argv, env, cwd)
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+/// Output of `preprocess_asm_cpp_with_deps`: preprocessed bytes and the `-MD` depfile text.
+priv struct AsmPreprocessed {
+    priv bytes: Vec<u8>
+    priv dep_text: Option<str>
+}
+
+/// Preprocess one `NativeLang.AsmCpp` source on a system disk using the same bounded
+/// `clang -E -x assembler-with-cpp` probe command as `np_run_probes`.
+priv fn preprocess_asm_cpp_with_deps(
+    mut disk: blood.drive_core.Disk,
+    plan: NativePlan,
+    src_path: str,
+    flags: Vec<str>,
+    cwd: str,
+) -> AsmPreprocessed needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    if native_source_path_hazard(src_path) {
+        fail blood.drive_core.IoFailed { path: "${src_path}: source path starts with `@`", code: std.os.EINVAL }
+    }
+    if native_flags_hazard(flags) is .Some(bad) {
+        fail blood.drive_core.IoFailed { path: "${src_path}: asm_flags `$bad`", code: std.os.EINVAL }
+    }
+    let .Some(dir) = (try blood.drive_core.scratch_work_dir("b2-dep")).ok() else {
+        fail blood.drive_core.IoFailed { path: "b2-dep", code: std.os.EIO }
+    }
+    defer { let _ = (try std.os.remove_all(dir)).ok() }
+    let pp_out = "$dir/pp.i"
+    let dep_out = "$dir/pp.d"
+    let cmd = build_probe_command(plan, .AsmCpp, src_path, flags, plan.include_dirs, NativeCcOutputs { dep: dep_out.clone(), out: pp_out.clone() }, .File, cwd, native_cc_env(), probe_timeout_ns(plan.probe_timeout_ns))
+    let outs: Vec<std.sys.Output> = try { emit_run_batch_leased([cmd], 1)? } catch {
+        std.sys.IoError { .. } => fail blood.drive_core.IoFailed { path: "${src_path}: failed to start `${plan.cc_path}` to preprocess assembly", code: std.os.ENOENT }
+    }
+    let o = outs[0]
+    if o.timed_out {
+        fail blood.drive_core.IoFailed { path: "${src_path}: clang probe timed out", code: std.os.ETIMEDOUT }
+    }
+    let code = blood.drive_core.exit_code(o.status)
+    if code != 0 {
+        let first_err = match (try o.stderr.find("\n")).ok() {
+            .Some(nl) => o.stderr[0..nl].trim().clone()
+            .None => o.stderr.trim().clone()
+        }
+        let detail = if first_err != "" { ": $first_err" } else { "" }
+        fail blood.drive_core.IoFailed { path: "${src_path}: clang -E failed (exit $code)$detail", code: std.os.EIO }
+    }
+    let bytes = try {
+        np_disk_read_regular(mut disk, pp_out)?
+    } catch {
+        NotFound { .. } => fail blood.drive_core.IoFailed { path: "${src_path}: missing preprocessed assembly output", code: std.os.EIO }
+        err => fail err
+    }
+    let dep_text: Option<str> = try {
+        .Some(std.text.from_utf8(np_disk_read_regular(mut disk, dep_out)?)?)
+    } catch {
+        NotFound { .. } => .None
+        blood.drive_core.IoFailed { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    AsmPreprocessed { bytes, dep_text }
+}
+
+priv fn preprocess_asm_cpp(
+    mut disk: blood.drive_core.Disk,
+    plan: NativePlan,
+    src_path: str,
+    flags: Vec<str>,
+    cwd: str,
+) -> Vec<u8> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    preprocess_asm_cpp_with_deps(mut disk, plan, src_path, flags, cwd)?.bytes
+}
+
+/// Apply `native_plan_with_musl_headers` to a single `AsmCpp` source before running `clang -E`.
+priv fn prepare_asm_cpp_plan(
+    move nsrc: NativeSource,
+    cc_path: str,
+    cc: CcIdentity,
+    tflag: str,
+    target: blood.drive_core.Target,
+) -> (NativePlan, Vec<str>) needs { std.os.Libc } fails { NativeFault } {
+    let raw_plan = NativePlan {
+        objs_dir: "",
+        cc_path: cc_path.clone(),
+        cc: cc.clone(),
+        target_flag: tflag.clone(),
+        sources: [nsrc],
+    }
+    let pp_plan = native_plan_with_musl_headers(move raw_plan, target)?
+    let pp_flags = native_anchor_search_flags(pp_plan.sources[0].flags)
+    (pp_plan, pp_flags)
 }
 
 /// Run every miss's probe in one `run_batch` window, each under `plan.probe_timeout_ns`, and settle
 /// each source. A probe past its budget fails the build (it was blocked on a FIFO or a device). A
 /// probe that could not start, failed, or left no strict depfile fails it when `strict_dep`, and is
-/// otherwise compiled fresh (`force`). A date or time macro without `SOURCE_DATE_EPOCH` is
+/// otherwise compiled fresh (`force`, and `uncertain` for `AsmCpp` when scratch-dir creation,
+/// spawning, or depfile parsing falls back). A date or time macro without `SOURCE_DATE_EPOCH` is
 /// compiled fresh every time and never cached. Every other source writes its receipt; one that
 /// could not is `uncertain`. Also answers how many probes ran.
 priv fn np_run_probes(
@@ -371,31 +813,29 @@ priv fn np_run_probes(
 ) -> (Vec<NativeProbed>, u64) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
     let .Some(dir) = (try blood.drive_core.scratch_work_dir("b2-dep")).ok() else {
         if strict_dep { fail blood.drive_core.IoFailed { path: "b2-dep", code: std.os.EIO } }
-        return ([np_probe_failed("tmpdir") for _ in 0..misses.len()], 0)
+        return ([np_probe_failed("tmpdir", m.lang) for m in misses], 0)
     }
     defer { let _ = (try std.os.remove_all(dir)).ok() }
     let env = native_cc_env()
     let cmds: Vec<std.sys.Command> = Vec.with_capacity(misses.len())
-    let timeout_ns = if plan.probe_timeout_ns == NATIVE_PROBE_TIMEOUT_NS {
-        let parsed: Option<u64> = try std.num.parse_u64(blood.drive_core.env_text("BLOOD_NATIVE_PROBE_TIMEOUT_MS").trim())
-        match parsed {
-            .Some(ms) if ms > 0u64 && ms <= NATIVE_PROBE_TIMEOUT_NS / 1_000_000u64 => ms * 1_000_000u64
-            _ => plan.probe_timeout_ns
-        }
-    } else { plan.probe_timeout_ns }
+    let timeout_ns = probe_timeout_ns(plan.probe_timeout_ns)
     let msvc_x86 = np_is_msvc_x86_target(plan)
+    let asm_syntax = assembly_syntax_for_plan(plan)
     for k in 0..misses.len() {
-        let pflags = native_with_external_no_asm(misses[k].flags, misses[k].external)
-        let pp_out = if misses[k].external && msvc_x86 { "$dir/pp-$k.i" } else { np_null_out() }
+        let mk = misses[k]
+        let pflags = native_with_external_no_asm(mk.flags, mk.external)
+        let out_mode: ProbeOutputMode = if (mk.external && msvc_x86) || mk.lang is .AsmCpp { .File } else { .Null }
+        let pp_out = match out_mode {
+            .File => "$dir/pp-$k.i"
+            .Null => np_null_out()
+        }
         let probe_outs = NativeCcOutputs { dep: "$dir/dep-$k.d", inc: "$dir/inc-$k.txt", out: pp_out }
-        let cmd = native_cc_command(np_probe_argv_to(plan, misses[k].src_path, pflags, probe_outs), env)
-        std.sys.timeout(mut cmd, timeout_ns)
-        cmds.push(cmd)
+        cmds.push(build_probe_command(plan, mk.lang, mk.src_path, pflags, plan.include_dirs, probe_outs, out_mode, mk.cwd, env, timeout_ns))
     }
     let outs: Vec<std.sys.Output> = try { emit_run_batch_leased(cmds, native_width())? } catch {
         std.sys.IoError { .. } => {
             if strict_dep { fail blood.drive_core.IoFailed { path: plan.cc_path.clone(), code: std.os.ENOENT } }
-            return ([np_probe_failed("spawn") for _ in 0..misses.len()], 0)
+            return ([np_probe_failed("spawn", m.lang) for m in misses], 0)
         }
     }
     let epoch_unset = provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SOURCE_DATE_EPOCH") } is .None
@@ -418,14 +858,38 @@ priv fn np_run_probes(
             out.push(NativeProbed { hdr: blood.digest("b2.native.dep-err.v1", eb.view_of()), force: true })
             continue
         }
+        // Scan and unlink `$dir/pp-$k.i` for `AsmCpp` right after `exit_code == 0` so a missing or
+        // malformed depfile under `!strict_dep` cannot skip `.include`/`.incbin` verification.
+        let asm_computed = false
+        if m.lang is .AsmCpp {
+            let pp_path = "$dir/pp-$k.i"
+            let pp_bytes = try {
+                np_disk_read_regular(mut disk, pp_path)?
+            } catch {
+                NotFound { .. } => {
+                    std.os.unlink_quiet(pp_path)
+                    fail blood.drive_core.IoFailed { path: "${m.src_path}: missing preprocessed assembly output", code: std.os.EIO }
+                }
+                err => {
+                    std.os.unlink_quiet(pp_path)
+                    fail err
+                }
+            }
+            std.os.unlink_quiet(pp_path)
+            let scan_computed = match asm_syntax {
+                .Some(syn) => verify_asm_refs(mut disk, m.src_path, pp_bytes.view_of(), m.cwd, syn, m.asm_deps, mut memo)? is .Some(_)
+                .None => true
+            }
+            asm_computed = scan_computed || assembly_flags_use_intel_syntax(m.flags)
+        }
         let orig_date_time = np_date_time(o.stderr, m.flags)
-        let .Some(pr) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", "$dir/inc-$k.txt", m.src_path, m.flags, orig_date_time) else {
+        let .Some(pr) = np_read_probe(mut disk, mut memo, "$dir/dep-$k.d", "$dir/inc-$k.txt", m.src_path, m.flags, m.cwd, orig_date_time) else {
             if m.external {
                 let label = np_ext_label(m.pkg)
                 fail blood.drive_core.IoFailed { path: "refused external package `$label` (${m.src_path}): missing or malformed clang depfile", code: std.os.EPERM }
             }
             if strict_dep { fail blood.drive_core.IoFailed { path: m.src_path.clone(), code: std.os.EIO } }
-            out.push(np_probe_failed("bad-dep"))
+            out.push(np_probe_failed("bad-dep", m.lang))
             continue
         }
         let NpReadProbe { text, deps, pure_embeds: pure_opt, hdr, ponce, bs_inc_paths, inc_log } = move pr
@@ -469,7 +933,7 @@ priv fn np_run_probes(
         let local_sys_muted = !orig_date_time && !any_mutes
             && np_any_local_sys_mute(plan, roots, m.flags, deps.paths, deps.dotdots, pure_embeds, mut memo)
         let date_time = orig_date_time || any_mutes || local_sys_muted
-        if date_time && epoch_unset {
+        if (date_time && epoch_unset) || asm_computed {
             out.push(NativeProbed { hdr, date_time, ponce, force: true, uncertain: true, pure_embeds: pure_list })
             continue
         }
@@ -499,7 +963,7 @@ priv fn np_run_probes(
         }
         let saved = false
         if !np_flags_name_has(m.flags) && !np_flags_have_uncacheable_embed_dir(m.flags) {
-            match np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, pure_embeds, mut memo) {
+            match np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, pure_embeds, mut memo, m.cwd) {
                 .Some((dirs, probe_dd)) => {
                     match np_dirs_guard(dirs, mut memo) {
                         .Some(guard) => {
@@ -580,23 +1044,35 @@ priv fn native_jobs_with_proof_snapshot(
     // Receipts land in `objs_dir`: create it before any directory is listed, so its first
     // appearance never changes a watched listing between a probe and the next warm check.
     if sys { let _ = (try std.os.mkdir_all(plan.objs_dir)).ok() }
+    let asm_syntax = assembly_syntax_for_plan(plan)
     let srcs: Vec<str> = Vec.with_capacity(count)
     let src_bytes: Vec<Vec<u8>> = Vec.with_capacity(count)
     let flags_list: Vec<Vec<str>> = Vec.with_capacity(count)
     let dep_caches: Vec<str> = Vec.with_capacity(count)
+    let cwds: Vec<str> = Vec.with_capacity(count)
+    let asm_digs: Vec<blood.Hash> = Vec.with_capacity(count)
+    let asm_dep_lists: Vec<Vec<str>> = Vec.with_capacity(count)
     let settled: Vec<NativeProbed> = Vec.with_capacity(count)
     let misses: Vec<NativePendingProbe> = []
     for idx in 0..count {
         let s = plan.sources[idx]
+        if s.external && !(s.lang is .C) {
+            fail blood.drive_core.IoFailed { path: "refused external package `${np_ext_label(s.pkg)}` (${s.path}): assembly sources are allowed only in local workspace packages", code: std.os.EPERM }
+        }
         let src_path = if sys && !np_path_has_dotdot_seg(s.path) { np_lexical_abs_preserve_case(s.path) } else { s.path.clone() }
         if native_source_path_hazard(src_path) {
             fail blood.drive_core.IoFailed { path: "${src_path}: source path starts with `@`", code: std.os.EINVAL }
         }
-        let own = if sys { native_normalize_search_flags(s.flags) } else { s.flags.clone() }
-        if native_flags_hazard(own) is .Some(bad) {
-            fail blood.drive_core.IoFailed { path: "${src_path}: c_flags `$bad`", code: std.os.EINVAL }
+        let own = if sys {
+            if s.lang is .AsmCpp { native_anchor_search_flags(s.flags) } else { native_normalize_search_flags(s.flags) }
+        } else {
+            s.flags.clone()
         }
-        let flags = native_flags(plan.c_flags, own)
+        if native_flags_hazard(own) is .Some(bad) {
+            let field = if s.lang is .C { "c_flags" } else { "asm_flags" }
+            fail blood.drive_core.IoFailed { path: "${src_path}: $field `$bad`", code: std.os.EINVAL }
+        }
+        let flags = if s.lang is .C { native_flags(plan.c_flags, own) } else { own }
         if s.external {
             flags = native_with_external_no_asm(flags, true)
             if sys {
@@ -606,19 +1082,86 @@ priv fn native_jobs_with_proof_snapshot(
             }
         }
         let bytes = np_disk_read_regular(mut disk, src_path)?
-        let _ = np_memo_put(mut memo, src_path, bytes.view_of())
-        let dep_cache = native_dep_cache_path(plan, src_path, c_drv, flags, bytes.view_of())
-        settled.push(NativeProbed { hdr: empty_hdr })
-        if sys {
-            match np_try_receipt(mut disk, mut memo, plan, s, dep_cache, src_path, np_search_roots(src_path, plan.include_dirs, flags), flags)? {
-                .Some(hit) => { settled[idx] = hit }
-                .None => misses.push(NativePendingProbe { slot: idx, src_path: src_path.clone(), dep_cache: dep_cache.clone(), flags: flags.clone(), external: s.external, pkg: s.pkg.clone(), confine_root: s.confine_root.clone() })
+        match s.lang {
+            .C => {
+                let _ = np_memo_put(mut memo, src_path, bytes.view_of())
+                let dep_cache = native_dep_cache_path(plan, src_path, c_drv, flags, bytes.view_of(), .C, "", blood.zero_hash())
+                settled.push(NativeProbed { hdr: empty_hdr })
+                if sys {
+                    match np_try_receipt(mut disk, mut memo, plan, s, dep_cache, src_path, "", np_search_roots(src_path, plan.include_dirs, flags), flags)? {
+                        .Some(hit) => { settled[idx] = hit }
+                        .None => misses.push(NativePendingProbe { slot: idx, src_path: src_path.clone(), dep_cache: dep_cache.clone(), flags: flags.clone(), external: s.external, pkg: s.pkg.clone(), confine_root: s.confine_root.clone() })
+                    }
+                }
+                dep_caches.push(dep_cache)
+                cwds.push("")
+                asm_digs.push(blood.zero_hash())
+                asm_dep_lists.push([])
+            }
+            .AsmCpp | .AsmRaw => {
+                if native_lang_for_asm_path(s.path) != .Some(s.lang) {
+                    fail blood.drive_core.IoFailed { path: "refused asm_sources entry `${s.path}`: assembly sources must end in `.S` or `.s`", code: std.os.EINVAL }
+                }
+                let raw_cwd = if s.confine_root != "" { s.confine_root.clone() } else { blood.drive_core.path_parent_dir(src_path) }
+                let cwd = if sys {
+                    let chosen = if raw_cwd != "" { raw_cwd } else { "." }
+                    native_abs_for_cwd(chosen, ".")
+                } else {
+                    raw_cwd
+                }
+                let resolved_deps = resolve_asm_deps(mut disk, mut memo, cwd, src_path, s.asm_deps, .IndexOnly)?
+                if sys && resolved_deps.root_key != "" {
+                    let .Some(canon_src) = np_canon_path(mut memo, src_path) else {
+                        fail blood.drive_core.IoFailed { path: "refused assembly source `${src_path}`: could not resolve path", code: std.os.EPERM }
+                    }
+                    if !np_path_within(resolved_deps.root_key, np_cmp_key(canon_src)) {
+                        fail blood.drive_core.IoFailed { path: "refused assembly source `${src_path}`: resolves outside package root", code: std.os.EPERM }
+                    }
+                }
+                let asm_dig = resolved_deps.digest
+                let dep_paths = resolved_deps.paths.clone()
+                let intel_flag = assembly_flags_use_intel_syntax(flags)
+                if s.lang is .AsmRaw {
+                    let _ = np_memo_put_raw_if_absent(mut memo, src_path, bytes.view_of())
+                    let scan_computed = match asm_syntax {
+                        .Some(syn) => verify_asm_refs(mut disk, src_path, bytes.view_of(), cwd, syn, resolved_deps, mut memo)? is .Some(_)
+                        .None => true
+                    }
+                    let has_computed = scan_computed || intel_flag
+                    settled.push(NativeProbed { hdr: empty_hdr, force: has_computed, uncertain: has_computed })
+                    dep_caches.push("")
+                } else {
+                    let _ = np_memo_put(mut memo, src_path, bytes.view_of())
+                    let dep_cache = native_dep_cache_path(plan, src_path, c_drv, flags, bytes.view_of(), .AsmCpp, cwd, asm_dig)
+                    settled.push(NativeProbed { hdr: empty_hdr })
+                    if sys {
+                        let hit_opt: Option<NativeProbed> = if intel_flag {
+                            .None
+                        } else {
+                            np_try_receipt(mut disk, mut memo, plan, s, dep_cache, src_path, cwd, np_search_roots(src_path, plan.include_dirs, flags), flags)?
+                        }
+                        match hit_opt {
+                            .Some(hit) => { settled[idx] = hit }
+                            .None => misses.push(NativePendingProbe { slot: idx, src_path: src_path.clone(), dep_cache: dep_cache.clone(), flags: flags.clone(), external: false, pkg: s.pkg.clone(), confine_root: s.confine_root.clone(), lang: .AsmCpp, cwd: cwd.clone(), asm_deps: resolved_deps })
+                        }
+                    } else {
+                        let scan_computed = match asm_syntax {
+                            .Some(syn) => verify_asm_refs(mut disk, src_path, bytes.view_of(), cwd, syn, resolved_deps, mut memo)? is .Some(_)
+                            .None => true
+                        }
+                        let has_computed = scan_computed || intel_flag
+                        settled[idx] = NativeProbed { hdr: empty_hdr, force: has_computed, uncertain: has_computed }
+                    }
+                    dep_caches.push(dep_cache)
+                }
+                cwds.push(cwd)
+                asm_digs.push(asm_dig)
+                asm_dep_lists.push(dep_paths)
             }
         }
         srcs.push(src_path)
         src_bytes.push(bytes)
         flags_list.push(flags)
-        dep_caches.push(dep_cache)
     }
     let spawned_probes: u64 = 0
     if misses.len() > 0 {
@@ -636,7 +1179,8 @@ priv fn native_jobs_with_proof_snapshot(
     for idx in 0..count {
         let st = settled[idx]
         let key_src = if sys { srcs[idx].clone() } else { "" }
-        let key = native_job_key(plan.cc, plan.target_flag, flags_list[idx], plan.include_dirs, env_inc, key_src, c_drv, src_bytes[idx].view_of(), st.hdr)
+        let s = plan.sources[idx]
+        let key = native_job_key(plan.cc, plan.target_flag, flags_list[idx], plan.include_dirs, env_inc, key_src, c_drv, src_bytes[idx].view_of(), st.hdr, s.lang, cwds[idx], asm_digs[idx])
         jobs.push(NativeJob {
             src: srcs[idx].clone(),
             obj: native_obj_path(plan.objs_dir, key),
@@ -646,10 +1190,13 @@ priv fn native_jobs_with_proof_snapshot(
             force: st.force,
             uncertain: st.uncertain,
             date_time: st.date_time,
-            external: plan.sources[idx].external,
-            pkg: plan.sources[idx].pkg.clone(),
-            confine_root: plan.sources[idx].confine_root.clone(),
+            external: s.external,
+            pkg: s.pkg.clone(),
+            confine_root: s.confine_root.clone(),
             pure_embeds: st.pure_embeds.clone(),
+            lang: s.lang,
+            asm_deps: asm_dep_lists[idx].clone(),
+            cwd: cwds[idx].clone(),
         })
     }
     let snap = NativeProofSnapshot { jobs, spawned_probes }
@@ -717,6 +1264,21 @@ priv fn native_verify_compiled_job_unchanged(
     tmp_inc: str,
 ) -> Option<NpVerifiedDep> needs { std.os.Libc } {
     if !disk.is_system() { return .Some(.Unmodified("")) }
+    if job.lang is .AsmRaw {
+        if job.force { return .Some(.Unmodified("")) }
+        let memo = NativeProbeMemo.new()
+        let (src, empty_hdr, asm_dig) = try {
+            let src = np_disk_read_regular(mut disk, job.src)?
+            let (empty_hdr, _) = np_headers_digest(mut disk, mut memo, [], [], false, Set.new())?
+            let asm_res = resolve_asm_deps(mut disk, mut memo, job.cwd, job.src, job.asm_deps, .DigestOnly)?
+            (src, empty_hdr, asm_res.digest)
+        } catch {
+            NotFound { .. } => return .None
+            blood.drive_core.IoFailed { .. } => return .None
+        }
+        let key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), empty_hdr, .AsmRaw, job.cwd, asm_dig)
+        return if key.eq(job.key) { .Some(.Unmodified("")) } else { .None }
+    }
     let dep_text = try {
         std.text.from_utf8(np_disk_read_regular(mut disk, tmp_dep)?)?
     } catch {
@@ -728,10 +1290,10 @@ priv fn native_verify_compiled_job_unchanged(
         if native_parse_depfile(dep_text).len() == 0 { return .None }
         return .Some(.Unmodified(dep_text))
     }
-    let .Some(deps) = np_parse_depfile_strict_deps(dep_text.clone(), job.src) else { return .None }
+    let .Some(deps) = np_parse_depfile_strict_deps_in(dep_text, job.src, job.cwd) else { return .None }
     let memo = NativeProbeMemo.new()
     let (pure_embeds, bs_inc_paths): (Set<str>, Vec<(str, str)>) = match np_resolve_inc_log(
-        mut disk, deps, job.src, tmp_inc, job.flags, mut memo,
+        mut disk, deps, job.src, tmp_inc, job.flags, mut memo, job.cwd,
     ) {
         .Pure { pure_embeds, bs_inc_paths } => {
             if job.pure_embeds is .None { (Set.new(), bs_inc_paths) } else { (pure_embeds, bs_inc_paths) }
@@ -764,15 +1326,20 @@ priv fn native_verify_compiled_job_unchanged(
     }
     let added = NativeDeps.merge_bs_inc(mut deps, bs_inc_paths)
     let dep_modified = np_append_depfile_entries(mut dep_text, added)
-    let (src, hdr) = try {
+    let (src, hdr, asm_dig) = try {
         let src = np_disk_read_regular(mut disk, job.src)?
         let (hdr, _) = np_headers_digest(mut disk, mut memo, deps.paths, deps.dotdots, job.date_time, pure_embeds)?
-        (src, hdr)
+        let asm_dig = if job.lang is .AsmCpp {
+            resolve_asm_deps(mut disk, mut memo, job.cwd, job.src, job.asm_deps, .DigestOnly)?.digest
+        } else {
+            blood.zero_hash()
+        }
+        (src, hdr, asm_dig)
     } catch {
         NotFound { .. } => return .None
         blood.drive_core.IoFailed { .. } => return .None
     }
-    let key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), hdr)
+    let key = native_job_key(plan.cc, plan.target_flag, job.flags, plan.include_dirs, np_env_inc(), job.src, np_c_driver_id(plan, disk), src.view_of(), hdr, job.lang, job.cwd, asm_dig)
     if !key.eq(job.key) { return .None }
     if dep_modified { .Some(.Modified(dep_text)) } else { .Some(.Unmodified(dep_text)) }
 }
@@ -805,4 +1372,106 @@ priv enum NativeJobsMode {
     EmitBuild
     StrictStats
     ProofSnapshot
+}
+
+priv struct AsmStaticCc {
+    priv cc_path: str
+    priv cc: CcIdentity
+    priv tflag: str
+    priv target: blood.drive_core.Target
+}
+
+/// Whether every assembly source in `spec` is statically verifiable on the host filesystem for
+/// `target` (no `.macro`, `.irp`, `.irpc`, `.rept`, `.rep`, `.altmacro`, `.intel_syntax`,
+/// `-masm=intel`, unrecognized target triple, non-literal or undeclared `.include`/`.incbin`,
+/// or `#embed`/`__has_embed` in `.S` inputs). Used by K2 test verdict and whole-run replay
+/// caching to skip caching any assembly graph that cannot be proven statically.
+pub fn native_asm_static_check(spec: NativeLinkSpec, target: str) -> bool needs { std.os.Libc } {
+    if native_spec_asm_refusal(spec) is .Some(_) { return false }
+    let eff_target = if target != "" { target.clone() } else { blood.drive_core.host_target_triple() }
+    let .Some(asm_syntax) = assembly_syntax_for_triple(eff_target) else { return false }
+    if assembly_flags_use_intel_syntax(spec.asm_flags) { return false }
+    for u in spec.units {
+        if u.asm_sources.len() > 0 && assembly_flags_use_intel_syntax(u.asm_flags) { return false }
+    }
+    let all_sources: Vec<str> = []
+    let seen = Set.new<str>()
+    for p in spec.asm_sources {
+        let key = normalize_asm_dedup_key(p)
+        if seen.insert(move key) { all_sources.push(p.clone()) }
+    }
+    for u in spec.units {
+        for p in u.asm_sources {
+            let key = normalize_asm_dedup_key(p)
+            if seen.insert(move key) { all_sources.push(p.clone()) }
+        }
+    }
+    if all_sources.len() == 0 { return true }
+    let by_asm = native_unit_index_by_asm_source(spec.units)
+    let disk = blood.drive_core.system_disk()
+    let memo = NativeProbeMemo.new()
+    let cc_cache: Option<AsmStaticCc> = .None
+    for src in all_sources {
+        let .Some(lang) = native_lang_for_asm_path(src) else { return false }
+        if native_source_path_hazard(src) { return false }
+        let (confine_root, asm_deps) = match by_asm.get_cloned(src) {
+            .Some(ui) => (spec.units[ui].root.clone(), spec.units[ui].asm_deps.clone())
+            .None => ("", spec.asm_deps.clone())
+        }
+        let src_path = if !np_path_has_dotdot_seg(src) { np_lexical_abs_preserve_case(src) } else { src.clone() }
+        let raw_cwd = if confine_root != "" { confine_root } else { blood.drive_core.path_parent_dir(src_path) }
+        let chosen = if raw_cwd != "" { raw_cwd } else { "." }
+        let cwd = native_abs_for_cwd(chosen, ".")
+        let .Some(resolved) = (try resolve_asm_deps(mut disk, mut memo, cwd, src_path, asm_deps, .IndexOnly)).ok() else { return false }
+        if resolved.root_key != "" {
+            let .Some(canon_src) = np_canon_path(mut memo, src_path) else { return false }
+            if !np_path_within(resolved.root_key, np_cmp_key(canon_src)) { return false }
+        }
+        match lang {
+            .AsmRaw => {
+                let .Some(bytes) = obj_receipt_read_bounded(src_path, std.sys.MAX_FILE_LEN) else { return false }
+                let .Some(tok) = (try verify_asm_refs(mut disk, src_path, bytes.view_of(), cwd, asm_syntax, resolved, mut memo)).ok() else { return false }
+                if tok is .Some(_) { return false }
+            }
+            .AsmCpp => {
+                let info = match cc_cache {
+                    .Some(existing) => existing
+                    .None => {
+                        let .Some(pt) = cc_target_resolved(eff_target) else { return false }
+                        let cc_path = blood.drive_core.cc_resolve_for_target(blood.drive_core.cc_program(), pt)
+                        let .Some(dinfo) = (try emit_cc_digest_portable(cc_path, pt.triple(), .Test)).ok() else { return false }
+                        let cc = cc_identity_for_target(cc_identity_from_digest(dinfo), pt)
+                        let tflag = emit_ir_target_flag(eff_target, cc)
+                        let built = AsmStaticCc { cc_path, cc, tflag, target: pt }
+                        cc_cache = .Some(built.clone())
+                        built
+                    }
+                }
+                let nsrc = native_asm_source_for(spec, src, info.cc, info.tflag, .Default, by_asm)
+                if assembly_flags_use_intel_syntax(nsrc.flags) { return false }
+                let .Some((pp_plan, pp_flags)) = (try prepare_asm_cpp_plan(move nsrc, info.cc_path, info.cc, info.tflag, info.target)).ok() else { return false }
+                let .Some(pp) = (try preprocess_asm_cpp_with_deps(mut disk, pp_plan, src_path, pp_flags, cwd)).ok() else { return false }
+                let .Some(dep_text) = pp.dep_text else { return false }
+                let .Some(deps) = np_parse_depfile_strict_deps_in(dep_text, src_path, cwd) else { return false }
+                for dep_p in deps.paths {
+                    let needs_scan = match memo.files.get_view(dep_p) {
+                        .Some(f) => !f.scanned
+                        .None => true
+                    }
+                    if needs_scan {
+                        let .Some(raw_bs) = (try np_disk_read_regular(mut disk, dep_p)).ok() else { return false }
+                        let _ = np_memo_put(mut memo, dep_p, raw_bs.view_of())
+                    }
+                    let .Some(f) = memo.files.get_view(dep_p) else { return false }
+                    if f.has_quoted_embed || f.has_nonlit_embed || f.has_dd_embed || f.scan_overflow {
+                        return false
+                    }
+                }
+                let .Some(tok) = (try verify_asm_refs(mut disk, src_path, pp.bytes.view_of(), cwd, asm_syntax, resolved, mut memo)).ok() else { return false }
+                if tok is .Some(_) { return false }
+            }
+            .C => return false
+        }
+    }
+    true
 }

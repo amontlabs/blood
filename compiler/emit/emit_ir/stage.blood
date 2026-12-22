@@ -361,6 +361,55 @@ priv fn emit_ir_intern_root(dir: str, mut inc_roots: Vec<str>, mut by_path: Map<
     id
 }
 
+/// Which manifest flag field (`c_flags` or `asm_flags`) is being validated for `--emit=ir`.
+@derive(Copy, Eq)
+priv enum NativeFlagField {
+    C
+    Asm
+}
+
+priv fn NativeFlagField.label(field: NativeFlagField) -> str {
+    match field {
+        .C => "c_flags"
+        .Asm => "asm_flags"
+    }
+}
+
+priv fn emit_ir_retag_flag_fault(field: NativeFlagField, move item: str, move reason: str) -> EmitFault {
+    if field is .Asm && item == "c_flags" {
+        let lbl = field.label()
+        .BodyGap { item: lbl.clone(), reason: std.text.replace(reason, "native c_flags entry", "native $lbl entry") }
+    } else {
+        .BodyGap { item, reason }
+    }
+}
+
+priv fn emit_ir_check_native_flags_for(field: NativeFlagField, flags: Vec<str>) fails { EmitFault } {
+    try {
+        emit_ir_check_native_cflags(flags)?
+    } catch {
+        EmitFault.BodyGap { item, reason } => fail emit_ir_retag_flag_fault(field, move item, move reason)
+        err => fail err
+    }
+}
+
+priv fn emit_ir_rewrite_flags_for(
+    field: NativeFlagField,
+    raw: Vec<str>,
+    include_dirs: Vec<str>,
+    local_roots: Vec<str>,
+    is_system_disk: bool,
+    mut inc_roots: Vec<str>,
+    mut by_path: Map<str, u64>,
+) -> (Vec<str>, Vec<u64>) needs { std.os.Libc } fails { EmitFault } {
+    try {
+        emit_ir_rewrite_flags(raw, include_dirs, local_roots, is_system_disk, mut inc_roots, mut by_path)?
+    } catch {
+        EmitFault.BodyGap { item, reason } => fail emit_ir_retag_flag_fault(field, move item, move reason)
+        err => fail err
+    }
+}
+
 /// Refuse `@file` response flags, dangling trailing two-argument Clang flags, empty flags, and
 /// whitespace or control characters before they can swallow appended flags or split/inject lines
 /// in `MANIFEST.txt`, `bootstrap.sh`, or `bootstrap.ps1`.

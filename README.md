@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Ravine fork (`amontlabs/blood`):** This `ravine` branch tracks upstream `v0.0.22` plus a small set of `pkg/ui` fixes prepared for upstream contribution. See [`RAVINE.md`](RAVINE.md) for the change ledger and [`UPSTREAMING.md`](UPSTREAMING.md) for PR rules.
+
 <div align="center">
 
 <img src="docs/assets/blood.svg" alt="Blood" width="320">

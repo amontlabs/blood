@@ -47,3 +47,13 @@ Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; a
 - **Zero `unsafe`:** none in `.blood`; clone heap owners explicitly with `.clone()` (no `/// hand:` boilerplate stamps; log systemic gaps as GitHub `pain` issues).
 - **Outside judges & drift:** verify LLVM emitter changes with real `clang` / `wasm-ld`, parser changes on the full repo, and runtime/allocator changes under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. Run `compiler/drive/skill_drift_tests.blood` and `skills/blood/check-examples` when changing a verb, diagnostic code, or taught form.
 - **Ledgers & grep safety:** file a GitHub `pain` issue before working around Blood friction or duplication; note deletion triggers inline with `compat: expires: YYYY-MM-DD (#N)` (and a `debt` issue) when adding temporary migration glue. Never run unignored `grep -r` from repo root without excluding `target/` (prefer `rg` or name `std/ compiler/ pkg/ apps/`).
+
+## Ravine fork rules
+
+Applies only to `amontlabs/blood` on `ravine`. Before cutting a `pr/*` branch, read [which files stay on `ravine`](UPSTREAMING.md#files-that-stay-on-ravine).
+
+- Fast-forward `production` and `dev` from `upstream` only; never commit fork work there.
+- Rebase `ravine` linearly onto upstream release tags (for example, `v0.0.22`); never merge `upstream` into `ravine`.
+- Cut every `pr/<topic>` branch from `upstream/dev` with one coherent change per branch; follow [`UPSTREAMING.md`](UPSTREAMING.md).
+- Update [`RAVINE.md`](RAVINE.md) in its own commit on `ravine` so code commits cherry-pick cleanly to `pr/*`.
+- Run `sh tools/kaizen-check --strict`, `blood check pkg/ui/ pkg/ui/app/`, `blood lint pkg/ui/ pkg/ui/app/`, and affected tests (including `mac_smoke_tests.blood` on macOS changes) before tagging `ravine-v<upstream>-r<N>`.

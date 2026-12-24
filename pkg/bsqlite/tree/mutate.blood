@@ -180,7 +180,7 @@ priv fn tr_append_now_in_place(mut p: Pager, mut edge: RightEdge, id: i64, paylo
     let ilen = image.len()
     let have_full = ilen >= usable
     if usable < 35 || usable > MAX_PAGE_SIZE || edge.count > 32768 || total == 0 || total > usable - 35 || (!have_full && ilen != 8) { fail .Corrupt }
-    let cell_len = varint_len(total) + varint_len(id.to_u64()) + total
+    let cell_len = cell_src_len(.Leaf(id), payload)
     let nbyte = std.num.max(4, cell_len)
     let gap = 8 + 2 * edge.count.to_u64()
     let (raw_top, fb_head, frags) = {

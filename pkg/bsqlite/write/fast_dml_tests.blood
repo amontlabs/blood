@@ -7550,8 +7550,9 @@ test "fast_append_ints shape edge cases, fa_put_int_buf tail, slab_append_leaf_s
     slab.push_bytes(zeros[0..512])
     let payload = b"\x02\x08"
     assert (try slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 3, 3)) is .Err(.Corrupt)
+    assert slab.view_of() == zeros[0..512]
     assert (try slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 5, 4)) is .Err(.Corrupt)
-    assert std.bytes.load_u32_be(slab.view_of(), 3) == 0
+    assert slab.view_of() == zeros[0..512]
     slab_append_leaf_sized(mut slab, 0, 0, 512, 508, 8, 1, 1, payload, 4, 4)?
     assert std.bytes.load_u16_be(slab.view_of(), 3) == 1
     assert std.bytes.load_u16_be(slab.view_of(), 5) == 508
@@ -7618,29 +7619,23 @@ test "fast_append_ints shape edge cases, fa_put_int_buf tail, slab_append_leaf_s
         checked_finish(move st_hi, mut db)?
         if hi_run is .Err(e) { fail e }
         assert connection_int(mut db, "SELECT b FROM tp WHERE a = 11")? == 22
-        let st_lit = db.prepare("INSERT INTO tp VALUES(?1, 7)")?
-        let lit_none = match st_lit.plan.fast { .Some(.Insert(fi)) => fi.int_shape is .None, _ => false }
-        checked_finish(move st_lit, mut db)?
-        assert lit_none
-        let st_txt = db.prepare("INSERT INTO tt VALUES(?1, ?2)")?
-        let txt_none = match st_txt.plan.fast { .Some(.Insert(fi)) => fi.int_shape is .None, _ => false }
-        checked_finish(move st_txt, mut db)?
-        assert txt_none
-        let st_real = db.prepare("INSERT INTO tr VALUES(?1, ?2)")?
-        let real_none = match st_real.plan.fast { .Some(.Insert(fi)) => fi.int_shape is .None, _ => false }
-        checked_finish(move st_real, mut db)?
-        assert real_none
-        let st_strict = db.prepare("INSERT INTO ts VALUES(?1, ?2)")?
-        let strict_none = match st_strict.plan.fast { .Some(.Insert(fi)) => fi.int_shape is .None, _ => false }
-        checked_finish(move st_strict, mut db)?
-        assert strict_none
-        let st_9 = db.prepare("INSERT INTO t9 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?
-        let nine_none = match st_9.plan.fast { .Some(.Insert(fi)) => fi.int_shape is .None, _ => false }
-        checked_finish(move st_9, mut db)?
-        assert nine_none
+        let no_shape_sql = [
+            "INSERT INTO tp VALUES(?1, 7)",
+            "INSERT INTO tt VALUES(?1, ?2)",
+            "INSERT INTO tr VALUES(?1, ?2)",
+            "INSERT INTO ts VALUES(?1, ?2)",
+            "INSERT INTO t9 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        ]
+        for sql in no_shape_sql {
+            let st = db.prepare(sql)?
+            let is_none = st.plan.fast is .Some(.Insert(fi)) && fi.int_shape is .None
+            checked_finish(move st, mut db)?
+            assert is_none
+        }
 
-        // 4. WAL autocommit advances schema_epoch via ss_restamp while keeping Statement.plan.stamp
-        // valid; subsequent DDL bumps the stamp, rebinds the statement, and populates the new index.
+        // 4. WAL publication advances schema_epoch and ss_restamp updates the catalog
+        // to match while keeping Statement.plan.stamp valid; subsequent DDL bumps the
+        // stamp, rebinds the statement, and populates the new index.
         let st_wal = db.prepare("INSERT INTO ta VALUES(?1, ?2)")?
         let wal_run = try {
             let .Some(.Insert(fi)) = st_wal.plan.fast else { fail Error.Corrupt }
@@ -7651,6 +7646,7 @@ test "fast_append_ints shape edge cases, fa_put_int_buf tail, slab_append_leaf_s
                 st_wal.bind(1, .Int(id))?
                 st_wal.bind(2, .Int(id * 10))?
                 assert st_wal.step(mut db)? == .Done
+                assert catalog_current(db.session)
                 st_wal.reset(mut db)?
             }
             assert db.session.pager.schema_epoch.raw != epoch0.raw

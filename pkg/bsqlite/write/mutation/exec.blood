@@ -449,7 +449,9 @@ priv fn fast_table(cat: Catalog, table: TableId, width: u64) -> bool {
         rules.secondaries.len() == 0 && rules.checks.len() == 0 && cat.trees[rules.primary.raw].kind is .Rowids
 }
 
-/// Decide once per prepared plan; the runtime repeats the cheap table test.
+/// Decide once per prepared plan. `Statement.plan.stamp` (`schema_stamp`) owns
+/// validity for the returned plan (including `int_shape`); `fast_append_general`
+/// also repeats `fast_table` before coercion.
 priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
     let .Insert(ins) = prog.body else { return .None }
     let .Table(table) = ins.target else { return .None }

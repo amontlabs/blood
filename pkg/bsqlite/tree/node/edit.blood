@@ -1074,8 +1074,7 @@ priv fn slab_append_leaf_sized(mut b: std.bytes.Bytes, base: u64, low: u64, usab
 @inline(always)
 priv fn slab_append_leaf(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
                     at: u64, gap: u64, count: u64, rowid: i64, payload: [u8]) fails { Error } {
-    let total = payload.len()
-    let cell_len = varint_len(total) + varint_len(rowid.to_u64()) + total
+    let cell_len = cell_src_len(.Leaf(rowid), payload)
     let nbyte = std.num.max(4, cell_len)
     slab_append_leaf_sized(mut b, base, low, usable, at, gap, count, rowid, payload, cell_len, nbyte)?
 }

@@ -889,7 +889,10 @@ test "link pre-admission: compact_memo keeps lifted Binding and Present Output h
             blood_core.Read { selector: .Input(bind_key), seen: .Present(sig_digest) },
             blood_core.Read { selector: .Output(sig_key), seen: .Present(sig_digest) },
             blood_core.Read { selector: .Output(absent_key), seen: .Absent },
-            blood_core.Read { selector: .Output(cert_calls_key), seen: .Present(cert_calls_digest) },
+            blood_core.Read {
+                selector: .Output(cert_calls_key),
+                seen: .Present(cert_calls_digest),
+            },
             blood_core.Read {
                 selector: .Output(plain_calls_key),
                 seen: .Present(plain_calls_digest),
@@ -900,7 +903,7 @@ test "link pre-admission: compact_memo keeps lifted Binding and Present Output h
         let obs = ObsTables { on: true, lib: true, selection: true }
         assert !obs_pre(obs, link, reads.view_of()).on
 
-        let entry = gt_entry(request.domains, link, reads.clone())?
+        let entry = gt_entry(request.domains, link, move reads)?
         let (memo, sorted) = compact_memo(mut cache, mut obs, entry, [], ObsPre {})?
         assert cache.stats.work.high_reads == 5
         assert memo.reads.len() == 5 && !sorted

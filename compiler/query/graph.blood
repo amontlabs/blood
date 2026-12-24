@@ -1303,7 +1303,7 @@ priv fn compact_memo(mut cache: Cache, mut obs: ObsTables, entry: blood_core.Cac
                 high += 1
                 let keep = keep_link_hints && match read.selector {
                     .Input(key) => key.kind is .Binding
-                    .Output(_) => read.seen is .Present(_)
+                    .Output => read.seen is .Present
                 }
                 if !keep { continue }
                 id = observe_read(mut cache.ordinals, probe.product, read, mut last, false)?

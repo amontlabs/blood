@@ -465,7 +465,6 @@ pub layer http.SseHub.Memory(config: SseHubConfig): SseHub needs { std.sys.Rando
     let state: std.sync.Mutex<SseHubState> = sse_hub_mutex_random(config)?
     defer sse_hub_close(move state)
 
-    @inline fn is_active() -> bool { true }
     fn subscribe(conn: ConnId, topic: str) -> bool { sse_hub_subscribe(state, conn, topic) }
     fn unsubscribe(conn: ConnId, topic: str) { sse_hub_unsubscribe(state, conn, topic) }
     fn unsubscribe_all(conn: ConnId) { sse_hub_unsubscribe_all(state, conn) }
@@ -484,7 +483,6 @@ pub layer http.SseHub.MemoryWithKey(key: std.crypto.SipKey, config: SseHubConfig
     let state: std.sync.Mutex<SseHubState> = sse_hub_mutex_with_key(key, config)
     defer sse_hub_close(move state)
 
-    @inline fn is_active() -> bool { true }
     fn subscribe(conn: ConnId, topic: str) -> bool { sse_hub_subscribe(state, conn, topic) }
     fn unsubscribe(conn: ConnId, topic: str) { sse_hub_unsubscribe(state, conn, topic) }
     fn unsubscribe_all(conn: ConnId) { sse_hub_unsubscribe_all(state, conn) }

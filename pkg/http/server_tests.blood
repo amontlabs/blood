@@ -910,8 +910,6 @@ test "BoundServer rejects foreign WorkerLane without releasing it and rolls back
     }
 }
 
-// SseHub wake from a forked task wakes idle BoundServer and serve_exchange_on.
-
 priv shareable service SseWakeSlot {
     fn record(id: ConnId)
     fn get() -> Option<ConnId>
@@ -931,14 +929,14 @@ priv layer SseWakeSlot.Memory: SseWakeSlot {
     }
 }
 
-priv layer SseWakeEx: Exchange needs { SseHub, SseWakeSlot } {
+priv layer SseWakeExchange: Exchange needs { SseHub, SseWakeSlot } {
     fn routes(mut b: RouterBuilder) fails { RouteConflict } {
         b.add_stream(.Get, "/events", 1)?
     }
     fn handle(meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
         let _ = SseHub.subscribe(meta.conn_id, "events")
         SseWakeSlot.record(meta.conn_id)
-        Outcome.Sse {
+        .Sse {
             head: ResponseHead.sse(),
             config: SseConfig { heartbeat_ms: 60_000 },
             flight: FlightId.new(1),
@@ -1022,7 +1020,6 @@ test "SseHub.publish and push_to from a forked task wake idle BoundServer and se
         WorkerLane.None,
         PipeLane.None,
     } {
-        // Part 1: BoundServer.run.
         let (srv, handle) = BoundServer.bind(ServerConfig { drain_ms: 200 })?
         defer handle.release()
         let port = srv.port()
@@ -1034,7 +1031,7 @@ test "SseHub.publish and push_to from a forked task wake idle BoundServer and se
                 h_cli.shutdown()
                 res
             }
-            let s_ok: bool = provide { SseWakeEx, Ticker.None } {
+            let s_ok: bool = provide { SseWakeExchange, Ticker.None } {
                 let r: Option<()> = try srv.run()
                 r is .Some
             }
@@ -1049,7 +1046,6 @@ test "SseHub.publish and push_to from a forked task wake idle BoundServer and se
         assert SseHub.claim_reactor(999, OffloadWake.none())
         SseHub.release_reactor(999)
 
-        // Part 2: serve_exchange_on.
         SseWakeSlot.clear()
         let listener = listen(0)?
         defer std.sys.Net.close_quiet(move listener)
@@ -1061,7 +1057,7 @@ test "SseHub.publish and push_to from a forked task wake idle BoundServer and se
                 std.tasks.CancelToken.cancel(tok)
                 res
             }
-            let s_ok: bool = provide { SseWakeEx, Ticker.None } {
+            let s_ok: bool = provide { SseWakeExchange, Ticker.None } {
                 let r: Option<()> = try serve_exchange_on(listener, ServeOptions { drain_ms: 200 })
                 r is .Some
             }

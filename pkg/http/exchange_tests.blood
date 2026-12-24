@@ -753,7 +753,7 @@ test "SseHub enforces max_topics, max_topics_per_conn, idempotency, unsubscribe 
     }
 }
 
-priv fn ex_poll_woke(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn poll_woke(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
     let _ = std.sys.Poll.wait(mut p, mut evs, .Some(0))?
     assert evs.len() <= 1
@@ -775,7 +775,7 @@ test "SseHub.Memory wakes owning reactor on publish, push_to, and pending attach
             assert SseHub.claim_reactor(1, OffloadWake.from_waker(p1.waker(std.sys.WAKE_TOKEN)?))
             assert SseHub.publish("room", SseFrame.data("nobody")) == 0
             assert !SseHub.push_to(c1, SseFrame.data("nobody"))
-            assert !ex_poll_woke(mut p1)?
+            assert !poll_woke(mut p1)?
         }
 
         let key = std.crypto.SipKey.from_bytes([9; 16])
@@ -783,63 +783,61 @@ test "SseHub.Memory wakes owning reactor on publish, push_to, and pending attach
             assert SseHub.is_active()
             // reactor_id 0 is rejected and releases the wake handle without waking p1.
             assert !SseHub.claim_reactor(0, OffloadWake.from_waker(p1.waker(std.sys.WAKE_TOKEN)?))
-            assert !ex_poll_woke(mut p1)?
-            // Claiming 10 with p1's waker succeeds without a wake while the hub is empty.
+            assert !poll_woke(mut p1)?
             assert SseHub.claim_reactor(10, OffloadWake.from_waker(p1.waker(std.sys.WAKE_TOKEN)?))
-            assert !ex_poll_woke(mut p1)?
+            assert !poll_woke(mut p1)?
             assert SseHub.publish("room", SseFrame.data("nobody")) == 0
-            assert !ex_poll_woke(mut p1)?
+            assert !poll_woke(mut p1)?
             assert SseHub.subscribe(c1, "room")
             // Re-claiming as the owner with none keeps p1's waker; a foreign claim/release is rejected.
             assert SseHub.claim_reactor(10, OffloadWake.none())
             assert !SseHub.claim_reactor(20, OffloadWake.from_waker(p2.waker(std.sys.WAKE_TOKEN)?))
             SseHub.release_reactor(20)
             assert SseHub.publish("room", SseFrame.data("one")) == 1
-            assert ex_poll_woke(mut p1)?
-            assert !ex_poll_woke(mut p2)?
+            assert poll_woke(mut p1)?
+            assert !poll_woke(mut p2)?
             // Pending queue cap 1 is full: overflow publish/push_to do not wake.
             assert SseHub.publish("room", SseFrame.data("drop")) == 0
-            assert !ex_poll_woke(mut p1)?
+            assert !poll_woke(mut p1)?
             assert !SseHub.push_to(c1, SseFrame.data("drop2"))
-            assert !ex_poll_woke(mut p1)?
+            assert !poll_woke(mut p1)?
             assert SseHub.drain_pending().len() == 1
             assert SseHub.push_to(c1, SseFrame.data("two"))
-            assert ex_poll_woke(mut p1)?
-            assert !ex_poll_woke(mut p2)?
+            assert poll_woke(mut p1)?
+            assert !poll_woke(mut p2)?
             // Same-owner replacement with p2's waker signals p2 immediately for pending "two".
             assert SseHub.claim_reactor(10, OffloadWake.from_waker(p2.waker(std.sys.WAKE_TOKEN)?))
-            assert ex_poll_woke(mut p2)?
-            assert !ex_poll_woke(mut p1)?
+            assert poll_woke(mut p2)?
+            assert !poll_woke(mut p1)?
             assert SseHub.push_to(c2, SseFrame.data("three"))
-            assert ex_poll_woke(mut p2)?
-            assert !ex_poll_woke(mut p1)?
+            assert poll_woke(mut p2)?
+            assert !poll_woke(mut p1)?
             SseHub.release_reactor(10)
             assert SseHub.drain_pending().len() == 2
             assert SseHub.push_to(c1, SseFrame.data("four"))
-            assert !ex_poll_woke(mut p1)?
-            assert !ex_poll_woke(mut p2)?
+            assert !poll_woke(mut p1)?
+            assert !poll_woke(mut p2)?
             // Claiming 20 with none succeeds without wake; upgrading with p2's waker wakes for "four".
             assert SseHub.claim_reactor(20, OffloadWake.none())
-            assert !ex_poll_woke(mut p2)?
+            assert !poll_woke(mut p2)?
             assert SseHub.claim_reactor(20, OffloadWake.from_waker(p2.waker(std.sys.WAKE_TOKEN)?))
-            assert ex_poll_woke(mut p2)?
-            assert !ex_poll_woke(mut p1)?
-            // Claiming 25 with p1's waker while "four" is pending wakes immediately.
+            assert poll_woke(mut p2)?
+            assert !poll_woke(mut p1)?
             SseHub.release_reactor(20)
             assert SseHub.claim_reactor(25, OffloadWake.from_waker(p1.waker(std.sys.WAKE_TOKEN)?))
-            assert ex_poll_woke(mut p1)?
+            assert poll_woke(mut p1)?
             // No live pending deliveries left after unsubscribe_all: claiming 30 with p1 stays quiet.
             SseHub.unsubscribe_all(c1)
             SseHub.release_reactor(25)
             assert SseHub.claim_reactor(30, OffloadWake.from_waker(p1.waker(std.sys.WAKE_TOKEN)?))
-            assert !ex_poll_woke(mut p1)?
+            assert !poll_woke(mut p1)?
         }
 
         provide { std.sys.Random.Fixed, SseHub.Memory(SseHubConfig { max_pending_per_conn: 2 }) } {
             assert SseHub.is_active()
             assert SseHub.claim_reactor(40, OffloadWake.from_waker(p1.waker(std.sys.WAKE_TOKEN)?))
             assert SseHub.push_to(c1, SseFrame.data("mem"))
-            assert ex_poll_woke(mut p1)?
+            assert poll_woke(mut p1)?
         }
     }
 }

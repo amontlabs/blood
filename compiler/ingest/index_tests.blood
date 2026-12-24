@@ -1,4 +1,4 @@
-/// Unit tests for Ingest v2 R1 (`src/ingest/{types,index}.blood`):
+/// Unit tests for `compiler/ingest/{types,index}.blood`:
 /// `BindKey` (including `Impl`), `NameIndex` + `IndexDiff` delta ordering, privacy rules,
 /// twin-layout distinct-lineage guarantee, and store-name -> `BindKey` conversion.
 namespace blood.ingest;

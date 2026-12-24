@@ -437,3 +437,196 @@ test "pat view binds: CFG emits deterministic Lend of VariantField" {
     assert ib.cfg.closures.rows.len() == 1
     assert !pv_has_variant_lend(ib.cfg.closures.rows[0].body)
 }
+
+priv fn pv_repeat_fields(count: u64, ty_name: str) -> str {
+    let out = ""
+    for i in 0..count { out.push("f${i}: ${ty_name}, ") }
+    out
+}
+
+priv fn pv_join_lines(lines: Vec<str>) -> str {
+    if lines.len() == 0 { return "" }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+test "pat view binds: wide and DAG enum payloads past 62 fields preserve inline-cell checks" {
+    let errs: u64 = 0
+    let dag = pv_join_lines([
+        "struct Four { a: str, b: str, c: str, d: str }",
+        "struct Many { a: Four, b: Four, c: Four, d: Four }",
+        "struct Most { a: Many, b: Many, c: Many }",
+        "struct Most4 { a: Many, b: Many, c: Many, d: Many }",
+        "struct Huge { a: Most4, b: Most4, c: Most4, d: Most4 }",
+        "enum Slot { Empty, Full(Most) }",
+        "enum HugeSlot { Empty, Full(Huge) }",
+    ])
+    pv_chk(mut errs, "dag_most_is", pv_or_reject(pv_join_lines([
+        dag.clone(),
+        "fn f(slot: Slot) -> std.Option<view Most> from { slot } {",
+        "    if slot is .Full(most) { .Some { value: most } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+    pv_chk(mut errs, "dag_huge_256", pv_or_reject(pv_join_lines([
+        dag.clone(),
+        "fn f(slot: HugeSlot) -> std.Option<view Huge> from { slot } {",
+        "    if slot is .Full(huge) { .Some { value: huge } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let flat_s63 = pv_join_lines([
+        "struct F63 { ${pv_repeat_fields(63, "str")} }",
+        "enum S63 { Empty, Full(F63) }",
+    ])
+    pv_chk(mut errs, "flat_str_63_is", pv_or_reject(pv_join_lines([
+        flat_s63.clone(),
+        "fn f(s: S63) -> std.Option<view F63> from { s } {",
+        "    if s is .Full(v) { .Some { value: v } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let flat_s128 = pv_join_lines([
+        "struct F128 { ${pv_repeat_fields(128, "str")} }",
+        "enum S128 { Empty, Full(F128) }",
+    ])
+    pv_chk(mut errs, "flat_str_128_match", pv_or_reject(pv_join_lines([
+        flat_s128.clone(),
+        "fn f(s: S128) -> std.Option<view F128> from { s } {",
+        "    match s { .Full(v) => .Some { value: v }, .Empty => .None }",
+        "}",
+    ]), ".f"), "accepted")
+    pv_chk(mut errs, "flat_str_128_let_else", pv_or_reject(pv_join_lines([
+        flat_s128,
+        "fn f(s: S128) -> std.Option<view F128> from { s } {",
+        "    let .Full(v) = s else { return .None }; .Some { value: v }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let flat_u100 = pv_join_lines([
+        "struct U100 { ${pv_repeat_fields(100, "u64")} }",
+        "enum EU100 { Empty, Full(U100) }",
+    ])
+    pv_chk(mut errs, "flat_u64_100", pv_or_reject(pv_join_lines([
+        flat_u100,
+        "fn f(s: EU100) -> std.Option<view U100> from { s } {",
+        "    if s is .Full(v) { .Some { value: v } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let multi = pv_join_lines([
+        "struct Small1 { a: str }",
+        "struct F61 { ${pv_repeat_fields(61, "str")} }",
+        "enum Multi { Empty, Few(Small1), Full(F61) }",
+    ])
+    pv_chk(mut errs, "multi_variant_62_plus", pv_or_reject(pv_join_lines([
+        multi,
+        "fn f(m: Multi) -> std.Option<view F61> from { m } {",
+        "    if m is .Full(v) { .Some { value: v } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let slices = "struct Sl64 { ${pv_repeat_fields(64, "[u64]")} }"
+    pv_chk(mut errs, "struct_slice_64", pv_or_reject(pv_join_lines([
+        slices.clone(),
+        "fn f(mut s0: [u64]) -> u64 {",
+        "    let s = Sl64 { ${pv_repeat_fields(64, "s0")} };",
+        "    let Sl64 { f0, .. } = s; let k: view [u64] = f0; let _ = k; s0[0]",
+        "}",
+    ]), ".f"), "accepted")
+    pv_chk(mut errs, "struct_slice_64_ret", pv_or_reject(pv_join_lines([
+        slices,
+        "fn f(s: Sl64) -> view [u64] from { s } {",
+        "    let Sl64 { f0, .. } = s; let k: view [u64] = f0; k",
+        "}",
+    ]), ".f"), "accepted")
+
+    pv_chk(mut errs, "local_wide_still_escapes", pv_or_reject(pv_join_lines([
+        flat_s63,
+        "fn f(move x: F63) -> std.Option<view F63> {",
+        "    let s = S63.Full(move x);",
+        "    if s is .Full(v) { .Some { value: v } } else { .None }",
+        "}",
+    ]), ".f"), "view_escapes")
+
+    pv_chk(mut errs, "nested_wide_u64_pad", pv_or_reject(pv_join_lines([
+        dag.clone(),
+        "struct U64Pad { ${pv_repeat_fields(64, "u64")} }",
+        "enum InnerPad { Empty, Pad(U64Pad), Full(Most) }",
+        "enum OuterPad { Wrap(InnerPad) }",
+        "fn f(o: OuterPad) -> std.Option<view Most> from { o } {",
+        "    if o is .Wrap(.Full(most)) { .Some { value: most } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    pv_chk(mut errs, "nested_wide_u64_dag_pad", pv_or_reject(pv_join_lines([
+        dag,
+        "struct U4 { a: u64, b: u64, c: u64, d: u64 }",
+        "struct U16 { a: U4, b: U4, c: U4, d: U4 }",
+        "struct U64D { a: U16, b: U16, c: U16, d: U16 }",
+        "struct U256D { a: U64D, b: U64D, c: U64D, d: U64D }",
+        "enum InnerDag { Empty, Pad(U256D), Full(Most) }",
+        "enum OuterDag { Wrap(InnerDag) }",
+        "fn f(o: OuterDag) -> std.Option<view Most> from { o } {",
+        "    if o is .Wrap(.Full(most)) { .Some { value: most } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let chain = "struct D0 { v: str }\n"
+    for i in 1..20 { chain.push("struct D${i} { v: D${i - 1} }\n") }
+    pv_chk(mut errs, "deep_chain_20", pv_or_reject(pv_join_lines([
+        chain,
+        "enum DeepSlot { Empty, Full(D19) }",
+        "fn f(s: DeepSlot) -> std.Option<view D19> from { s } {",
+        "    if s is .Full(v) { .Some { value: v } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let wrap_clean = pv_join_lines([
+        "struct WC70 { ${pv_repeat_fields(70, "CellW<str>")} }",
+        "enum EWC70 { Empty, Full(WC70) }",
+    ])
+    pv_chk(mut errs, "wide_generic_clean_70", pv_or_reject(pv_join_lines([
+        wrap_clean,
+        "fn f(e: EWC70) -> std.Option<view WC70> from { e } {",
+        "    if e is .Full(v) { .Some { value: v } } else { .None }",
+        "}",
+    ]), ".f"), "accepted")
+
+    let tail_cell = pv_join_lines([
+        "struct TailCell { ${pv_repeat_fields(70, "u64")}last: std.sync.Atom }",
+        "enum ETailCell { A(u64), B(TailCell) }",
+        "fn f(move e: ETailCell) -> u64 {",
+        "    match e {",
+        "        .A(a) => { let k: view u64 = a; use_u64_view(k) },",
+        "        .B(tc) => read_atom(tc.last),",
+        "    }",
+        "}",
+    ])
+    let tc_probe = compile_probe_closed("${PAT_VIEW_STD}${tail_cell}", ".f")?
+    pv_chk(mut errs, "wide_tail_cell_move", tc_probe.verdict, "accepted")
+    if pv_has_variant_lend(tc_probe.cfg) {
+        let _ = dbg("wide_tail_cell_move: unexpectedly promoted variant lend")
+        errs += 1
+    }
+
+    let mix_fields = pv_repeat_fields(70, "CellW<str>")
+    let mix_cell = pv_join_lines([
+        "struct MixCell { ${mix_fields}last: CellW<std.sync.Atom> }",
+        "enum EMixCell { A(u64), B(MixCell) }",
+        "fn f(move e: EMixCell) -> u64 {",
+        "    match e {",
+        "        .A(a) => { let k: view u64 = a; use_u64_view(k) },",
+        "        .B(mc) => read_atom(mc.last.x),",
+        "    }",
+        "}",
+    ])
+    let mc_probe = compile_probe_closed("${PAT_VIEW_STD}${mix_cell}", ".f")?
+    pv_chk(mut errs, "wide_generic_mix_cell", mc_probe.verdict, "accepted")
+    if pv_has_variant_lend(mc_probe.cfg) {
+        let _ = dbg("wide_generic_mix_cell: unexpectedly promoted variant lend")
+        errs += 1
+    }
+
+    if errs != 0 { fail PvMismatch { msg: "wide and DAG enum payloads" } }
+}

@@ -204,28 +204,60 @@ priv fn pat_view_node_clone(env: Env, types: blood.Types, from: Option<u32>, id:
 @derive(Copy)
 priv struct PatSubst { from: Option<u32>, ty: blood.TyId, seen_len: u64, enum_len: u64 }
 
+/// Cap on uncached nominal and compound expansions in `pat_view` type-property walks.
+/// Primitive leaves, shells, and memoized hits do not consume this budget.
+priv const PAT_VIEW_WALK_BUDGET: u64 = 4096
+
+priv struct TrackedWalk {
+    priv budget: u64 = PAT_VIEW_WALK_BUDGET
+    priv untracked: Map<u32, u64> = Map.new()
+}
+
+priv fn pat_view_tracked_charge(mut walk: TrackedWalk) -> bool {
+    if walk.budget == 0 { return false }
+    walk.budget -= 1
+    true
+}
+
 /// Conservative under-approximation of `blood.own`'s `ty_vpaths[ty].len() > 0`: returns true only
 /// when a `Term.Switch` temp of `id` is guaranteed a `Root.Temp` node in `OwnPathTree` (so
 /// `variant_known_with` can verify nested `VariantField` steps without rewriting the switch).
 /// Each `PatSubst` records the enclosing `seen`/`enum_seen` prefix at the call site so nested
 /// instantiations like `Option<Option<u64>>` are never mistaken for recursive enums.
-priv fn pat_view_ty_tracked_rec(env: Env, types: blood.Types, from: Option<u32>, id: blood.TyId, subst: Vec<Option<PatSubst>>, seen: Vec<u32>, enum_seen: Vec<u32>, depth: u64, mut budget: u64) -> bool {
-    if depth == 0 || budget == 0 { return false }
-    budget -= 1
+priv fn pat_view_ty_tracked_rec(
+    env: Env,
+    types: blood.Types,
+    from: Option<u32>,
+    id: blood.TyId,
+    subst: Vec<Option<PatSubst>>,
+    seen: Vec<u32>,
+    enum_seen: Vec<u32>,
+    depth: u64,
+    mut walk: TrackedWalk,
+) -> bool {
+    if depth == 0 || walk.budget == 0 { return false }
     let .Some(n) = pat_view_node_clone(env, types, from, id) else { return false }
     match n {
         blood.TyNode.Buf | blood.TyNode.Str | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice => true
+        .Unit | .Never | .Bool | .Int | .Float | .Fn | .Closure => false
         blood.TyNode.Param { index } => {
+            if !pat_view_tracked_charge(mut walk) { return false }
             let k = index.to_u64()
             if k < subst.len() && subst[k] is .Some(ps) && ps.seen_len <= seen.len() && ps.enum_len <= enum_seen.len() {
                 let s_trim = [seen[j] for j in 0..ps.seen_len]
                 let e_trim = [enum_seen[j] for j in 0..ps.enum_len]
-                self(env, types, ps.from, ps.ty, [], s_trim, e_trim, depth - 1, mut budget)
+                self(env, types, ps.from, ps.ty, [], s_trim, e_trim, depth - 1, mut walk)
             } else { false }
         }
-        blood.TyNode.Array { len, elem } => len > 0u32 && self(env, types, from, elem, subst, seen, enum_seen, depth - 1, mut budget)
+        .Array { len, elem } => len > 0 && pat_view_tracked_charge(mut walk)
+            && self(env, types, from, elem, subst, seen, enum_seen, depth - 1, mut walk)
         blood.TyNode.Tuple { items } => {
-            for it in items { if self(env, types, from, it, subst, seen, enum_seen, depth - 1, mut budget) { return true } }
+            if !pat_view_tracked_charge(mut walk) { return false }
+            for it in items {
+                if self(env, types, from, it, subst, seen, enum_seen, depth - 1, mut walk) {
+                    return true
+                }
+            }
             false
         }
         blood.TyNode.Named { slot, args } => {
@@ -238,6 +270,12 @@ priv fn pat_view_ty_tracked_rec(env: Env, types: blood.Types, from: Option<u32>,
             if row.to_u64() >= env.sigs.sig_count() { return false }
             if enum_seen.contains(row) { return true }
             if seen.contains(row) { return false }
+            if args.len() == 0
+                && walk.untracked.get_cloned(row) is .Some(cached)
+                && depth <= cached {
+                return false
+            }
+            if !pat_view_tracked_charge(mut walk) { return false }
             let sub: Vec<Option<PatSubst>> = Vec.with_capacity(args.len())
             for a in args {
                 match pat_view_node_clone(env, types, from, a) {
@@ -280,26 +318,85 @@ priv fn pat_view_ty_tracked_rec(env: Env, types: blood.Types, from: Option<u32>,
             let next_enum = enum_seen.clone()
             if is_enum { next_enum.push(row) }
             for kt in kids {
-                if self(env, types, .Some(row), kt, sub, next_seen, next_enum, depth - 1, mut budget) { return true }
+                let hit = self(
+                    env, types, .Some(row), kt, sub, next_seen, next_enum, depth - 1, mut walk,
+                )
+                if hit { return true }
+            }
+            if args.len() == 0 && walk.budget != 0 {
+                let _ = walk.untracked.insert(row, depth)
             }
             false
         }
         _ => false
     }
 }
+
 priv fn pat_view_ty_tracked(env: Env, types: blood.Types, id: blood.TyId) -> bool {
-    let budget = 64u64
-    pat_view_ty_tracked_rec(env, types, .None, id, [], [], [], 16u64, mut budget)
+    let walk = TrackedWalk {}
+    pat_view_ty_tracked_rec(env, types, .None, id, [], [], [], 16, mut walk)
 }
+
+/// Per-branch depth cap matching `blood.own`'s `MAX_TYPE_DEPTH`.
+priv const PAT_VIEW_CELL_MAX_DEPTH: u64 = 64
 
 @derive(Copy)
 priv enum CellArg {
-    Unbound { index: u32 }
+    Unbound { ty: blood.TyId }
     Bound { from: Option<u32>, ty: blood.TyId, env_id: u64, seen_len: u64 }
 }
 
+@derive(Copy, Eq, std.Hash)
+priv enum CellKeyArgument {
+    Unbound { ty: u64 }
+    Bound { from: u32, ty: u64, env_key: u64 }
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct CellNominalKey {
+    priv row: u32
+    priv env_key: u64
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct CellNodeKey {
+    priv from: u32
+    priv ty: u64
+    priv env_key: u64
+}
+
 @derive(Copy)
-priv struct CellSeen { row: u32, env_id: u64 }
+priv struct CellClean {
+    priv height: u64
+    priv low: u64
+}
+
+priv const CELL_LEAF: CellClean = CellClean { height: 0, low: std.u64.MAX }
+
+@derive(Copy)
+priv struct CellSeen {
+    priv row: u32
+    priv env_key: u64
+    priv guards: u64
+}
+
+@derive(Copy)
+priv struct CellCursor {
+    priv from: Option<u32>
+    priv env_id: u64
+    priv depth: u64
+    priv guards: u64
+}
+
+priv struct CellWalk {
+    priv envs: Vec<Vec<CellArg>> = [[]]
+    priv env_keys: Vec<u64> = [0]
+    priv env_ids: Map<Vec<CellKeyArgument>, u64> = Map.new()
+    priv clean_nominals: Map<CellNominalKey, u64> = Map.new()
+    priv clean_nodes: Map<CellNodeKey, u64> = Map.new()
+    priv budget: u64 = PAT_VIEW_WALK_BUDGET
+    priv param_is_cell: bool = false
+}
 
 priv fn pat_view_is_closed(env: Env, types: blood.Types, from: Option<u32>, id: blood.TyId, fuel: u64) -> bool {
     if fuel == 0 { return false }
@@ -322,128 +419,304 @@ priv fn pat_view_is_closed(env: Env, types: blood.Types, from: Option<u32>, id: 
     }
 }
 
-priv fn pat_view_same_cell_env(a: Vec<CellArg>, b: Vec<CellArg>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        match (a[i], b[i]) {
-            (.Unbound { index: x }, .Unbound { index: y }) => if x != y { return false }
-            (.Bound { from: xf, ty: xt, env_id: xe, .. }, .Bound { from: yf, ty: yt, env_id: ye, .. }) => {
-                if xf != yf || blood.Ordinal.index(xt) != blood.Ordinal.index(yt) || xe != ye { return false }
-            }
-            _ => return false
-        }
+priv fn pat_view_cell_is_leaf(node: blood.TyNode) -> bool {
+    node is .Unit | .Never | .Bool | .Int | .Float | .View | .Mut | .Slice | .Buf | .Str | .Fn
+        | .Closure
+}
+
+priv fn pat_view_cell_from_key(from: Option<u32>) -> u32 {
+    match from {
+        .None => std.u32.MAX
+        .Some(owner) => owner
     }
+}
+
+priv fn pat_view_cell_fits(depth: u64, height: u64) -> Option<CellClean> {
+    if height < PAT_VIEW_CELL_MAX_DEPTH && depth < PAT_VIEW_CELL_MAX_DEPTH - height {
+        .Some(CellClean { height, low: std.u64.MAX })
+    } else {
+        .None
+    }
+}
+
+priv fn pat_view_cell_charge(mut walk: CellWalk) -> bool {
+    if walk.budget == 0 { return false }
+    walk.budget -= 1
     true
 }
 
-priv fn pat_view_cell_seen(envs: Vec<Vec<CellArg>>, seen: Vec<CellSeen>, row: u32, sub: Vec<CellArg>) -> bool {
-    for s in seen {
-        if s.row == row && pat_view_same_cell_env(envs[s.env_id], sub) { return true }
+priv fn pat_view_cell_env_key(mut walk: CellWalk, sub: Vec<CellArg>) -> u64 {
+    if sub.len() == 0 { return 0 }
+    let key_args: Vec<CellKeyArgument> = Vec.with_capacity(sub.len())
+    for arg in sub {
+        match arg {
+            .Unbound { ty } => key_args.push(.Unbound { ty: blood.Ordinal.index(ty) })
+            .Bound { from, ty, env_id, .. } => key_args.push(.Bound {
+                from: pat_view_cell_from_key(from),
+                ty: blood.Ordinal.index(ty),
+                env_key: walk.env_keys[env_id],
+            })
+        }
     }
-    false
+    match walk.env_ids.get_cloned(key_args) {
+        .Some(existing) => existing
+        .None => {
+            let fresh = walk.env_ids.len() + 1
+            let _ = walk.env_ids.insert(move key_args, fresh)
+            fresh
+        }
+    }
+}
+
+priv fn pat_view_cell_seen_index(seen: Vec<CellSeen>, row: u32, env_key: u64) -> Option<u64> {
+    for i in 0..seen.len() {
+        if seen[i].row == row && seen[i].env_key == env_key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pat_view_cell_bind_args(
+    env: Env,
+    types: blood.Types,
+    cursor: CellCursor,
+    args: Vec<blood.TyId>,
+    envs: Vec<Vec<CellArg>>,
+    seen_len: u64,
+) -> Option<Vec<CellArg>> {
+    let sub: Vec<CellArg> = Vec.with_capacity(args.len())
+    for arg in args {
+        match pat_view_node_clone(env, types, cursor.from, arg)? {
+            .Param { index } => {
+                let k = index.to_u64()
+                if k < envs[cursor.env_id].len() {
+                    sub.push(envs[cursor.env_id][k])
+                } else if cursor.from is .None {
+                    sub.push(.Unbound { ty: arg })
+                } else {
+                    return .None
+                }
+            }
+            _ => {
+                let closed = cursor.env_id != 0
+                    && pat_view_is_closed(env, types, cursor.from, arg, 8)
+                let arg_env = if closed { 0 } else { cursor.env_id }
+                sub.push(.Bound { from: cursor.from, ty: arg, env_id: arg_env, seen_len })
+            }
+        }
+    }
+    .Some(sub)
+}
+
+priv fn pat_view_cell_members(
+    env: Env,
+    row: u32,
+    arg_count: u64,
+) -> Option<(Vec<blood.TyId>, bool)> {
+    let sig = env.sigs.sig_view(row.to_u64())
+    if arg_count != sig.generics.len() { return .None }
+    let members: Vec<blood.TyId> = []
+    match sig.node {
+        .Struct { fields, interior_mut, .. } => {
+            if interior_mut { return .None }
+            for i in 0..fields.len() { members.push(fields[i].ty) }
+            .Some((members, false))
+        }
+        .Enum { variants, .. } => {
+            for vi in 0..variants.len() {
+                for fi in 0..variants[vi].fields.len() {
+                    members.push(variants[vi].fields[fi].ty)
+                }
+            }
+            .Some((members, true))
+        }
+        .Refined { base, .. } => {
+            if arg_count != 0 { return .None }
+            members.push(base)
+            .Some((members, false))
+        }
+        _ => .None
+    }
+}
+
+priv fn pat_view_cell_children(
+    env: Env,
+    types: blood.Types,
+    cursor: CellCursor,
+    items: Vec<blood.TyId>,
+    mut walk: CellWalk,
+    mut seen: Vec<CellSeen>,
+) -> Option<CellClean> {
+    let max_height: u64 = 0
+    let low = std.u64.MAX
+    for item in items {
+        let child = pat_view_has_inline_cell_rec(env, types, cursor, item, mut walk, mut seen)?
+        if 1 + child.height > max_height { max_height = 1 + child.height }
+        if child.low < low { low = child.low }
+    }
+    .Some(CellClean { height: max_height, low })
+}
+
+priv fn pat_view_cell_named(
+    env: Env,
+    types: blood.Types,
+    cursor: CellCursor,
+    slot: blood.SlotPath,
+    args: Vec<blood.TyId>,
+    mut walk: CellWalk,
+    mut seen: Vec<CellSeen>,
+) -> Option<CellClean> {
+    if cursor.from is .None && slot.slots.len() == 0 { return .None }
+    let row = match cursor.from {
+        .None => blood.row_at(env.sigs, slot)?
+        .Some(owner) => blood.sig_walk(env.sigs, owner, slot, 0)?
+    }
+    if row.to_u64() >= env.sigs.sig_count() || row == std.u32.MAX { return .None }
+    let sub: Vec<CellArg> = if args.len() == 0 {
+        []
+    } else {
+        pat_view_cell_bind_args(env, types, cursor, args, walk.envs, seen.len())?
+    }
+    let next_env_key = pat_view_cell_env_key(mut walk, sub)
+    if pat_view_cell_seen_index(seen, row, next_env_key) is .Some(idx) {
+        return if cursor.guards > seen[idx].guards {
+            .Some(CellClean { height: 0, low: idx })
+        } else {
+            .None
+        }
+    }
+    if env.sigs.shell(row.to_u64()) is .Some(facts) {
+        let sig = env.sigs.sig_view(row.to_u64())
+        if args.len() != 0
+            || sig.generics.len() != 0
+            || !(sig.node is .Struct | .Enum | .Refined)
+            || facts.has(blood.SHELL_NEEDS_FIELDS)
+            || facts.has(blood.SHELL_INLINE_CELL) {
+            return .None
+        }
+        return pat_view_cell_fits(cursor.depth, facts.height().to_u64())
+    }
+    let nominal_key = CellNominalKey { row, env_key: next_env_key }
+    if walk.clean_nominals.get_cloned(nominal_key) is .Some(cached_height) {
+        return pat_view_cell_fits(cursor.depth, cached_height)
+    }
+    if !pat_view_cell_charge(mut walk) { return .None }
+    let (members, is_enum) = pat_view_cell_members(env, row, args.len())?
+    if members.len() == 0 {
+        let _ = walk.clean_nominals.insert(nominal_key, 0)
+        return .Some(CELL_LEAF)
+    }
+    let next_env_id: u64 = 0
+    if sub.len() != 0 {
+        next_env_id = walk.envs.len()
+        walk.envs.push(move sub)
+        walk.env_keys.push(next_env_key)
+    }
+    let saved = seen.len()
+    seen.push(CellSeen { row, env_key: next_env_key, guards: cursor.guards })
+    let child_cursor = CellCursor {
+        from: .Some(row),
+        env_id: next_env_id,
+        depth: cursor.depth + 1,
+        guards: if is_enum { cursor.guards + 1 } else { cursor.guards },
+    }
+    let children = pat_view_cell_children(env, types, child_cursor, members, mut walk, mut seen)
+    seen.truncate(saved)
+    let result = children?
+    let low = if result.low >= saved {
+        let _ = walk.clean_nominals.insert(nominal_key, result.height)
+        std.u64.MAX
+    } else {
+        result.low
+    }
+    .Some(CellClean { height: result.height, low })
+}
+
+/// Recursive helper for `pat_view_has_inline_cell`: returns `.Some(CellClean)` with subtree height
+/// and lowest reached `seen` index when proven inline-cell-free, or `.None` to fail closed.
+priv fn pat_view_has_inline_cell_rec(
+    env: Env,
+    types: blood.Types,
+    cursor: CellCursor,
+    id: blood.TyId,
+    mut walk: CellWalk,
+    mut seen: Vec<CellSeen>,
+) -> Option<CellClean> {
+    if cursor.depth >= PAT_VIEW_CELL_MAX_DEPTH { return .None }
+    let node = pat_view_node_clone(env, types, cursor.from, id)?
+    if pat_view_cell_is_leaf(node) { return .Some(CELL_LEAF) }
+    if node is .Param { index } {
+        let k = index.to_u64()
+        if k < walk.envs[cursor.env_id].len() {
+            match walk.envs[cursor.env_id][k] {
+                .Bound { from, ty, env_id, seen_len } => {
+                    if seen_len > seen.len() { return .None }
+                    let trimmed = [seen[j] for j in 0..seen_len]
+                    let next = CellCursor {
+                        from, env_id, depth: cursor.depth + 1, guards: cursor.guards,
+                    }
+                    let child = self(env, types, next, ty, mut walk, mut trimmed)?
+                    return .Some(CellClean { height: 1 + child.height, low: child.low })
+                }
+                .Unbound => return if walk.param_is_cell { .None } else { .Some(CELL_LEAF) }
+            }
+        }
+        return if cursor.from is .Some || walk.param_is_cell { .None } else { .Some(CELL_LEAF) }
+    }
+    let node_key = CellNodeKey {
+        from: pat_view_cell_from_key(cursor.from),
+        ty: blood.Ordinal.index(id),
+        env_key: walk.env_keys[cursor.env_id],
+    }
+    if walk.clean_nodes.get_cloned(node_key) is .Some(cached_height) {
+        return pat_view_cell_fits(cursor.depth, cached_height)
+    }
+    let next = CellCursor { depth: cursor.depth + 1, ..cursor }
+    let result = match node {
+        .Simd { lane, .. } => {
+            if !pat_view_cell_charge(mut walk) { return .None }
+            let child = self(env, types, next, lane, mut walk, mut seen)?
+            CellClean { height: 1 + child.height, low: child.low }
+        }
+        .Array { elem, .. } => {
+            if !pat_view_cell_charge(mut walk) { return .None }
+            let child = self(env, types, next, elem, mut walk, mut seen)?
+            CellClean { height: 1 + child.height, low: child.low }
+        }
+        .Tuple { items } => {
+            if !pat_view_cell_charge(mut walk) { return .None }
+            pat_view_cell_children(env, types, next, items, mut walk, mut seen)?
+        }
+        .Named { slot, args } => pat_view_cell_named(
+            env, types, cursor, slot, args, mut walk, mut seen,
+        )?
+        _ => return .None
+    }
+    if result.low >= seen.len() {
+        let _ = walk.clean_nodes.insert(node_key, result.height)
+    }
+    .Some(result)
 }
 
 /// Conservative over-approximation of `blood.own`'s `TypeQ.InlineCell`: returns true whenever `id`
 /// may reach an inline `@interior_mut` struct (stopping at `View | Mut | Slice | Buf | Str | Fn |
-/// Closure`, matching `memo.blood:670-725`, and failing closed on depth/budget exhaustion,
-/// `SHELL_NEEDS_FIELDS`, or unknown signatures) so owned matches holding `Atomic`/`Mutex` fields
-/// keep their `Release.Take` / `mode_bind_moves` path. When `param_is_cell` is true (owned
-/// scrutinee), unbound `TyNode.Param`s also fail closed so monomorphizing `T` to `Atomic<U>`
-/// cannot regress.
-priv fn pat_view_has_inline_cell_rec(env: Env, types: blood.Types, from: Option<u32>, id: blood.TyId, env_id: u64, mut envs: Vec<Vec<CellArg>>, seen: Vec<CellSeen>, depth: u64, mut budget: u64, param_is_cell: bool) -> bool {
-    if depth == 0 || budget == 0 { return true }
-    budget -= 1
-    let .Some(n) = pat_view_node_clone(env, types, from, id) else { return true }
-    match n {
-        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
-        | blood.TyNode.Float | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice
-        | blood.TyNode.Buf | blood.TyNode.Str | blood.TyNode.Fn | blood.TyNode.Closure => false
-        blood.TyNode.Simd { lane, .. } => self(env, types, from, lane, env_id, mut envs, seen, depth - 1, mut budget, param_is_cell)
-        blood.TyNode.Array { elem, .. } => self(env, types, from, elem, env_id, mut envs, seen, depth - 1, mut budget, param_is_cell)
-        blood.TyNode.Tuple { items } => {
-            for it in items { if self(env, types, from, it, env_id, mut envs, seen, depth - 1, mut budget, param_is_cell) { return true } }
-            false
-        }
-        blood.TyNode.Param { index } => {
-            let k = index.to_u64()
-            let cur = envs[env_id]
-            if k < cur.len() && cur[k] is .Bound { from: pf, ty: pt, env_id: pe, seen_len } {
-                if seen_len > seen.len() { return true }
-                let s_trim = [seen[j] for j in 0..seen_len]
-                self(env, types, pf, pt, pe, mut envs, s_trim, depth - 1, mut budget, param_is_cell)
-            } else { param_is_cell }
-        }
-        blood.TyNode.Named { slot, args } => {
-            if from is .None && slot.slots.len() == 0 { return true }
-            let row_opt = match from {
-                .None => blood.row_at(env.sigs, slot)
-                .Some(owner) => blood.sig_walk(env.sigs, owner, slot, 0)
-            }
-            let .Some(row) = row_opt else { return true }
-            if row.to_u64() >= env.sigs.sig_count() { return true }
-            if env.sigs.shell(row.to_u64()) is .Some(facts) {
-                return (16u64 - depth) + facts.height().to_u64() >= 64u64
-                    || facts.has(blood.SHELL_NEEDS_FIELDS)
-                    || facts.has(blood.SHELL_INLINE_CELL)
-            }
-            let sub: Vec<CellArg> = Vec.with_capacity(args.len())
-            for a in args {
-                match pat_view_node_clone(env, types, from, a) {
-                    .Some(blood.TyNode.Param { index }) => {
-                        let k = index.to_u64()
-                        sub.push(if k < envs[env_id].len() { envs[env_id][k] } else { CellArg.Unbound { index } })
-                    }
-                    .Some(_) => {
-                        let a_env = if env_id != 0u64 && pat_view_is_closed(env, types, from, a, 8u64) { 0u64 } else { env_id }
-                        sub.push(CellArg.Bound { from, ty: a, env_id: a_env, seen_len: seen.len() })
-                    }
-                    .None => return true
-                }
-            }
-            if pat_view_cell_seen(envs, seen, row, sub) { return false }
-            let is_cell = false
-            let ok = true
-            let kids: Vec<blood.TyId> = []
-            {
-                let sig = env.sigs.sig_view(row.to_u64())
-                match sig.node {
-                    blood.SigNode.Struct { fields, interior_mut, .. } => {
-                        if interior_mut { is_cell = true }
-                        else { for fi in 0..fields.len() { kids.push(fields[fi].ty) } }
-                    }
-                    blood.SigNode.Enum { variants, .. } => {
-                        for vi in 0..variants.len() {
-                            for fi in 0..variants[vi].fields.len() { kids.push(variants[vi].fields[fi].ty) }
-                        }
-                    }
-                    blood.SigNode.Refined { base, .. } => {
-                        if args.len() == 0 { kids.push(base) } else { ok = false }
-                    }
-                    _ => { ok = false }
-                }
-            }
-            if is_cell || !ok { return true }
-            if kids.len() == 0 { return false }
-            let next_env_id = 0u64
-            if sub.len() != 0 {
-                next_env_id = envs.len()
-                envs.push(move sub)
-            }
-            let next_seen = seen.clone()
-            next_seen.push(CellSeen { row, env_id: next_env_id })
-            for kt in kids {
-                if self(env, types, .Some(row), kt, next_env_id, mut envs, next_seen, depth - 1, mut budget, param_is_cell) { return true }
-            }
-            false
-        }
-        _ => true
-    }
-}
-
-priv fn pat_view_has_inline_cell(env: Env, types: blood.Types, id: blood.TyId, param_is_cell: bool) -> bool {
-    let envs: Vec<Vec<CellArg>> = [[]]
-    let budget = 64u64
-    pat_view_has_inline_cell_rec(env, types, .None, id, 0u64, mut envs, [], 16u64, mut budget, param_is_cell)
+/// Closure`, matching `TypeQ.InlineCell` in `memo.blood`, and failing closed on depth/budget
+/// exhaustion, unguarded cycles, arity mismatches, `SHELL_NEEDS_FIELDS`, or unknown signatures) so
+/// owned matches holding `Atomic`/`Mutex` fields keep their `Release.Take` / `mode_bind_moves`
+/// path. When `param_is_cell` is true (owned scrutinee), unbound `TyNode.Param`s also fail closed
+/// so monomorphizing `T` to `Atomic<U>` cannot regress.
+priv fn pat_view_has_inline_cell(
+    env: Env,
+    types: blood.Types,
+    id: blood.TyId,
+    param_is_cell: bool,
+) -> bool {
+    let .Some(root) = pat_view_node_clone(env, types, .None, id) else { return true }
+    if pat_view_cell_is_leaf(root) { return false }
+    if root is .Param { return param_is_cell }
+    let walk = CellWalk { param_is_cell }
+    let seen: Vec<CellSeen> = []
+    let cursor = CellCursor { from: .None, env_id: 0, depth: 0, guards: 0 }
+    pat_view_has_inline_cell_rec(env, types, cursor, id, mut walk, mut seen) is .None
 }
 
 /// A call returning a view can borrow a pattern binding without emitting a

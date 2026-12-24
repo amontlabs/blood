@@ -8,29 +8,39 @@ priv fn hex_digit(c: u8) -> i64 {
     }
 }
 
-priv fn eval_unhex(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
-    let x: Val = arg_at(q, row, args, 0, mut tmp)?
-    let y: Val = if args.len > 1 { arg_at(q, row, args, 1, mut tmp)? } else { Val.Null }
-    if x is .Null || (args.len > 1 && y is .Null) { return Val.Null }
-    let buf: Buf = row.buf(q, tmp)
-    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let ry: std.bytes.Bytes = std.bytes.Bytes.new()
-    let src: [u8] = until_nul(arg_text(x, buf, mut rx))
-    let skip: [u8] = if args.len > 1 { until_nul(arg_text(y, buf, mut ry)) } else { b"" }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+priv fn unhex_skips(skip: [u8], cp: u32) -> bool {
     let i: u64 = 0
-    while i < src.len {
-        let d: i64 = hex_digit(src[i])
-        if d >= 0 {
-            if i + 1 >= src.len { return Val.Null }
-            let d2: i64 = hex_digit(src[i + 1])
-            if d2 < 0 { return Val.Null }
-            out.push_byte(((d << 4) | d2).to_u8())
+    while i < skip.len() {
+        let (candidate, next) = sqlite_utf8_read(skip, i)
+        if candidate == cp { return true }
+        i = next
+    }
+    false
+}
+
+priv fn eval_unhex(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let x = arg_at(q, row, args, 0, mut tmp)?
+    let has_skip = args.len() > 1
+    let y: Val = if has_skip { arg_at(q, row, args, 1, mut tmp)? } else { .Null }
+    if x is .Null || (has_skip && y is .Null) { return .Null }
+    let buf = row.buf(q, tmp)
+    let rx = std.bytes.Bytes.new()
+    let ry = std.bytes.Bytes.new()
+    // SQLite stops at NUL in X but scans the full byte length of Y.
+    let src = until_nul(arg_text(x, buf, mut rx))
+    let skip = arg_text(y, buf, mut ry)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < src.len() {
+        if std.enc.hex_nibble(src[i]) is .Some(hi) {
+            if i + 1 >= src.len() { return .Null }
+            let .Some(lo) = std.enc.hex_nibble(src[i + 1]) else { return .Null }
+            out.push_byte((hi << 4) | lo)
             i += 2
         } else {
-            let found: bool = for c in skip { if c == src[i] { break true } } else { false }
-            if !found { return Val.Null }
-            i += 1
+            let (cp, next) = sqlite_utf8_read(src, i)
+            if !unhex_skips(skip, cp) { return .Null }
+            i = next
         }
     }
     computed(out.view_of(), false, mut tmp)?
@@ -85,22 +95,22 @@ priv fn eval_concat(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
     computed(out.view_of(), true, mut tmp)?
 }
 
-/// Match `tc` against the glob `[...]` class at `p[at]` (`at < p.len`), charging `steps` against `limit`.
+/// Match `tc` against the glob `[...]` class at `p[at]` (`at < p.len()`), charging `steps` against `limit`.
 /// Mirrors SQLite's `patternCompare`: an unclosed `[` returns `.None`, a leading `]` (after `[` or `[^`)
 /// matches literally without starting a range, and `prior` tracks the previous literal for `a-b` ranges.
-priv fn glob_bracket(tc: i64, p: [u8], at: u64, mut steps: u64, limit: u64) -> Option<(bool, u64)> fails { Error } {
-    if steps > limit { fail Error.ResourceLimit }
+priv fn glob_bracket(tc: u32, p: [u8], at: u64, mut steps: u64, limit: u64) -> Option<(bool, u64)> fails { Error } {
+    if steps > limit { fail .ResourceLimit }
     let pos: u64 = at + 1
-    let neg: bool = pos < p.len && p[pos] == '^'
+    let neg: bool = pos < p.len() && p[pos] == '^'
     let k: u64 = if neg { pos + 1 } else { pos }
-    let lead_rbracket: bool = k < p.len && p[k] == ']'
+    let lead_rbracket: bool = k < p.len() && p[k] == ']'
     let scan: u64 = if lead_rbracket { k + 1 } else { k }
-    let avail: u64 = p.len - scan
+    let avail: u64 = p.len() - scan
     let rem: u64 = limit - steps
-    let stop: u64 = if avail > rem { scan + rem } else { p.len }
+    let stop: u64 = if avail > rem { scan + rem } else { p.len() }
     let close: u64 = std.bytes.find_byte(p, scan, stop, ']')
     if close == stop {
-        if avail > rem { fail Error.ResourceLimit }
+        if avail > rem { fail .ResourceLimit }
         steps += avail
         return .None
     }
@@ -111,18 +121,17 @@ priv fn glob_bracket(tc: i64, p: [u8], at: u64, mut steps: u64, limit: u64) -> O
         if tc == ']' { return .Some((!neg, close + 1)) }
     }
     let m: u64 = scan
-    let prior: i64 = 0
+    let prior: u32 = 0
     while m < close {
-        let nxt: u64 = utf8_step(p, m)
-        if p[m] == '-' && prior > 0 && nxt < close {
-            let hi: i64 = utf8_code_at(p, nxt)
+        let (cp, nxt) = sqlite_utf8_read(p, m)
+        if cp == '-' && prior > 0 && nxt < close {
+            let (hi, end) = sqlite_utf8_read(p, nxt)
             if tc >= prior && tc <= hi { return .Some((!neg, close + 1)) }
             prior = 0
-            m = utf8_step(p, nxt)
+            m = end
         } else {
             if steps == limit { fail .ResourceLimit }
             steps += 1
-            let cp: i64 = utf8_code_at(p, m)
             if tc == cp { return .Some((!neg, close + 1)) }
             prior = cp
             m = nxt
@@ -132,17 +141,17 @@ priv fn glob_bracket(tc: i64, p: [u8], at: u64, mut steps: u64, limit: u64) -> O
 }
 
 priv fn glob_match(t: [u8], p: [u8]) -> bool fails { Error } {
-    check_pattern_len(p.len)?
+    check_pattern_len(p.len())?
     let ti: u64 = 0
     let pi: u64 = 0
     let star_p: Option<u64> = .None
     let star_t: u64 = 0
     let steps: u64 = 0
-    let limit: u64 = pattern_step_limit(t.len, p.len)
-    while ti < t.len || pi < p.len {
+    let limit: u64 = pattern_step_limit(t.len(), p.len())
+    while ti < t.len() || pi < p.len() {
         steps += 1
-        if steps > limit { fail Error.ResourceLimit }
-        if pi < p.len {
+        if steps > limit { fail .ResourceLimit }
+        if pi < p.len() {
             let c: u8 = p[pi]
             if c == '*' {
                 pi += 1
@@ -150,19 +159,18 @@ priv fn glob_match(t: [u8], p: [u8]) -> bool fails { Error } {
                 star_t = ti
                 continue
             }
-            if ti < t.len {
-                let tw: u64 = utf8_step(t, ti)
+            if ti < t.len() {
                 if c == '?' {
-                    ti = tw
+                    ti = sqlite_utf8_step(t, ti)
                     pi += 1
                     continue
                 }
+                let (tc, next_t) = sqlite_utf8_read(t, ti)
                 if c == '[' {
-                    let tc: i64 = utf8_code_at(t, ti)
                     match glob_bracket(tc, p, pi, mut steps, limit)? {
                         .Some((ok, next)) => {
                             if ok {
-                                ti = tw
+                                ti = next_t
                                 pi = next
                                 continue
                             }
@@ -171,18 +179,18 @@ priv fn glob_match(t: [u8], p: [u8]) -> bool fails { Error } {
                         .None => { return false }
                     }
                 } else {
-                    let pw: u64 = utf8_step(p, pi)
-                    if pw - pi == tw - ti && bytes_match_at(t, ti, p[pi..pw]) {
-                        ti = tw
-                        pi = pw
+                    let (pc, next_p) = sqlite_utf8_read(p, pi)
+                    if pc == tc {
+                        ti = next_t
+                        pi = next_p
                         continue
                     }
                 }
             }
         }
         let .Some(rp) = star_p else { return false }
-        if star_t >= t.len { return false }
-        star_t = utf8_step(t, star_t)
+        if star_t >= t.len() { return false }
+        star_t = sqlite_utf8_step(t, star_t)
         ti = star_t
         pi = rp
     }
@@ -192,13 +200,14 @@ priv fn glob_match(t: [u8], p: [u8]) -> bool fails { Error } {
 priv fn eval_glob(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let pat: Val = arg_at(q, row, args, 0, mut tmp)?
     let s: Val = arg_at(q, row, args, 1, mut tmp)?
-    if pat is .Null || s is .Null { return Val.Null }
     let buf: Buf = row.buf(q, tmp)
     let rp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let raw = arg_text(pat, buf, mut rp)
+    check_pattern_len(raw.len())?
+    if pat is .Null || s is .Null { return .Null }
     let rs: std.bytes.Bytes = std.bytes.Bytes.new()
-    let p: [u8] = until_nul(arg_text(pat, buf, mut rp))
     let t: [u8] = until_nul(arg_text(s, buf, mut rs))
-    truth_int(glob_match(t, p)?)
+    truth_int(glob_match(t, until_nul(raw))?)
 }
 
 priv fn eval_like_fn(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {

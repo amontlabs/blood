@@ -121,6 +121,13 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return YES;
 }
 
+// `ui.Id.bits` in hex: the same key path names the same element in every run, so UI tests can
+// find a control without depending on its (localized) label.
+- (NSString *)accessibilityIdentifier {
+    if (self.nodeId == 0uLL) return nil;
+    return [NSString stringWithFormat:@"%016llx", (unsigned long long)self.nodeId];
+}
+
 - (NSAccessibilityRole)accessibilityRole {
     return ns_role_for(self.roleRaw);
 }

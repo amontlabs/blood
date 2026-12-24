@@ -7409,3 +7409,55 @@ priv fn fs_test_join_lock_thread(handle: u64) -> bool {
         rc == 0i32
     }
 }
+
+test "copy_file_with FailIfExists publishes via atomic no-replace rename, preserves existing targets, and rejects unsafe Windows trailing dots" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "fs-noreplace")?
+        defer { std.os.remove_all(dir) ?? () }
+        let a = "$dir/a"
+        let b = "$dir/b"
+        let c = "$dir/c"
+        std.sys.Fs.write_atomic(a, std.bytes.of_str("alpha").view_of())?
+        std.sys.Fs.write_atomic(b, std.bytes.of_str("beta").view_of())?
+        let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default }
+        assert std.sys.Fs.copy_file_with(a, c, opts)? == 5
+        assert std.sys.Fs.read_text(c)? == "alpha"
+        let existed: bool = try {
+            let _ = std.sys.Fs.copy_file_with(b, c, opts)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => true
+            err => fail err
+        }
+        assert existed
+        assert std.sys.Fs.read_text(c)? == "alpha"
+
+        if std.os.target() is .Windows {
+            // Non-verbatim trailing dot or space must fail `Invalid` before touching disk.
+            for bad_dst in ["$dir\\dot.", "$dir\\space "] {
+                let rejected: bool = try {
+                    let _ = std.sys.Fs.copy_file_with(a, bad_dst, opts)?
+                    false
+                } catch {
+                    std.sys.IoError { kind: .Invalid, .. } => true
+                    err => fail err
+                }
+                assert rejected
+            }
+            // Strict verbatim `\\?\` destination still works for absent and fails `Exists` on existing.
+            let abs_dir = std.sys.Fs.resolve(dir)?
+            let verb_dst = if abs_dir.starts_with("\\\\?\\") { "$abs_dir\\verbatim.txt" } else { "\\\\?\\$abs_dir\\verbatim.txt" }
+            assert std.sys.Fs.copy_file_with(a, verb_dst, opts)? == 5
+            assert std.sys.Fs.read_text(verb_dst)? == "alpha"
+            let verb_exists: bool = try {
+                let _ = std.sys.Fs.copy_file_with(b, verb_dst, opts)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => true
+                err => fail err
+            }
+            assert verb_exists
+        }
+    }
+}

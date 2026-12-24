@@ -324,7 +324,6 @@ priv shareable extern service WinFsSys {
     fn flush_file_buffers(h: u64) -> i32 = "FlushFileBuffers";
     fn set_file_pointer_ex(h: u64, dist: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx";
     fn get_file_attributes_ex_w(path: Option<std.rt.WinPtr>, info_level: u32, mut data: std.sys.WinFileAttrData) -> i32 = "GetFileAttributesExW";
-    fn set_file_attributes_w(path: Option<std.rt.WinPtr>, attrs: u32) -> i32 = "SetFileAttributesW";
     fn get_file_information_by_handle_ex(h: u64, info_class: u32, buf: Option<std.rt.WinPtr>, buf_size: u32) -> i32 = "GetFileInformationByHandleEx";
     fn set_file_information_by_handle(h: u64, info_class: u32, buf: Option<std.rt.WinPtr>, buf_size: u32) -> i32 = "SetFileInformationByHandle";
     fn lock_file_ex(h: u64, flags: u32, reserved: u32, len_lo: u32, len_hi: u32, mut ov: std.sys.WinOverlapped) -> i32 = "LockFileEx";

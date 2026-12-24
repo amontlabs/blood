@@ -1834,7 +1834,7 @@ test "PlanBorrowIndex tracks rewritten mutating sites, deferred whole-value drop
     assert !plan_root_unchanged_indexed(mut idx, env, g, drops, ix, rt2, op0, op1)
 
     // Rewriting mutating site s1 transfers mut_count from t0 to r0.
-    let _ = plan_rewrite_site(ctx, mut g, mut drops, mut memo, mut idx, op1, s1)?
+    let _ = plan_rewrite_site(ctx, [], mut g, mut drops, mut memo, mut idx, op1, s1)?
     assert g.place_view(g.use_site(s1).place).root == r0
     assert !plan_root_unchanged_indexed(mut idx, env, g, drops, ix, r0, op0, op5)
     assert !plan_root_unchanged(g, ix, r0, op0, op5)
@@ -1845,7 +1845,7 @@ test "PlanBorrowIndex tracks rewritten mutating sites, deferred whole-value drop
     assert plan_root_unchanged(g, ix, rt0, op0, op5)
 
     // Rewriting closure-captured mutating site s3 transfers both mut and closure counts from t2 to r1.
-    let _ = plan_rewrite_site(ctx, mut g, mut drops, mut memo, mut idx, op3, s3)?
+    let _ = plan_rewrite_site(ctx, [], mut g, mut drops, mut memo, mut idx, op3, s3)?
     assert g.place_view(g.use_site(s3).place).root == r1
     assert !plan_root_unchanged_indexed(mut idx, env, g, drops, ix, r1, op0, op1)
     assert !plan_root_unchanged(g, ix, r1, op0, op1)
@@ -1929,6 +1929,1635 @@ test "PlanBorrowIndex tracks rewritten mutating sites, deferred whole-value drop
     assert !plan_root_drop_movable_indexed(mut didx, envd, gd, acts.drops, ixd, r0, dop0, dop4)
     assert plan_root_drop_movable_indexed(mut didx, envd, gd, acts.drops, ixd, r1, dop0, dop4)
     assert plan_root_drop_movable_indexed(mut didx, envd, gd, acts.drops, ixd, r0, dop0, dop3)
+}
+
+test "plan_borrowed_binds refuses Copy-root rewrite when a shared UseSite has a cross-block reservation-exit Read and defers past all same-block users" {
+    let r0: blood.cfg.Root = .Local { local: blood.Ordinal.of(0) }
+
+    // 1. Cross-block reservation-exit `Op.Read` sharing `s1` with same-block `Op.Read` + `Op.Call`:
+    // `op_call` is in the same block as `op_copy`, while `op_exit` in BB1 also references `s1`.
+    // `r0` is a parameter with a drop, so `plan_root_set_once` does not apply and rewriting `s1`
+    // to `r0` would drop `r0` in BB0 before `op_exit` runs; `plan_borrowed_binds` must skip
+    // rewriting `s1` and keep `Drop(r0)` at `AfterOp(op_copy)`.
+    let g_div = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+    let t0 = blood.push_id(mut g_div.temps, blood.Ordinal.of(4))
+    let t1 = blood.push_id(mut g_div.temps, blood.Ordinal.of(1))
+    let t_cond = blood.push_id(mut g_div.temps, blood.TY_ZERO)
+    let t_call = blood.push_id(mut g_div.temps, blood.TY_ZERO)
+    let t_exit = blood.push_id(mut g_div.temps, blood.Ordinal.of(1))
+    let t_ret = blood.push_id(mut g_div.temps, blood.TY_ZERO)
+    let pl_r0 = pt_place(mut g_div, r0, [], 4)
+    let pl_t0 = pt_place(mut g_div, .Temp { temp: t0 }, [.Deref, .Field { index: 0 }], 1)
+    let s0 = blood.push_id(mut g_div.uses, blood.cfg.UseSite { place: pl_r0, how: .Value, op: blood.Ordinal.of(0) })
+    let op_copy = blood.push_id(mut g_div.ops, .Read { dst: t0, site: s0 })
+    let s1 = blood.push_id(mut g_div.uses, blood.cfg.UseSite { place: pl_t0, how: .View, op: blood.Ordinal.of(1) })
+    let op_read = blood.push_id(mut g_div.ops, .Read { dst: t1, site: s1 })
+    let op_call = blood.push_id(mut g_div.ops, .Call { dst: t_call, callee: .Slot { slot: 0 }, args: [.Site { site: s1 }], type_args: [], evidence: [], conventions: [.View] })
+    let op_cond = blood.push_id(mut g_div.ops, .Pure { dst: t_cond, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let op_exit = blood.push_id(mut g_div.ops, .Read { dst: t_exit, site: s1 })
+    let op_ret = blood.push_id(mut g_div.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let _ = blood.push_id(mut g_div.blocks, blood.cfg.Block { ops: [op_copy, op_read, op_call, op_cond], term: .Branch { cond: t_cond, yes: blood.Ordinal.of(1), no: blood.Ordinal.of(2) }, loop_head: .None })
+    let _ = blood.push_id(mut g_div.blocks, blood.cfg.Block { ops: [op_exit, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+    let _ = blood.push_id(mut g_div.blocks, blood.cfg.Block { ops: [], term: .Return { value: t_call }, loop_head: .None })
+    let env_div = pt_borrow_env(g_div, 4)
+    let ix_div = plan_order(g_div)
+    let p_div = pt_plan_releases([.Copy, .Read])
+    let f_div = blood.Facts { sig: empty_sig(1), complete: true }
+    let _ = blood.push_id(mut f_div.release, .Copy)
+    let _ = blood.push_id(mut f_div.release, .Read)
+    let acts_div = PlanActs {
+        drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: op_copy }, kind: .Value }],
+        restores: [],
+        unknown: [.None],
+    }
+    let defs_div = own_temp_defs(g_div, .Unique)
+    let memo_div = compiler.abi_memo(env_div.module)
+    let lent_div: Vec<bool> = []
+    let ctx_div = PlanBorrowCtx { env: env_div, ix: ix_div, p: p_div, defs: defs_div, lent: lent_div }
+    plan_borrowed_binds(ctx_div, f_div, Vec.filled(6, false), [], mut g_div, mut memo_div, mut acts_div)?
+    assert g_div.place_view(g_div.use_site(s1).place).root == .Temp { temp: t0 }
+    assert acts_div.drops[0].at == .AfterOp { op: op_copy }
+
+    // 2. Multiple same-block users sharing `ss1` (`sop_read`, `sop_call`, and a later `sop_tail`):
+    // `plan_borrowed_binds` rewrites `ss1` to `r0` and defers `Drop(r0)` past the last user (`sop_tail`).
+    let g_same = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+    let st0 = blood.push_id(mut g_same.temps, blood.Ordinal.of(4))
+    let st1 = blood.push_id(mut g_same.temps, blood.Ordinal.of(1))
+    let st_call = blood.push_id(mut g_same.temps, blood.TY_ZERO)
+    let st_tail = blood.push_id(mut g_same.temps, blood.Ordinal.of(1))
+    let spl_r0 = pt_place(mut g_same, r0, [], 4)
+    let spl_t0 = pt_place(mut g_same, .Temp { temp: st0 }, [.Deref, .Field { index: 0 }], 1)
+    let ss0 = blood.push_id(mut g_same.uses, blood.cfg.UseSite { place: spl_r0, how: .Value, op: blood.Ordinal.of(0) })
+    let sop_copy = blood.push_id(mut g_same.ops, .Read { dst: st0, site: ss0 })
+    let ss1 = blood.push_id(mut g_same.uses, blood.cfg.UseSite { place: spl_t0, how: .View, op: blood.Ordinal.of(1) })
+    let sop_read = blood.push_id(mut g_same.ops, .Read { dst: st1, site: ss1 })
+    let sop_call = blood.push_id(mut g_same.ops, .Call { dst: st_call, callee: .Slot { slot: 0 }, args: [.Site { site: ss1 }], type_args: [], evidence: [], conventions: [.View] })
+    let sop_tail = blood.push_id(mut g_same.ops, .Read { dst: st_tail, site: ss1 })
+    let _ = blood.push_id(mut g_same.blocks, blood.cfg.Block { ops: [sop_copy, sop_read, sop_call, sop_tail], term: .Return { value: st_call }, loop_head: .None })
+    let env_same = pt_borrow_env(g_same, 4)
+    let ix_same = plan_order(g_same)
+    let p_same = pt_plan_releases([.Copy, .Read])
+    let f_same = blood.Facts { sig: empty_sig(1), complete: true }
+    let _ = blood.push_id(mut f_same.release, .Copy)
+    let _ = blood.push_id(mut f_same.release, .Read)
+    let acts_same = PlanActs {
+        drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: sop_copy }, kind: .Value }],
+        restores: [],
+        unknown: [.None],
+    }
+    let defs_same = own_temp_defs(g_same, .Unique)
+    let memo_same = compiler.abi_memo(env_same.module)
+    let lent_same: Vec<bool> = []
+    let ctx_same = PlanBorrowCtx { env: env_same, ix: ix_same, p: p_same, defs: defs_same, lent: lent_same }
+    plan_borrowed_binds(ctx_same, f_same, Vec.filled(4, false), [], mut g_same, mut memo_same, mut acts_same)?
+    assert g_same.place_view(g_same.use_site(ss1).place).root == r0
+    assert acts_same.drops[0].at == .AfterOp { op: sop_tail }
+}
+
+test "plan_borrowed_binds handles set-once thin-view local across blocks, multi-user BB1, chained copied_ops, and keeps composite drops" {
+    let r0: blood.cfg.Root = .Local { local: blood.Ordinal.of(0) }
+
+    // 1. Non-parameter single-store thin-view local sharing `s1` across source block (`op_read`)
+    // and target block (`op_call`), tested in BOTH `OpId` visitation orders AND BOTH CSR block
+    // enumeration orders (`call_blk_first`): same-block `op_read` must never overwrite the
+    // cross-block target; `s1` rewrites to `r0` and `Drop(r0)` is let go (`acts.drops.len() == 0`).
+    for call_first in [false, true] {
+        for call_blk_first in [false, true] {
+            let entry_blk: blood.cfg.BlockId = blood.Ordinal.of(if call_blk_first { 1 } else { 0 })
+            let g = blood.cfg.Cfg { entry: entry_blk, header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+            let t_src = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+            let t0 = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+            let t1 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+            let t_call = blood.push_id(mut g.temps, blood.TY_ZERO)
+            let pl_r0 = pt_place(mut g, r0, [], 4)
+            let pl_t0 = pt_place(mut g, .Temp { temp: t0 }, [.Deref, .Field { index: 0 }], 1)
+            let op_src = blood.push_id(mut g.ops, .Pure { dst: t_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let op_fill = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_src })
+            let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0, how: .Value, op: blood.Ordinal.of(2) })
+            let op_copy = blood.push_id(mut g.ops, .Read { dst: t0, site: s0 })
+            let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_t0, how: .View, op: blood.Ordinal.of(if call_first { 4 } else { 3 }) })
+            let op_read: blood.cfg.OpId = blood.Ordinal.of(0)
+            let op_call: blood.cfg.OpId = blood.Ordinal.of(0)
+            if call_first {
+                op_call = blood.push_id(mut g.ops, .Call { dst: t_call, callee: .Slot { slot: 0 }, args: [.Site { site: s1 }], type_args: [], evidence: [], conventions: [.View] })
+                op_read = blood.push_id(mut g.ops, .Read { dst: t1, site: s1 })
+            } else {
+                op_read = blood.push_id(mut g.ops, .Read { dst: t1, site: s1 })
+                op_call = blood.push_id(mut g.ops, .Call { dst: t_call, callee: .Slot { slot: 0 }, args: [.Site { site: s1 }], type_args: [], evidence: [], conventions: [.View] })
+            }
+            if call_blk_first {
+                let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_call], term: .Return { value: t_call }, loop_head: .None })
+                let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_src, op_fill, op_copy, op_read], term: .Goto { to: blood.Ordinal.of(0) }, loop_head: .None })
+            } else {
+                let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_src, op_fill, op_copy, op_read], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+                let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_call], term: .Return { value: t_call }, loop_head: .None })
+            }
+            let env = pt_borrow_env(g, 4)
+            let ix = plan_order(g)
+            let p = pt_plan_releases([.Copy, .Read])
+            let f = blood.Facts { sig: empty_sig(0), complete: true }
+            let _ = blood.push_id(mut f.release, .Copy)
+            let _ = blood.push_id(mut f.release, .Read)
+            let acts = PlanActs {
+                drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: op_copy }, kind: .Value }],
+                restores: [],
+                unknown: [.None],
+            }
+            let defs = own_temp_defs(g, .Unique)
+            let memo = compiler.abi_memo(env.module)
+            let lent: Vec<bool> = []
+            let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+            plan_borrowed_binds(ctx, f, Vec.filled(4, false), [], mut g, mut memo, mut acts)?
+            assert g.place_view(g.use_site(s1).place).root == r0
+            assert acts.drops.len() == 0
+        }
+    }
+
+    // 2. Non-parameter single-store thin-view local with TWO users of `s1` BOTH in BB1:
+    // `plan_copy_root_reachable` must accept `u_oi` via `plan_root_set_once` so `s1` rewrites
+    // to `r0` and `Drop(r0)` is let go.
+    let g2 = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let t2_src = blood.push_id(mut g2.temps, blood.Ordinal.of(4))
+    let t2_0 = blood.push_id(mut g2.temps, blood.Ordinal.of(4))
+    let t2_1 = blood.push_id(mut g2.temps, blood.Ordinal.of(1))
+    let t2_call = blood.push_id(mut g2.temps, blood.TY_ZERO)
+    let pl2_r0 = pt_place(mut g2, r0, [], 4)
+    let pl2_t0 = pt_place(mut g2, .Temp { temp: t2_0 }, [.Deref, .Field { index: 0 }], 1)
+    let op2_src = blood.push_id(mut g2.ops, .Pure { dst: t2_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let op2_fill = blood.push_id(mut g2.ops, .Fill { dst: pl2_r0, src: t2_src })
+    let s2_0 = blood.push_id(mut g2.uses, blood.cfg.UseSite { place: pl2_r0, how: .Value, op: blood.Ordinal.of(2) })
+    let op2_copy = blood.push_id(mut g2.ops, .Read { dst: t2_0, site: s2_0 })
+    let s2_1 = blood.push_id(mut g2.uses, blood.cfg.UseSite { place: pl2_t0, how: .View, op: blood.Ordinal.of(3) })
+    let op2_read = blood.push_id(mut g2.ops, .Read { dst: t2_1, site: s2_1 })
+    let op2_call = blood.push_id(mut g2.ops, .Call { dst: t2_call, callee: .Slot { slot: 0 }, args: [.Site { site: s2_1 }], type_args: [], evidence: [], conventions: [.View] })
+    let _ = blood.push_id(mut g2.blocks, blood.cfg.Block { ops: [op2_src, op2_fill, op2_copy], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+    let _ = blood.push_id(mut g2.blocks, blood.cfg.Block { ops: [op2_read, op2_call], term: .Return { value: t2_call }, loop_head: .None })
+    let env2 = pt_borrow_env(g2, 4)
+    let ix2 = plan_order(g2)
+    let p2 = pt_plan_releases([.Copy, .Read])
+    let f2 = blood.Facts { sig: empty_sig(0), complete: true }
+    let _ = blood.push_id(mut f2.release, .Copy)
+    let _ = blood.push_id(mut f2.release, .Read)
+    let acts2 = PlanActs {
+        drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: op2_copy }, kind: .Value }],
+        restores: [],
+        unknown: [.None],
+    }
+    let defs2 = own_temp_defs(g2, .Unique)
+    let memo2 = compiler.abi_memo(env2.module)
+    let lent2: Vec<bool> = []
+    let ctx2 = PlanBorrowCtx { env: env2, ix: ix2, p: p2, defs: defs2, lent: lent2 }
+    plan_borrowed_binds(ctx2, f2, Vec.filled(4, false), [], mut g2, mut memo2, mut acts2)?
+    assert g2.place_view(g2.use_site(s2_1).place).root == r0
+    assert acts2.drops.len() == 0
+
+    // 3. Chained `copied_ops` across BB0 (`op3_r1`) -> BB1 (`op3_r2`): `op3_r1` rewrites `s3_1`
+    // in BB0 (so `s3_1`'s rewritten place now has `steps.len() > 0`), then `op3_r2` in BB1 chains
+    // through `op3_r1` (`def_copied == true`) and lets go `Drop(r0)` via `plan_root_set_once`
+    // because `r0`'s own slot holds a whole thin view.
+    let g3 = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let t3_src = blood.push_id(mut g3.temps, blood.Ordinal.of(4))
+    let t3_0 = blood.push_id(mut g3.temps, blood.Ordinal.of(4))
+    let t3_1 = blood.push_id(mut g3.temps, blood.Ordinal.of(1))
+    let t3_2 = blood.push_id(mut g3.temps, blood.Ordinal.of(1))
+    let t3_ret = blood.push_id(mut g3.temps, blood.TY_ZERO)
+    let pl3_r0 = pt_place(mut g3, r0, [], 4)
+    let pl3_t0 = pt_place(mut g3, .Temp { temp: t3_0 }, [.Deref, .Field { index: 0 }], 1)
+    let pl3_t1 = pt_place(mut g3, .Temp { temp: t3_1 }, [], 1)
+    let op3_src = blood.push_id(mut g3.ops, .Pure { dst: t3_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let op3_fill = blood.push_id(mut g3.ops, .Fill { dst: pl3_r0, src: t3_src })
+    let s3_0 = blood.push_id(mut g3.uses, blood.cfg.UseSite { place: pl3_r0, how: .Value, op: blood.Ordinal.of(2) })
+    let op3_copy = blood.push_id(mut g3.ops, .Read { dst: t3_0, site: s3_0 })
+    let s3_1 = blood.push_id(mut g3.uses, blood.cfg.UseSite { place: pl3_t0, how: .View, op: blood.Ordinal.of(3) })
+    let op3_r1 = blood.push_id(mut g3.ops, .Read { dst: t3_1, site: s3_1 })
+    let s3_2 = blood.push_id(mut g3.uses, blood.cfg.UseSite { place: pl3_t1, how: .View, op: blood.Ordinal.of(4) })
+    let op3_r2 = blood.push_id(mut g3.ops, .Read { dst: t3_2, site: s3_2 })
+    let op3_ret = blood.push_id(mut g3.ops, .Pure { dst: t3_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let _ = blood.push_id(mut g3.blocks, blood.cfg.Block { ops: [op3_src, op3_fill, op3_copy, op3_r1], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+    let _ = blood.push_id(mut g3.blocks, blood.cfg.Block { ops: [op3_r2, op3_ret], term: .Return { value: t3_ret }, loop_head: .None })
+    let env3 = pt_borrow_env(g3, 4)
+    let ix3 = plan_order(g3)
+    let p3 = pt_plan_releases([.Copy, .Read, .Read])
+    let f3 = blood.Facts { sig: empty_sig(0), complete: true }
+    let _ = blood.push_id(mut f3.release, .Copy)
+    let _ = blood.push_id(mut f3.release, .Read)
+    let _ = blood.push_id(mut f3.release, .Read)
+    let acts3 = PlanActs {
+        drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: op3_copy }, kind: .Value }],
+        restores: [],
+        unknown: [.None],
+    }
+    let defs3 = own_temp_defs(g3, .Unique)
+    let memo3 = compiler.abi_memo(env3.module)
+    let lent3: Vec<bool> = []
+    let ctx3 = PlanBorrowCtx { env: env3, ix: ix3, p: p3, defs: defs3, lent: lent3 }
+    plan_borrowed_binds(ctx3, f3, Vec.filled(5, false), [], mut g3, mut memo3, mut acts3)?
+    assert g3.place_view(g3.use_site(s3_1).place).root == r0
+    assert g3.place_view(g3.use_site(s3_2).place).root == r0
+    assert acts3.drops.len() == 0
+
+    // 4. Composite owning single-store local (`struct Wrap { s: str, v: view Box }`): copying
+    // field `r0.v` (`steps.len() == 1`) may defer same-block `op4_r1`, but chained cross-block
+    // `op4_r2` must NOT use `plan_root_set_once` / `let_go` because `r0` owns `s: str`.
+    let g4 = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let t4_src = blood.push_id(mut g4.temps, blood.Ordinal.of(6))
+    let t4_0 = blood.push_id(mut g4.temps, blood.Ordinal.of(4))
+    let t4_1 = blood.push_id(mut g4.temps, blood.Ordinal.of(1))
+    let t4_2 = blood.push_id(mut g4.temps, blood.Ordinal.of(1))
+    let t4_ret = blood.push_id(mut g4.temps, blood.TY_ZERO)
+    let pl4_r0 = pt_place(mut g4, r0, [], 6)
+    let pl4_r0v = pt_place(mut g4, r0, [.Field { index: 1 }], 4)
+    let pl4_t0 = pt_place(mut g4, .Temp { temp: t4_0 }, [.Deref, .Field { index: 0 }], 1)
+    let pl4_t1 = pt_place(mut g4, .Temp { temp: t4_1 }, [], 1)
+    let op4_src = blood.push_id(mut g4.ops, .Pure { dst: t4_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let op4_fill = blood.push_id(mut g4.ops, .Fill { dst: pl4_r0, src: t4_src })
+    let s4_0 = blood.push_id(mut g4.uses, blood.cfg.UseSite { place: pl4_r0v, how: .Value, op: blood.Ordinal.of(2) })
+    let op4_copy = blood.push_id(mut g4.ops, .Read { dst: t4_0, site: s4_0 })
+    let s4_1 = blood.push_id(mut g4.uses, blood.cfg.UseSite { place: pl4_t0, how: .View, op: blood.Ordinal.of(3) })
+    let op4_r1 = blood.push_id(mut g4.ops, .Read { dst: t4_1, site: s4_1 })
+    let s4_2 = blood.push_id(mut g4.uses, blood.cfg.UseSite { place: pl4_t1, how: .View, op: blood.Ordinal.of(4) })
+    let op4_r2 = blood.push_id(mut g4.ops, .Read { dst: t4_2, site: s4_2 })
+    let op4_ret = blood.push_id(mut g4.ops, .Pure { dst: t4_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let _ = blood.push_id(mut g4.blocks, blood.cfg.Block { ops: [op4_src, op4_fill, op4_copy, op4_r1], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+    let _ = blood.push_id(mut g4.blocks, blood.cfg.Block { ops: [op4_r2, op4_ret], term: .Return { value: t4_ret }, loop_head: .None })
+    let env4 = pt_borrow_env(g4, 6)
+    env4.module.structs.push(compiler.BirStructDef {
+        def: 1,
+        fields: [compiler.BirField { name: "s", ty: 1 }, compiler.BirField { name: "v", ty: 4 }],
+        field_ranges: [.None, .None],
+    })
+    env4.module.types.push(.Struct { def: 1 })
+    env4.types.push(6)
+    let ix4 = plan_order(g4)
+    let p4 = pt_plan_releases([.Copy, .Read, .Read])
+    let f4 = blood.Facts { sig: empty_sig(0), complete: true }
+    let _ = blood.push_id(mut f4.release, .Copy)
+    let _ = blood.push_id(mut f4.release, .Read)
+    let _ = blood.push_id(mut f4.release, .Read)
+    let acts4 = PlanActs {
+        drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: op4_copy }, kind: .Value }],
+        restores: [],
+        unknown: [.None],
+    }
+    let defs4 = own_temp_defs(g4, .Unique)
+    let memo4 = compiler.abi_memo(env4.module)
+    let lent4: Vec<bool> = []
+    let ctx4 = PlanBorrowCtx { env: env4, ix: ix4, p: p4, defs: defs4, lent: lent4 }
+    plan_borrowed_binds(ctx4, f4, Vec.filled(5, false), [], mut g4, mut memo4, mut acts4)?
+    assert g4.place_view(g4.use_site(s4_1).place).root == r0
+    assert g4.place_view(g4.use_site(s4_2).place).root == .Temp { temp: t4_1 }
+    assert acts4.drops.len() == 1
+    assert acts4.drops[0].at == .AfterOp { op: op4_r1 }
+}
+
+test "plan_borrowed_binds checks shared-site Lend and BufGet chains across all users and guards unplaced/non-forward Copy roots" {
+    let r0: blood.cfg.Root = .Local { local: blood.Ordinal.of(0) }
+
+    // 1. Non-Copy shared site (`Read` + `Lend`) on a non-standing local (`r0` is written by `Fill`):
+    // rewriting `s1` when visiting `op_read` first must still check `op_lend` and refuse the rewrite
+    // in BOTH `OpId` visitation orders.
+    for lend_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+        let t_src = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+        let t0 = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+        let t1 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_lend = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0 = pt_place(mut g, r0, [], 4)
+        let pl_t0 = pt_place(mut g, .Temp { temp: t0 }, [.Deref, .Field { index: 0 }], 1)
+        let op_src = blood.push_id(mut g.ops, .Pure { dst: t_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_fill = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_src })
+        let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0, how: .View, op: blood.Ordinal.of(2) })
+        let op_r0 = blood.push_id(mut g.ops, .Read { dst: t0, site: s0 })
+        let s1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_t0, how: .View, op: blood.Ordinal.of(if lend_first { 4 } else { 3 }) })
+        let op_read: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_lend: blood.cfg.OpId = blood.Ordinal.of(0)
+        if lend_first {
+            op_lend = blood.push_id(mut g.ops, .Intrinsic { dst: t_lend, row: .Lend, args: [.Site { site: s1 }], type_args: [] })
+            op_read = blood.push_id(mut g.ops, .Read { dst: t1, site: s1 })
+        } else {
+            op_read = blood.push_id(mut g.ops, .Read { dst: t1, site: s1 })
+            op_lend = blood.push_id(mut g.ops, .Intrinsic { dst: t_lend, row: .Lend, args: [.Site { site: s1 }], type_args: [] })
+        }
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_src, op_fill, op_r0, op_read, op_lend, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 4)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read])
+        let f = blood.Facts { sig: empty_sig(0), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(5, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s1).place).root == .Temp { temp: t0 }
+    }
+
+    // 2. Chained `BufGet` through shared view `r0: view buf<str>` across a view rebind (`op_mut`
+    // between `op_r1` and `op_r2`): `op_r1` rewrites to `r0.*[idx]`, while `op_r2` must NOT rewrite
+    // across the intervening `Fill` regardless of whether `op_r1` or `op_r2` has the lower `OpId`.
+    for r2_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let t_idx = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t_elem = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_r1 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_new = blood.push_id(mut g.temps, blood.Ordinal.of(5))
+        let t_r2 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0 = pt_place(mut g, r0, [], 5)
+        let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+        let pl_elem = pt_place(mut g, .Temp { temp: t_elem }, [], 1)
+        let pl_r1 = pt_place(mut g, .Temp { temp: t_r1 }, [], 1)
+        let op_idx = blood.push_id(mut g.ops, .Pure { dst: t_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let s_buf = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(1) })
+        let op_get = blood.push_id(mut g.ops, .Intrinsic { dst: t_elem, row: .BufGet, args: [.Site { site: s_buf }, .Temp { temp: t_idx }], type_args: [] })
+        let s_r1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_elem, how: .View, op: blood.Ordinal.of(if r2_first { 3 } else { 2 }) })
+        let s_r2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r1, how: .View, op: blood.Ordinal.of(if r2_first { 2 } else { 3 }) })
+        let op_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if r2_first {
+            op_r2 = blood.push_id(mut g.ops, .Read { dst: t_r2, site: s_r2 })
+            op_r1 = blood.push_id(mut g.ops, .Read { dst: t_r1, site: s_r1 })
+        } else {
+            op_r1 = blood.push_id(mut g.ops, .Read { dst: t_r1, site: s_r1 })
+            op_r2 = blood.push_id(mut g.ops, .Read { dst: t_r2, site: s_r2 })
+        }
+        let op_new = blood.push_id(mut g.ops, .Pure { dst: t_new, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_mut = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_new })
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_idx, op_get, op_r1, op_new, op_mut, op_r2, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 5)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(6, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_r1).place).root == r0
+        assert g.place_view(g.use_site(s_r2).place).root == .Temp { temp: t_r1 }
+    }
+
+    // 3. Direct shared-site `BufGet` through shared view `r0: view buf<str>` across a view rebind
+    // (`op_r1` and `op_r2` share `s_shared` with `op_mut` rebinding `r0` in between): must refuse
+    // rewriting `s_shared` in BOTH `OpId` orders.
+    for r2_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let t_idx = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t_elem = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_r1 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_new = blood.push_id(mut g.temps, blood.Ordinal.of(5))
+        let t_r2 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0 = pt_place(mut g, r0, [], 5)
+        let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+        let pl_elem = pt_place(mut g, .Temp { temp: t_elem }, [], 1)
+        let op_idx = blood.push_id(mut g.ops, .Pure { dst: t_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let s_buf = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(1) })
+        let op_get = blood.push_id(mut g.ops, .Intrinsic { dst: t_elem, row: .BufGet, args: [.Site { site: s_buf }, .Temp { temp: t_idx }], type_args: [] })
+        let s_shared = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_elem, how: .View, op: blood.Ordinal.of(if r2_first { 3 } else { 2 }) })
+        let op_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if r2_first {
+            op_r2 = blood.push_id(mut g.ops, .Read { dst: t_r2, site: s_shared })
+            op_r1 = blood.push_id(mut g.ops, .Read { dst: t_r1, site: s_shared })
+        } else {
+            op_r1 = blood.push_id(mut g.ops, .Read { dst: t_r1, site: s_shared })
+            op_r2 = blood.push_id(mut g.ops, .Read { dst: t_r2, site: s_shared })
+        }
+        let op_new = blood.push_id(mut g.ops, .Pure { dst: t_new, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_mut = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_new })
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_idx, op_get, op_r1, op_new, op_mut, op_r2, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 5)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(6, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_shared).place).root == .Temp { temp: t_elem }
+    }
+
+    // 4. Composite root with an intervening projected `Value` drop between `op_copy` and `op_r1`
+    // in the same block: `plan_defer_root_drop_indexed` cannot move projected drops, so
+    // `plan_copy_root_reachable` must reject the rewrite on both indexed and non-indexed paths.
+    let gc = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let tc_src = blood.push_id(mut gc.temps, blood.Ordinal.of(6))
+    let tc_0 = blood.push_id(mut gc.temps, blood.Ordinal.of(4))
+    let tc_1 = blood.push_id(mut gc.temps, blood.Ordinal.of(1))
+    let tc_ret = blood.push_id(mut gc.temps, blood.TY_ZERO)
+    let plc_r0 = pt_place(mut gc, r0, [], 6)
+    let plc_r0v = pt_place(mut gc, r0, [.Field { index: 1 }], 4)
+    let plc_t0 = pt_place(mut gc, .Temp { temp: tc_0 }, [.Deref, .Field { index: 0 }], 1)
+    let opc_src = blood.push_id(mut gc.ops, .Pure { dst: tc_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let opc_fill = blood.push_id(mut gc.ops, .Fill { dst: plc_r0, src: tc_src })
+    let sc_0 = blood.push_id(mut gc.uses, blood.cfg.UseSite { place: plc_r0v, how: .Value, op: blood.Ordinal.of(2) })
+    let opc_copy = blood.push_id(mut gc.ops, .Read { dst: tc_0, site: sc_0 })
+    let sc_1 = blood.push_id(mut gc.uses, blood.cfg.UseSite { place: plc_t0, how: .View, op: blood.Ordinal.of(3) })
+    let opc_r1 = blood.push_id(mut gc.ops, .Read { dst: tc_1, site: sc_1 })
+    let opc_ret = blood.push_id(mut gc.ops, .Pure { dst: tc_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let _ = blood.push_id(mut gc.blocks, blood.cfg.Block { ops: [opc_src, opc_fill, opc_copy, opc_r1, opc_ret], term: .Return { value: tc_ret }, loop_head: .None })
+    let envc = pt_borrow_env(gc, 6)
+    envc.module.structs.push(compiler.BirStructDef {
+        def: 1,
+        fields: [compiler.BirField { name: "s", ty: 1 }, compiler.BirField { name: "v", ty: 4 }],
+        field_ranges: [.None, .None],
+    })
+    envc.module.types.push(.Struct { def: 1 })
+    envc.types.push(6)
+    let ixc = plan_order(gc)
+    let pc = pt_plan_releases([.Copy, .Read])
+    let fc = blood.Facts { sig: empty_sig(0), complete: true }
+    let _ = blood.push_id(mut fc.release, .Copy)
+    let _ = blood.push_id(mut fc.release, .Read)
+    let acts_c = PlanActs {
+        drops: [blood.cfg.Drop { slot: 0, steps: [.Field { index: 1 }], at: .AfterOp { op: opc_copy }, kind: .Value }],
+        restores: [],
+        unknown: [.None],
+    }
+    let idxc = PlanBorrowIndex {}
+    let copy_v_steps: Vec<blood.cfg.Step> = [.Field { index: 1 }]
+    assert !plan_copy_root_reachable(true, mut idxc, envc, gc, acts_c.drops, ixc, r0, copy_v_steps, 1, opc_copy, opc_r1, false)
+    assert !plan_copy_root_reachable(false, mut idxc, envc, gc, acts_c.drops, ixc, r0, copy_v_steps, 1, opc_copy, opc_r1, false)
+    // Disjoint sibling drop (`Drop(r0.s)`, field 0) leaves copied `r0.v` intact and IS accepted.
+    let disjoint_drops: Vec<blood.cfg.Drop> = [blood.cfg.Drop { slot: 0, steps: [.Field { index: 0 }], at: .AfterOp { op: opc_copy }, kind: .Value }]
+    let idxc_d = PlanBorrowIndex {}
+    assert plan_copy_root_reachable(true, mut idxc_d, envc, gc, disjoint_drops, ixc, r0, copy_v_steps, 1, opc_copy, opc_r1, false)
+    assert plan_copy_root_reachable(false, mut idxc_d, envc, gc, disjoint_drops, ixc, r0, copy_v_steps, 1, opc_copy, opc_r1, false)
+    let defsc = own_temp_defs(gc, .Unique)
+    let memoc = compiler.abi_memo(envc.module)
+    let lentc: Vec<bool> = []
+    let ctxc = PlanBorrowCtx { env: envc, ix: ixc, p: pc, defs: defsc, lent: lentc }
+    plan_borrowed_binds(ctxc, fc, Vec.filled(4, false), [], mut gc, mut memoc, mut acts_c)?
+    assert gc.place_view(gc.use_site(sc_1).place).root == .Temp { temp: tc_0 }
+
+    // 5. Unplaced `from`, unplaced `to`, and non-forward same-block consumer preceding `from`:
+    // `plan_copy_root_reachable` must reject all of them for BOTH a set-once local with a drop AND
+    // an unwritten parameter with empty drops (on both indexed and non-indexed paths).
+    let gu = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let tu_src = blood.push_id(mut gu.temps, blood.Ordinal.of(4))
+    let tu_0 = blood.push_id(mut gu.temps, blood.Ordinal.of(4))
+    let tu_1 = blood.push_id(mut gu.temps, blood.Ordinal.of(1))
+    let tu_ret = blood.push_id(mut gu.temps, blood.TY_ZERO)
+    let plu_r0 = pt_place(mut gu, r0, [], 4)
+    let plu_t0 = pt_place(mut gu, .Temp { temp: tu_0 }, [.Deref, .Field { index: 0 }], 1)
+    let opu_src = blood.push_id(mut gu.ops, .Pure { dst: tu_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let opu_fill = blood.push_id(mut gu.ops, .Fill { dst: plu_r0, src: tu_src })
+    let su_0 = blood.push_id(mut gu.uses, blood.cfg.UseSite { place: plu_r0, how: .Value, op: blood.Ordinal.of(2) })
+    let opu_copy = blood.push_id(mut gu.ops, .Read { dst: tu_0, site: su_0 })
+    let su_1 = blood.push_id(mut gu.uses, blood.cfg.UseSite { place: plu_t0, how: .View, op: blood.Ordinal.of(3) })
+    let opu_before = blood.push_id(mut gu.ops, .Read { dst: tu_1, site: su_1 })
+    let opu_unplaced = blood.push_id(mut gu.ops, .Read { dst: tu_0, site: su_0 })
+    let opu_ret = blood.push_id(mut gu.ops, .Pure { dst: tu_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let _ = blood.push_id(mut gu.blocks, blood.cfg.Block { ops: [opu_src, opu_fill, opu_before, opu_copy, opu_ret], term: .Return { value: tu_ret }, loop_head: .None })
+    let envu = pt_borrow_env(gu, 4)
+    let ixu = plan_order(gu)
+    let dropsu: Vec<blood.cfg.Drop> = [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: opu_copy }, kind: .Value }]
+    let idxu = PlanBorrowIndex {}
+    for indexed in [true, false] {
+        assert !plan_copy_root_reachable(indexed, mut idxu, envu, gu, dropsu, ixu, r0, [], 0, opu_copy, opu_before, true)
+        assert !plan_copy_root_reachable(indexed, mut idxu, envu, gu, dropsu, ixu, r0, [], 0, opu_unplaced, opu_ret, true)
+        assert !plan_copy_root_reachable(indexed, mut idxu, envu, gu, dropsu, ixu, r0, [], 0, opu_copy, opu_unplaced, true)
+    }
+
+    let gp = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+    let tp_0 = blood.push_id(mut gp.temps, blood.Ordinal.of(4))
+    let tp_1 = blood.push_id(mut gp.temps, blood.Ordinal.of(1))
+    let tp_ret = blood.push_id(mut gp.temps, blood.TY_ZERO)
+    let plp_r0 = pt_place(mut gp, r0, [], 4)
+    let plp_t0 = pt_place(mut gp, .Temp { temp: tp_0 }, [.Deref, .Field { index: 0 }], 1)
+    let sp_0 = blood.push_id(mut gp.uses, blood.cfg.UseSite { place: plp_r0, how: .Value, op: blood.Ordinal.of(0) })
+    let opp_copy = blood.push_id(mut gp.ops, .Read { dst: tp_0, site: sp_0 })
+    let sp_1 = blood.push_id(mut gp.uses, blood.cfg.UseSite { place: plp_t0, how: .View, op: blood.Ordinal.of(1) })
+    let opp_before = blood.push_id(mut gp.ops, .Read { dst: tp_1, site: sp_1 })
+    let opp_unplaced = blood.push_id(mut gp.ops, .Read { dst: tp_0, site: sp_0 })
+    let opp_ret = blood.push_id(mut gp.ops, .Pure { dst: tp_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let _ = blood.push_id(mut gp.blocks, blood.cfg.Block { ops: [opp_before, opp_copy, opp_ret], term: .Return { value: tp_ret }, loop_head: .None })
+    let envp = pt_borrow_env(gp, 4)
+    let ixp = plan_order(gp)
+    let dropsp: Vec<blood.cfg.Drop> = []
+    let idxp = PlanBorrowIndex {}
+    for indexed in [true, false] {
+        assert !plan_copy_root_reachable(indexed, mut idxp, envp, gp, dropsp, ixp, r0, [], 0, opp_copy, opp_before, false)
+        assert !plan_copy_root_reachable(indexed, mut idxp, envp, gp, dropsp, ixp, r0, [], 0, opp_copy, opp_copy, false)
+        assert !plan_copy_root_reachable(indexed, mut idxp, envp, gp, dropsp, ixp, r0, [], 0, opp_unplaced, opp_ret, false)
+        assert !plan_copy_root_reachable(indexed, mut idxp, envp, gp, dropsp, ixp, r0, [], 0, opp_copy, opp_unplaced, false)
+    }
+
+    // 6. Ordinary borrowed `Read` whose shared `UseSite` is consumed by a later `BufGet` after an
+    // intervening rebind `Fill(r0, another_view)`: must refuse rewriting `s_shared` in BOTH `OpId`
+    // orders (`bufget_first` false and true).
+    for bufget_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let t_buf = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_a = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_other = blood.push_id(mut g.temps, blood.Ordinal.of(5))
+        let t_idx = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t_b = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0 = pt_place(mut g, r0, [], 5)
+        let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+        let pl_tbuf = pt_place(mut g, .Temp { temp: t_buf }, [], 2)
+        let s_r0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(0) })
+        let op_r0 = blood.push_id(mut g.ops, .Read { dst: t_buf, site: s_r0 })
+        let s_shared = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_tbuf, how: .View, op: blood.Ordinal.of(if bufget_first { 2 } else { 1 }) })
+        let op_a: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_b: blood.cfg.OpId = blood.Ordinal.of(0)
+        if bufget_first {
+            op_b = blood.push_id(mut g.ops, .Intrinsic { dst: t_b, row: .BufGet, args: [.Site { site: s_shared }, .Temp { temp: t_idx }], type_args: [] })
+            op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_shared })
+        } else {
+            op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_shared })
+            op_b = blood.push_id(mut g.ops, .Intrinsic { dst: t_b, row: .BufGet, args: [.Site { site: s_shared }, .Temp { temp: t_idx }], type_args: [] })
+        }
+        let op_other = blood.push_id(mut g.ops, .Pure { dst: t_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_rebind = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_other })
+        let op_idx = blood.push_id(mut g.ops, .Pure { dst: t_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_r0, op_a, op_other, op_rebind, op_idx, op_b, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 5)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(6, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_shared).place).root == .Temp { temp: t_buf }
+    }
+
+    // 7. Transitive ordinary-Read chain across a root rebind (`t0 = Read(*r0); Fill(r0, other);
+    // t1 = Read(t0); t2 = BufGet(t1, idx)`): `t1`'s read must NOT rewrite past the intervening
+    // `Fill`, keeping `s_t1` rooted at `t0` in BOTH `OpId` visitation orders.
+    for bufget_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let t0 = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_other = blood.push_id(mut g.temps, blood.Ordinal.of(5))
+        let t1 = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_idx = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t2 = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0 = pt_place(mut g, r0, [], 5)
+        let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+        let pl_t0 = pt_place(mut g, .Temp { temp: t0 }, [], 2)
+        let pl_t1 = pt_place(mut g, .Temp { temp: t1 }, [], 2)
+        let s_r0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(0) })
+        let op_r0 = blood.push_id(mut g.ops, .Read { dst: t0, site: s_r0 })
+        let op_other = blood.push_id(mut g.ops, .Pure { dst: t_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_rebind = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_other })
+        let op_idx = blood.push_id(mut g.ops, .Pure { dst: t_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let s_t1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_t0, how: .View, op: blood.Ordinal.of(if bufget_first { 5 } else { 4 }) })
+        let s_t2 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_t1, how: .View, op: blood.Ordinal.of(if bufget_first { 4 } else { 5 }) })
+        let op_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_get: blood.cfg.OpId = blood.Ordinal.of(0)
+        if bufget_first {
+            op_get = blood.push_id(mut g.ops, .Intrinsic { dst: t2, row: .BufGet, args: [.Site { site: s_t2 }, .Temp { temp: t_idx }], type_args: [] })
+            op_r1 = blood.push_id(mut g.ops, .Read { dst: t1, site: s_t1 })
+        } else {
+            op_r1 = blood.push_id(mut g.ops, .Read { dst: t1, site: s_t1 })
+            op_get = blood.push_id(mut g.ops, .Intrinsic { dst: t2, row: .BufGet, args: [.Site { site: s_t2 }, .Temp { temp: t_idx }], type_args: [] })
+        }
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_r0, op_other, op_rebind, op_idx, op_r1, op_get, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 5)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(6, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_t1).place).root == .Temp { temp: t0 }
+        assert g.place_view(g.use_site(s_t2).place).root == .Temp { temp: t1 }
+    }
+
+    // 8. Ordinary borrowed `Read` whose `UseSite` is shared by a `Read` before
+    // `Fill(r0, another_view)` and a `BufSlice` after it: must refuse rewriting `s_shared` in BOTH
+    // `OpId` orders.
+    for slice_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let t_buf = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_a = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_other = blood.push_id(mut g.temps, blood.Ordinal.of(5))
+        let t_lo = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t_hi = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t_s = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0 = pt_place(mut g, r0, [], 5)
+        let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+        let pl_tbuf = pt_place(mut g, .Temp { temp: t_buf }, [], 2)
+        let s_r0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(0) })
+        let op_r0 = blood.push_id(mut g.ops, .Read { dst: t_buf, site: s_r0 })
+        let s_shared = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_tbuf, how: .View, op: blood.Ordinal.of(if slice_first { 2 } else { 1 }) })
+        let op_a: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_slice: blood.cfg.OpId = blood.Ordinal.of(0)
+        if slice_first {
+            op_slice = blood.push_id(mut g.ops, .Intrinsic { dst: t_s, row: .BufSlice, args: [.Site { site: s_shared }, .Temp { temp: t_lo }, .Temp { temp: t_hi }], type_args: [] })
+            op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_shared })
+        } else {
+            op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_shared })
+            op_slice = blood.push_id(mut g.ops, .Intrinsic { dst: t_s, row: .BufSlice, args: [.Site { site: s_shared }, .Temp { temp: t_lo }, .Temp { temp: t_hi }], type_args: [] })
+        }
+        let op_other = blood.push_id(mut g.ops, .Pure { dst: t_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_rebind = blood.push_id(mut g.ops, .Fill { dst: pl_r0, src: t_other })
+        let op_lo = blood.push_id(mut g.ops, .Pure { dst: t_lo, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_hi = blood.push_id(mut g.ops, .Pure { dst: t_hi, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_r0, op_a, op_other, op_rebind, op_lo, op_hi, op_slice, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 5)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(7, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_shared).place).root == .Temp { temp: t_buf }
+    }
+
+    // 9. Unplaced ordinary `Read` (both sharing `sun_1` with a `ret_temps` placed `Read` AND
+    // referencing `sun_only` exclusively with no placed user): `plan_borrowed_binds` must skip
+    // unplaced ops so neither site is rewritten (isolating the unplaced-op guard).
+    let gun = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.Ordinal.of(1) } }
+    let tun_0 = blood.push_id(mut gun.temps, blood.Ordinal.of(4))
+    let tun_dead = blood.push_id(mut gun.temps, blood.Ordinal.of(1))
+    let tun_only = blood.push_id(mut gun.temps, blood.Ordinal.of(1))
+    let tun_ret = blood.push_id(mut gun.temps, blood.Ordinal.of(1))
+    let plun_r0 = pt_place(mut gun, r0, [], 4)
+    let plun_t0 = pt_place(mut gun, .Temp { temp: tun_0 }, [.Deref, .Field { index: 0 }], 1)
+    let sun_0 = blood.push_id(mut gun.uses, blood.cfg.UseSite { place: plun_r0, how: .View, op: blood.Ordinal.of(0) })
+    let opun_r0 = blood.push_id(mut gun.ops, .Read { dst: tun_0, site: sun_0 })
+    let sun_1 = blood.push_id(mut gun.uses, blood.cfg.UseSite { place: plun_t0, how: .View, op: blood.Ordinal.of(3) })
+    let sun_only = blood.push_id(mut gun.uses, blood.cfg.UseSite { place: plun_t0, how: .View, op: blood.Ordinal.of(2) })
+    let _opun_unplaced = blood.push_id(mut gun.ops, .Read { dst: tun_dead, site: sun_1 })
+    let _opun_solo = blood.push_id(mut gun.ops, .Read { dst: tun_only, site: sun_only })
+    let opun_ret = blood.push_id(mut gun.ops, .Read { dst: tun_ret, site: sun_1 })
+    let _ = blood.push_id(mut gun.blocks, blood.cfg.Block { ops: [opun_r0, opun_ret], term: .Return { value: tun_ret }, loop_head: .None })
+    let envun = pt_borrow_env(gun, 4)
+    let ixun = plan_order(gun)
+    let pun = pt_plan_releases([.Read, .Read, .Read])
+    let fun = blood.Facts { sig: empty_sig(1), complete: true }
+    let _ = blood.push_id(mut fun.release, .Read)
+    let _ = blood.push_id(mut fun.release, .Read)
+    let _ = blood.push_id(mut fun.release, .Read)
+    let acts_un = PlanActs { drops: [], restores: [], unknown: [] }
+    let defsun = own_temp_defs(gun, .Unique)
+    let memoun = compiler.abi_memo(envun.module)
+    let lentun: Vec<bool> = []
+    let ctxun = PlanBorrowCtx { env: envun, ix: ixun, p: pun, defs: defsun, lent: lentun }
+    plan_borrowed_binds(ctxun, fun, [false, false, false, true], [], mut gun, mut memoun, mut acts_un)?
+    assert gun.place_view(gun.use_site(sun_1).place).root == .Temp { temp: tun_0 }
+    assert gun.place_view(gun.use_site(sun_only).place).root == .Temp { temp: tun_0 }
+
+    // 10. Two PLACED `Read`s sharing `s_both`, where one is eligible and the other is excluded via
+    // `ret_temps`: must refuse rewriting `s_both` in BOTH `OpId` visitation orders.
+    for ret_first in [false, true] {
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.Ordinal.of(1) } }
+        let t0 = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+        let t_ok = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_ret = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let pl_r0 = pt_place(mut g, r0, [], 4)
+        let pl_t0 = pt_place(mut g, .Temp { temp: t0 }, [.Deref, .Field { index: 0 }], 1)
+        let s0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0, how: .View, op: blood.Ordinal.of(0) })
+        let op_r0 = blood.push_id(mut g.ops, .Read { dst: t0, site: s0 })
+        let s_both = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_t0, how: .View, op: blood.Ordinal.of(if ret_first { 2 } else { 1 }) })
+        let op_ok: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_ret: blood.cfg.OpId = blood.Ordinal.of(0)
+        if ret_first {
+            op_ret = blood.push_id(mut g.ops, .Read { dst: t_ret, site: s_both })
+            op_ok = blood.push_id(mut g.ops, .Read { dst: t_ok, site: s_both })
+        } else {
+            op_ok = blood.push_id(mut g.ops, .Read { dst: t_ok, site: s_both })
+            op_ret = blood.push_id(mut g.ops, .Read { dst: t_ret, site: s_both })
+        }
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_r0, op_ok, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 4)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs { drops: [], restores: [], unknown: [] }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, [false, false, true], [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_both).place).root == .Temp { temp: t0 }
+    }
+
+    // 11. Intervening whole-value `Drop(r0)` on non-Copy paths (ordinary `Read` and `BufGet`):
+    // must refuse rewriting a shared `UseSite` past an intervening `Drop(r0)` in BOTH `OpId` orders.
+    for second_first in [false, true] {
+        // (a) Ordinary borrowed `Read` with `Drop(r0)` after `op_a` before `op_b`.
+        let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let t_buf = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_a = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+        let t_idx = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let t_b = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+        let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+        let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+        let pl_tbuf = pt_place(mut g, .Temp { temp: t_buf }, [], 2)
+        let s_r0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(0) })
+        let op_r0 = blood.push_id(mut g.ops, .Read { dst: t_buf, site: s_r0 })
+        let s_sh = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_tbuf, how: .View, op: blood.Ordinal.of(if second_first { 2 } else { 1 }) })
+        let op_a: blood.cfg.OpId = blood.Ordinal.of(0)
+        let op_b: blood.cfg.OpId = blood.Ordinal.of(0)
+        if second_first {
+            op_b = blood.push_id(mut g.ops, .Intrinsic { dst: t_b, row: .BufGet, args: [.Site { site: s_sh }, .Temp { temp: t_idx }], type_args: [] })
+            op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_sh })
+        } else {
+            op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_sh })
+            op_b = blood.push_id(mut g.ops, .Intrinsic { dst: t_b, row: .BufGet, args: [.Site { site: s_sh }, .Temp { temp: t_idx }], type_args: [] })
+        }
+        let op_idx = blood.push_id(mut g.ops, .Pure { dst: t_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_r0, op_a, op_idx, op_b, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+        let env = pt_borrow_env(g, 5)
+        let ix = plan_order(g)
+        let p = pt_plan_releases([.Read, .Read])
+        let f = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut f.release, .Read)
+        let _ = blood.push_id(mut f.release, .Read)
+        let acts = PlanActs {
+            drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: op_a }, kind: .Value }],
+            restores: [],
+            unknown: [.None],
+        }
+        let defs = own_temp_defs(g, .Unique)
+        let memo = compiler.abi_memo(env.module)
+        let lent: Vec<bool> = []
+        let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+        plan_borrowed_binds(ctx, f, Vec.filled(5, false), [], mut g, mut memo, mut acts)?
+        assert g.place_view(g.use_site(s_sh).place).root == .Temp { temp: t_buf }
+
+        // (b) Buffer-derived `BufGet` through shared view `r0: view buf<str>` with `Drop(r0)` after `op_r1` before `op_r2`.
+        let gb = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let tb_idx = blood.push_id(mut gb.temps, blood.TY_ZERO)
+        let tb_el = blood.push_id(mut gb.temps, blood.Ordinal.of(1))
+        let tb_r1 = blood.push_id(mut gb.temps, blood.Ordinal.of(1))
+        let tb_r2 = blood.push_id(mut gb.temps, blood.Ordinal.of(1))
+        let tb_ret = blood.push_id(mut gb.temps, blood.TY_ZERO)
+        let plb_r0d = pt_place(mut gb, r0, [.Deref], 2)
+        let plb_el = pt_place(mut gb, .Temp { temp: tb_el }, [], 1)
+        let opb_idx = blood.push_id(mut gb.ops, .Pure { dst: tb_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let sb_buf = blood.push_id(mut gb.uses, blood.cfg.UseSite { place: plb_r0d, how: .View, op: blood.Ordinal.of(1) })
+        let opb_get = blood.push_id(mut gb.ops, .Intrinsic { dst: tb_el, row: .BufGet, args: [.Site { site: sb_buf }, .Temp { temp: tb_idx }], type_args: [] })
+        let sb_sh = blood.push_id(mut gb.uses, blood.cfg.UseSite { place: plb_el, how: .View, op: blood.Ordinal.of(if second_first { 3 } else { 2 }) })
+        let opb_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opb_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if second_first {
+            opb_r2 = blood.push_id(mut gb.ops, .Read { dst: tb_r2, site: sb_sh })
+            opb_r1 = blood.push_id(mut gb.ops, .Read { dst: tb_r1, site: sb_sh })
+        } else {
+            opb_r1 = blood.push_id(mut gb.ops, .Read { dst: tb_r1, site: sb_sh })
+            opb_r2 = blood.push_id(mut gb.ops, .Read { dst: tb_r2, site: sb_sh })
+        }
+        let opb_ret = blood.push_id(mut gb.ops, .Pure { dst: tb_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gb.blocks, blood.cfg.Block { ops: [opb_idx, opb_get, opb_r1, opb_r2, opb_ret], term: .Return { value: tb_ret }, loop_head: .None })
+        let envb = pt_borrow_env(gb, 5)
+        let ixb = plan_order(gb)
+        let pb = pt_plan_releases([.Read, .Read])
+        let fb = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fb.release, .Read)
+        let _ = blood.push_id(mut fb.release, .Read)
+        let acts_b = PlanActs {
+            drops: [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: opb_r1 }, kind: .Value }],
+            restores: [],
+            unknown: [.None],
+        }
+        let defsb = own_temp_defs(gb, .Unique)
+        let memob = compiler.abi_memo(envb.module)
+        let lentb: Vec<bool> = []
+        let ctxb = PlanBorrowCtx { env: envb, ix: ixb, p: pb, defs: defsb, lent: lentb }
+        plan_borrowed_binds(ctxb, fb, Vec.filled(5, false), [], mut gb, mut memob, mut acts_b)?
+        assert gb.place_view(gb.use_site(sb_sh).place).root == .Temp { temp: tb_el }
+    }
+
+    // 12. Three-block cross-block drops (`BB0 -> BB1 -> BB2`) on non-Copy paths (ordinary `Read`
+    // and `BufGet`): drops at `AfterOp` in intermediate `BB1`, `BlockEntry(BB1)`, `BeforeTerm(BB0)`,
+    // and projected `Value` drops in `BB1` must all refuse rewriting the shared site in BOTH `OpId`
+    // visitation orders.
+    for second_first in [false, true] {
+        for drop_case in 0..4 {
+            // (a) Ordinary borrowed `Read` in BB0, intermediate drop in BB0 term or BB1, `BufGet` in BB2.
+            let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+            let t_buf = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+            let t_a = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+            let t_idx = blood.push_id(mut g.temps, blood.TY_ZERO)
+            let t_b = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+            let t_ret = blood.push_id(mut g.temps, blood.TY_ZERO)
+            let pl_r0d = pt_place(mut g, r0, [.Deref], 2)
+            let pl_tbuf = pt_place(mut g, .Temp { temp: t_buf }, [], 2)
+            let s_r0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_r0d, how: .View, op: blood.Ordinal.of(0) })
+            let op_r0 = blood.push_id(mut g.ops, .Read { dst: t_buf, site: s_r0 })
+            let s_sh = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pl_tbuf, how: .View, op: blood.Ordinal.of(if second_first { 2 } else { 1 }) })
+            let op_a: blood.cfg.OpId = blood.Ordinal.of(0)
+            let op_b: blood.cfg.OpId = blood.Ordinal.of(0)
+            if second_first {
+                op_b = blood.push_id(mut g.ops, .Intrinsic { dst: t_b, row: .BufGet, args: [.Site { site: s_sh }, .Temp { temp: t_idx }], type_args: [] })
+                op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_sh })
+            } else {
+                op_a = blood.push_id(mut g.ops, .Read { dst: t_a, site: s_sh })
+                op_b = blood.push_id(mut g.ops, .Intrinsic { dst: t_b, row: .BufGet, args: [.Site { site: s_sh }, .Temp { temp: t_idx }], type_args: [] })
+            }
+            let op_idx = blood.push_id(mut g.ops, .Pure { dst: t_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let op_ret = blood.push_id(mut g.ops, .Pure { dst: t_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_r0, op_a], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+            let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_idx], term: .Goto { to: blood.Ordinal.of(2) }, loop_head: .None })
+            let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op_b, op_ret], term: .Return { value: t_ret }, loop_head: .None })
+            let env = pt_borrow_env(g, 5)
+            let ix = plan_order(g)
+            let p = pt_plan_releases([.Read, .Read])
+            let f = blood.Facts { sig: empty_sig(1), complete: true }
+            let _ = blood.push_id(mut f.release, .Read)
+            let _ = blood.push_id(mut f.release, .Read)
+            let drop_at: blood.cfg.Point = if drop_case == 0 {
+                .AfterOp { op: op_idx }
+            } else if drop_case == 1 {
+                .BlockEntry { block: blood.Ordinal.of(1) }
+            } else if drop_case == 2 {
+                .BeforeTerm { block: blood.Ordinal.of(0) }
+            } else {
+                .AfterOp { op: op_idx }
+            }
+            let drop_steps: Vec<blood.cfg.Step> = if drop_case == 3 { [.Field { index: 0 }] } else { [] }
+            let acts = PlanActs {
+                drops: [blood.cfg.Drop { slot: 0, steps: move drop_steps, at: drop_at, kind: .Value }],
+                restores: [],
+                unknown: [.None],
+            }
+            let defs = own_temp_defs(g, .Unique)
+            let memo = compiler.abi_memo(env.module)
+            let lent: Vec<bool> = []
+            let ctx = PlanBorrowCtx { env, ix, p, defs, lent }
+            plan_borrowed_binds(ctx, f, Vec.filled(5, false), [], mut g, mut memo, mut acts)?
+            assert g.place_view(g.use_site(s_sh).place).root == .Temp { temp: t_buf }
+        }
+
+        // (b) Buffer-derived `BufGet` through shared view `r0: view buf<str>` in BB0, intermediate
+        // drop (AfterOp, BlockEntry, BeforeTerm, or projected) in BB0 term or BB1, consumer in BB2.
+        for drop_case in 0..4 {
+            let gb = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+            let tb_idx = blood.push_id(mut gb.temps, blood.TY_ZERO)
+            let tb_el = blood.push_id(mut gb.temps, blood.Ordinal.of(1))
+            let tb_r1 = blood.push_id(mut gb.temps, blood.Ordinal.of(1))
+            let tb_mid = blood.push_id(mut gb.temps, blood.TY_ZERO)
+            let tb_r2 = blood.push_id(mut gb.temps, blood.Ordinal.of(1))
+            let tb_ret = blood.push_id(mut gb.temps, blood.TY_ZERO)
+            let plb_r0d = pt_place(mut gb, r0, [.Deref], 2)
+            let plb_el = pt_place(mut gb, .Temp { temp: tb_el }, [], 1)
+            let opb_idx = blood.push_id(mut gb.ops, .Pure { dst: tb_idx, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let sb_buf = blood.push_id(mut gb.uses, blood.cfg.UseSite { place: plb_r0d, how: .View, op: blood.Ordinal.of(1) })
+            let opb_get = blood.push_id(mut gb.ops, .Intrinsic { dst: tb_el, row: .BufGet, args: [.Site { site: sb_buf }, .Temp { temp: tb_idx }], type_args: [] })
+            let sb_sh = blood.push_id(mut gb.uses, blood.cfg.UseSite { place: plb_el, how: .View, op: blood.Ordinal.of(if second_first { 3 } else { 2 }) })
+            let opb_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+            let opb_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+            if second_first {
+                opb_r2 = blood.push_id(mut gb.ops, .Read { dst: tb_r2, site: sb_sh })
+                opb_r1 = blood.push_id(mut gb.ops, .Read { dst: tb_r1, site: sb_sh })
+            } else {
+                opb_r1 = blood.push_id(mut gb.ops, .Read { dst: tb_r1, site: sb_sh })
+                opb_r2 = blood.push_id(mut gb.ops, .Read { dst: tb_r2, site: sb_sh })
+            }
+            let opb_mid = blood.push_id(mut gb.ops, .Pure { dst: tb_mid, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let opb_ret = blood.push_id(mut gb.ops, .Pure { dst: tb_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let _ = blood.push_id(mut gb.blocks, blood.cfg.Block { ops: [opb_idx, opb_get, opb_r1], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+            let _ = blood.push_id(mut gb.blocks, blood.cfg.Block { ops: [opb_mid], term: .Goto { to: blood.Ordinal.of(2) }, loop_head: .None })
+            let _ = blood.push_id(mut gb.blocks, blood.cfg.Block { ops: [opb_r2, opb_ret], term: .Return { value: tb_ret }, loop_head: .None })
+            let envb = pt_borrow_env(gb, 5)
+            let ixb = plan_order(gb)
+            let pb = pt_plan_releases([.Read, .Read])
+            let fb = blood.Facts { sig: empty_sig(1), complete: true }
+            let _ = blood.push_id(mut fb.release, .Read)
+            let _ = blood.push_id(mut fb.release, .Read)
+            let b_at: blood.cfg.Point = if drop_case == 0 {
+                .AfterOp { op: opb_mid }
+            } else if drop_case == 1 {
+                .BlockEntry { block: blood.Ordinal.of(1) }
+            } else if drop_case == 2 {
+                .BeforeTerm { block: blood.Ordinal.of(0) }
+            } else {
+                .AfterOp { op: opb_mid }
+            }
+            let b_steps: Vec<blood.cfg.Step> = if drop_case == 3 { [.Field { index: 0 }] } else { [] }
+            let acts_b = PlanActs {
+                drops: [blood.cfg.Drop { slot: 0, steps: move b_steps, at: b_at, kind: .Value }],
+                restores: [],
+                unknown: [.None],
+            }
+            let defsb = own_temp_defs(gb, .Unique)
+            let memob = compiler.abi_memo(envb.module)
+            let lentb: Vec<bool> = []
+            let ctxb = PlanBorrowCtx { env: envb, ix: ixb, p: pb, defs: defsb, lent: lentb }
+            plan_borrowed_binds(ctxb, fb, Vec.filled(6, false), [], mut gb, mut memob, mut acts_b)?
+            assert gb.place_view(gb.use_site(sb_sh).place).root == .Temp { temp: tb_el }
+        }
+    }
+
+    // 13. Multi-block cycle CFG reachability (`BB0(fb) -> BB1(tb) -> BB2(mid)`):
+    // - When `BB2` loops back to `BB1` (`fb -> tb -> mid -> tb`, avoiding `fb`), a `BlockEntry(BB2)`
+    //   or `AfterOp` drop in `BB2` (whole or projected) MUST block rewriting `sy_1`.
+    // - When `BB2` loops back to `BB0` (`fb -> tb -> mid -> fb -> tb`, re-executing `fb`), the drop
+    //   does NOT block and `sy_1` rewrites to `r0`.
+    for back_to_fb in [false, true] {
+        for drop_kind in 0..3 {
+            let gy = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+            let ty_0 = blood.push_id(mut gy.temps, blood.Ordinal.of(4))
+            let ty_1 = blood.push_id(mut gy.temps, blood.Ordinal.of(1))
+            let ty_cond = blood.push_id(mut gy.temps, blood.TY_ZERO)
+            let ty_mid = blood.push_id(mut gy.temps, blood.TY_ZERO)
+            let ty_ret = blood.push_id(mut gy.temps, blood.TY_ZERO)
+            let ply_r0 = pt_place(mut gy, r0, [], 4)
+            let ply_t0 = pt_place(mut gy, .Temp { temp: ty_0 }, [.Deref, .Field { index: 0 }], 1)
+            let sy_0 = blood.push_id(mut gy.uses, blood.cfg.UseSite { place: ply_r0, how: .View, op: blood.Ordinal.of(0) })
+            let opy_r0 = blood.push_id(mut gy.ops, .Read { dst: ty_0, site: sy_0 })
+            let sy_1 = blood.push_id(mut gy.uses, blood.cfg.UseSite { place: ply_t0, how: .View, op: blood.Ordinal.of(1) })
+            let opy_use = blood.push_id(mut gy.ops, .Read { dst: ty_1, site: sy_1 })
+            let opy_cond = blood.push_id(mut gy.ops, .Pure { dst: ty_cond, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let opy_mid = blood.push_id(mut gy.ops, .Pure { dst: ty_mid, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let opy_ret = blood.push_id(mut gy.ops, .Pure { dst: ty_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let _ = blood.push_id(mut gy.blocks, blood.cfg.Block { ops: [opy_r0], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+            let _ = blood.push_id(mut gy.blocks, blood.cfg.Block { ops: [opy_use, opy_cond], term: .Branch { cond: ty_cond, yes: blood.Ordinal.of(2), no: blood.Ordinal.of(3) }, loop_head: .None })
+            let _ = blood.push_id(mut gy.blocks, blood.cfg.Block { ops: [opy_mid], term: .Goto { to: blood.Ordinal.of(if back_to_fb { 0 } else { 1 }) }, loop_head: .None })
+            let _ = blood.push_id(mut gy.blocks, blood.cfg.Block { ops: [opy_ret], term: .Return { value: ty_ret }, loop_head: .None })
+            let envy = pt_borrow_env(gy, 4)
+            let ixy = plan_order(gy)
+            let py = pt_plan_releases([.Read, .Read])
+            let fy = blood.Facts { sig: empty_sig(1), complete: true }
+            let _ = blood.push_id(mut fy.release, .Read)
+            let _ = blood.push_id(mut fy.release, .Read)
+            let y_at: blood.cfg.Point = if drop_kind == 0 {
+                .BlockEntry { block: blood.Ordinal.of(2) }
+            } else {
+                .AfterOp { op: opy_mid }
+            }
+            let y_steps: Vec<blood.cfg.Step> = if drop_kind == 2 { [.Field { index: 0 }] } else { [] }
+            let acts_y = PlanActs {
+                drops: [blood.cfg.Drop { slot: 0, steps: move y_steps, at: y_at, kind: .Value }],
+                restores: [],
+                unknown: [.None],
+            }
+            let defsy = own_temp_defs(gy, .Unique)
+            let memoy = compiler.abi_memo(envy.module)
+            let lenty: Vec<bool> = []
+            let ctxy = PlanBorrowCtx { env: envy, ix: ixy, p: py, defs: defsy, lent: lenty }
+            plan_borrowed_binds(ctxy, fy, Vec.filled(5, false), [], mut gy, mut memoy, mut acts_y)?
+            if back_to_fb {
+                assert gy.place_view(gy.use_site(sy_1).place).root == r0
+            } else {
+                assert gy.place_view(gy.use_site(sy_1).place).root == .Temp { temp: ty_0 }
+            }
+        }
+    }
+
+    // 14. Non-owning slice header (`r0: [T]`, `BirTypeNode.Slice` + `Step.Element`): rebinding
+    // `r0` repoints the slice header (`own_repoints_view`), so BOTH shared-site `Read` + `Fill` +
+    // `BufGet` and chained `BufGet` across `Fill(r0, other)` must refuse rewriting in BOTH orders.
+    for rev in [false, true] {
+        // (a) Shared-site `Read` + `Fill(r0, other)` + `BufGet` through slice `r0: [buf<str>]`.
+        let gs = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let ts_i = blood.push_id(mut gs.temps, blood.TY_ZERO)
+        let ts_buf = blood.push_id(mut gs.temps, blood.Ordinal.of(2))
+        let ts_a = blood.push_id(mut gs.temps, blood.Ordinal.of(2))
+        let ts_other = blood.push_id(mut gs.temps, blood.Ordinal.of(6))
+        let ts_b = blood.push_id(mut gs.temps, blood.Ordinal.of(1))
+        let ts_ret = blood.push_id(mut gs.temps, blood.TY_ZERO)
+        let pls_r0 = pt_place(mut gs, r0, [], 6)
+        let pls_el = pt_place(mut gs, r0, [.Element { at: ts_i }], 2)
+        let pls_tbuf = pt_place(mut gs, .Temp { temp: ts_buf }, [], 2)
+        let ops_i = blood.push_id(mut gs.ops, .Pure { dst: ts_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let ss_r0 = blood.push_id(mut gs.uses, blood.cfg.UseSite { place: pls_el, how: .View, op: blood.Ordinal.of(1) })
+        let ops_r0 = blood.push_id(mut gs.ops, .Read { dst: ts_buf, site: ss_r0 })
+        let ss_sh = blood.push_id(mut gs.uses, blood.cfg.UseSite { place: pls_tbuf, how: .View, op: blood.Ordinal.of(if rev { 3 } else { 2 }) })
+        let ops_a: blood.cfg.OpId = blood.Ordinal.of(0)
+        let ops_b: blood.cfg.OpId = blood.Ordinal.of(0)
+        if rev {
+            ops_b = blood.push_id(mut gs.ops, .Intrinsic { dst: ts_b, row: .BufGet, args: [.Site { site: ss_sh }, .Temp { temp: ts_i }], type_args: [] })
+            ops_a = blood.push_id(mut gs.ops, .Read { dst: ts_a, site: ss_sh })
+        } else {
+            ops_a = blood.push_id(mut gs.ops, .Read { dst: ts_a, site: ss_sh })
+            ops_b = blood.push_id(mut gs.ops, .Intrinsic { dst: ts_b, row: .BufGet, args: [.Site { site: ss_sh }, .Temp { temp: ts_i }], type_args: [] })
+        }
+        let ops_other = blood.push_id(mut gs.ops, .Pure { dst: ts_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let ops_rebind = blood.push_id(mut gs.ops, .Fill { dst: pls_r0, src: ts_other })
+        let ops_ret = blood.push_id(mut gs.ops, .Pure { dst: ts_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gs.blocks, blood.cfg.Block { ops: [ops_i, ops_r0, ops_a, ops_other, ops_rebind, ops_b, ops_ret], term: .Return { value: ts_ret }, loop_head: .None })
+        let envs = pt_borrow_env(gs, 6)
+        envs.module.types.push(.Slice { elem: 2 })
+        envs.types.push(6)
+        let ixs = plan_order(gs)
+        let ps = pt_plan_releases([.Read, .Read])
+        let fs = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fs.release, .Read)
+        let _ = blood.push_id(mut fs.release, .Read)
+        let acts_s = PlanActs { drops: [], restores: [], unknown: [] }
+        let defss = own_temp_defs(gs, .Unique)
+        let memos = compiler.abi_memo(envs.module)
+        let lents: Vec<bool> = []
+        let ctxs = PlanBorrowCtx { env: envs, ix: ixs, p: ps, defs: defss, lent: lents }
+        plan_borrowed_binds(ctxs, fs, Vec.filled(6, false), [], mut gs, mut memos, mut acts_s)?
+        assert gs.place_view(gs.use_site(ss_sh).place).root == .Temp { temp: ts_buf }
+
+        // (b) Chained `BufGet` through slice `r0: [str]` across `Fill(r0, other)` in BOTH orders.
+        let gsb = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let tsb_i = blood.push_id(mut gsb.temps, blood.TY_ZERO)
+        let tsb_el = blood.push_id(mut gsb.temps, blood.Ordinal.of(1))
+        let tsb_r1 = blood.push_id(mut gsb.temps, blood.Ordinal.of(1))
+        let tsb_new = blood.push_id(mut gsb.temps, blood.Ordinal.of(6))
+        let tsb_r2 = blood.push_id(mut gsb.temps, blood.Ordinal.of(1))
+        let tsb_ret = blood.push_id(mut gsb.temps, blood.TY_ZERO)
+        let plsb_r0 = pt_place(mut gsb, r0, [], 6)
+        let plsb_el = pt_place(mut gsb, .Temp { temp: tsb_el }, [], 1)
+        let plsb_r1 = pt_place(mut gsb, .Temp { temp: tsb_r1 }, [], 1)
+        let opsb_i = blood.push_id(mut gsb.ops, .Pure { dst: tsb_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let ssb_buf = blood.push_id(mut gsb.uses, blood.cfg.UseSite { place: plsb_r0, how: .View, op: blood.Ordinal.of(1) })
+        let opsb_get = blood.push_id(mut gsb.ops, .Intrinsic { dst: tsb_el, row: .BufGet, args: [.Site { site: ssb_buf }, .Temp { temp: tsb_i }], type_args: [] })
+        let ssb_r1 = blood.push_id(mut gsb.uses, blood.cfg.UseSite { place: plsb_el, how: .View, op: blood.Ordinal.of(if rev { 3 } else { 2 }) })
+        let ssb_r2 = blood.push_id(mut gsb.uses, blood.cfg.UseSite { place: plsb_r1, how: .View, op: blood.Ordinal.of(if rev { 2 } else { 3 }) })
+        let opsb_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opsb_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if rev {
+            opsb_r2 = blood.push_id(mut gsb.ops, .Read { dst: tsb_r2, site: ssb_r2 })
+            opsb_r1 = blood.push_id(mut gsb.ops, .Read { dst: tsb_r1, site: ssb_r1 })
+        } else {
+            opsb_r1 = blood.push_id(mut gsb.ops, .Read { dst: tsb_r1, site: ssb_r1 })
+            opsb_r2 = blood.push_id(mut gsb.ops, .Read { dst: tsb_r2, site: ssb_r2 })
+        }
+        let opsb_new = blood.push_id(mut gsb.ops, .Pure { dst: tsb_new, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opsb_mut = blood.push_id(mut gsb.ops, .Fill { dst: plsb_r0, src: tsb_new })
+        let opsb_ret = blood.push_id(mut gsb.ops, .Pure { dst: tsb_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gsb.blocks, blood.cfg.Block { ops: [opsb_i, opsb_get, opsb_r1, opsb_new, opsb_mut, opsb_r2, opsb_ret], term: .Return { value: tsb_ret }, loop_head: .None })
+        let envsb = pt_borrow_env(gsb, 6)
+        envsb.module.types.push(.Slice { elem: 1 })
+        envsb.types.push(6)
+        let ixsb = plan_order(gsb)
+        let psb = pt_plan_releases([.Read, .Read, .Read])
+        let fsb = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fsb.release, .Read)
+        let _ = blood.push_id(mut fsb.release, .Read)
+        let _ = blood.push_id(mut fsb.release, .Read)
+        let acts_sb = PlanActs { drops: [], restores: [], unknown: [] }
+        let defssb = own_temp_defs(gsb, .Unique)
+        let memosb = compiler.abi_memo(envsb.module)
+        let lentsb: Vec<bool> = []
+        let ctxsb = PlanBorrowCtx { env: envsb, ix: ixsb, p: psb, defs: defssb, lent: lentsb }
+        plan_borrowed_binds(ctxsb, fsb, Vec.filled(6, false), [], mut gsb, mut memosb, mut acts_sb)?
+        assert gsb.place_view(gsb.use_site(ssb_r1).place).root == r0
+        assert gsb.place_view(gsb.use_site(ssb_r2).place).root == .Temp { temp: tsb_r1 }
+    }
+
+    // 15. Composite `Wrap { s: str, v: view Box }` holding a shared-view field:
+    // - mode 0: same-block disjoint sibling `Fill(r0.s, ...)` -> REWRITES.
+    // - mode 1: preceding cross-block disjoint sibling `Fill(r0.s, ...)` -> REWRITES.
+    // - mode 2: same-block rebind of the view field `Fill(r0.v, ...)` -> REFUSES.
+    // - mode 3: preceding cross-block same-field `Fill(r0.v, ...)` in BB0 before Read in BB1 -> REWRITES.
+    // - mode 4: intervening cross-block same-field `Fill(r0.v, ...)` in BB1 between Read in BB0 and Call in BB2 -> REFUSES.
+    for mode in 0..5 {
+        let gw = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let tw_0 = blood.push_id(mut gw.temps, blood.Ordinal.of(3))
+        let tw_a = blood.push_id(mut gw.temps, blood.Ordinal.of(1))
+        let writes_v = mode == 2 || mode == 3 || mode == 4
+        let tw_rep = blood.push_id(mut gw.temps, blood.Ordinal.of(if writes_v { 4 } else { 1 }))
+        let tw_call = blood.push_id(mut gw.temps, blood.TY_ZERO)
+        let plw_s = pt_place(mut gw, r0, [.Field { index: 0 }], 1)
+        let plw_v = pt_place(mut gw, r0, [.Field { index: 1 }], 4)
+        let plw_vd = pt_place(mut gw, r0, [.Field { index: 1 }, .Deref], 3)
+        let plw_t0f = pt_place(mut gw, .Temp { temp: tw_0 }, [.Field { index: 0 }], 1)
+        let sw_0 = blood.push_id(mut gw.uses, blood.cfg.UseSite { place: plw_vd, how: .View, op: blood.Ordinal.of(0) })
+        let opw_r0 = blood.push_id(mut gw.ops, .Read { dst: tw_0, site: sw_0 })
+        let sw_1 = blood.push_id(mut gw.uses, blood.cfg.UseSite { place: plw_t0f, how: .View, op: blood.Ordinal.of(1) })
+        let opw_a = blood.push_id(mut gw.ops, .Read { dst: tw_a, site: sw_1 })
+        let opw_rep = blood.push_id(mut gw.ops, .Pure { dst: tw_rep, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opw_fill = blood.push_id(mut gw.ops, .Fill { dst: if writes_v { plw_v } else { plw_s }, src: tw_rep })
+        let opw_call = blood.push_id(mut gw.ops, .Call { dst: tw_call, callee: .Slot { slot: 0 }, args: [.Site { site: sw_1 }], type_args: [], evidence: [], conventions: [.View] })
+        if mode == 1 || mode == 3 {
+            // Preceding cross-block write in BB0, read in BB1, call in BB2.
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_rep, opw_fill], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_r0, opw_a], term: .Goto { to: blood.Ordinal.of(2) }, loop_head: .None })
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_call], term: .Return { value: tw_call }, loop_head: .None })
+        } else if mode == 4 {
+            // Intervening cross-block write to `r0.v` in BB1 between read in BB0 and call in BB2.
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_r0, opw_a], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_rep, opw_fill], term: .Goto { to: blood.Ordinal.of(2) }, loop_head: .None })
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_call], term: .Return { value: tw_call }, loop_head: .None })
+        } else {
+            let _ = blood.push_id(mut gw.blocks, blood.cfg.Block { ops: [opw_r0, opw_a, opw_rep, opw_fill, opw_call], term: .Return { value: tw_call }, loop_head: .None })
+        }
+        let envw = pt_borrow_env(gw, 6)
+        envw.module.structs.push(compiler.BirStructDef {
+            def: 1,
+            fields: [compiler.BirField { name: "s", ty: 1 }, compiler.BirField { name: "v", ty: 4 }],
+            field_ranges: [.None, .None],
+        })
+        envw.module.types.push(.Struct { def: 1 })
+        envw.types.push(6)
+        let ixw = plan_order(gw)
+        let pw = pt_plan_releases([.Read, .Read])
+        let fw = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fw.release, .Read)
+        let _ = blood.push_id(mut fw.release, .Read)
+        let acts_w = PlanActs { drops: [], restores: [], unknown: [] }
+        let defsw = own_temp_defs(gw, .Unique)
+        let memow = compiler.abi_memo(envw.module)
+        let lentw: Vec<bool> = []
+        let ctxw = PlanBorrowCtx { env: envw, ix: ixw, p: pw, defs: defsw, lent: lentw }
+        plan_borrowed_binds(ctxw, fw, Vec.filled(4, false), [], mut gw, mut memow, mut acts_w)?
+        if mode == 2 || mode == 4 {
+            assert gw.place_view(gw.use_site(sw_1).place).root == .Temp { temp: tw_0 }
+        } else {
+            assert gw.place_view(gw.use_site(sw_1).place).root == r0
+        }
+    }
+
+    // 16. Composite `Wrap { s: str, v: [str] }` chained `BufGet` across disjoint sibling mutation
+    // `Fill(r0.s, replacement)`: `r0.v` stays untouched so BOTH `s_r1` and `s_r2` rewrite to `r0`
+    // in BOTH `OpId` visitation orders.
+    for r2_first in [false, true] {
+        let gwb = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let twb_i = blood.push_id(mut gwb.temps, blood.TY_ZERO)
+        let twb_el = blood.push_id(mut gwb.temps, blood.Ordinal.of(1))
+        let twb_r1 = blood.push_id(mut gwb.temps, blood.Ordinal.of(1))
+        let twb_rep = blood.push_id(mut gwb.temps, blood.Ordinal.of(1))
+        let twb_r2 = blood.push_id(mut gwb.temps, blood.Ordinal.of(1))
+        let twb_ret = blood.push_id(mut gwb.temps, blood.TY_ZERO)
+        let plwb_s = pt_place(mut gwb, r0, [.Field { index: 0 }], 1)
+        let plwb_v = pt_place(mut gwb, r0, [.Field { index: 1 }], 6)
+        let plwb_el = pt_place(mut gwb, .Temp { temp: twb_el }, [], 1)
+        let plwb_r1 = pt_place(mut gwb, .Temp { temp: twb_r1 }, [], 1)
+        let opwb_i = blood.push_id(mut gwb.ops, .Pure { dst: twb_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let swb_buf = blood.push_id(mut gwb.uses, blood.cfg.UseSite { place: plwb_v, how: .View, op: blood.Ordinal.of(1) })
+        let opwb_get = blood.push_id(mut gwb.ops, .Intrinsic { dst: twb_el, row: .BufGet, args: [.Site { site: swb_buf }, .Temp { temp: twb_i }], type_args: [] })
+        let swb_r1 = blood.push_id(mut gwb.uses, blood.cfg.UseSite { place: plwb_el, how: .View, op: blood.Ordinal.of(if r2_first { 3 } else { 2 }) })
+        let swb_r2 = blood.push_id(mut gwb.uses, blood.cfg.UseSite { place: plwb_r1, how: .View, op: blood.Ordinal.of(if r2_first { 2 } else { 3 }) })
+        let opwb_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opwb_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if r2_first {
+            opwb_r2 = blood.push_id(mut gwb.ops, .Read { dst: twb_r2, site: swb_r2 })
+            opwb_r1 = blood.push_id(mut gwb.ops, .Read { dst: twb_r1, site: swb_r1 })
+        } else {
+            opwb_r1 = blood.push_id(mut gwb.ops, .Read { dst: twb_r1, site: swb_r1 })
+            opwb_r2 = blood.push_id(mut gwb.ops, .Read { dst: twb_r2, site: swb_r2 })
+        }
+        let opwb_rep = blood.push_id(mut gwb.ops, .Pure { dst: twb_rep, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opwb_fill = blood.push_id(mut gwb.ops, .Fill { dst: plwb_s, src: twb_rep })
+        let opwb_ret = blood.push_id(mut gwb.ops, .Pure { dst: twb_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gwb.blocks, blood.cfg.Block { ops: [opwb_i, opwb_get, opwb_r1, opwb_rep, opwb_fill, opwb_r2, opwb_ret], term: .Return { value: twb_ret }, loop_head: .None })
+        let envwb = pt_borrow_env(gwb, 7)
+        envwb.module.types.push(.Slice { elem: 1 })
+        envwb.types.push(6)
+        envwb.module.structs.push(compiler.BirStructDef {
+            def: 1,
+            fields: [compiler.BirField { name: "s", ty: 1 }, compiler.BirField { name: "v", ty: 6 }],
+            field_ranges: [.None, .None],
+        })
+        envwb.module.types.push(.Struct { def: 1 })
+        envwb.types.push(7)
+        let ixwb = plan_order(gwb)
+        let pwb = pt_plan_releases([.Read, .Read, .Read])
+        let fwb = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fwb.release, .Read)
+        let _ = blood.push_id(mut fwb.release, .Read)
+        let _ = blood.push_id(mut fwb.release, .Read)
+        let acts_wb = PlanActs { drops: [], restores: [], unknown: [] }
+        let defswb = own_temp_defs(gwb, .Unique)
+        let memowb = compiler.abi_memo(envwb.module)
+        let lentwb: Vec<bool> = []
+        let ctxwb = PlanBorrowCtx { env: envwb, ix: ixwb, p: pwb, defs: defswb, lent: lentwb }
+        plan_borrowed_binds(ctxwb, fwb, Vec.filled(6, false), [], mut gwb, mut memowb, mut acts_wb)?
+        assert gwb.place_view(gwb.use_site(swb_r1).place).root == r0
+        assert gwb.place_view(gwb.use_site(swb_r2).place).root == r0
+    }
+
+    // 17. Whole-slice local (`r0: [str]`, empty prefix) initialized in BB0 before `BufGet(r0, i)`
+    // and chained across BB0 -> BB1: BOTH `OpId` visitation orders (`t1` first vs `t2` first) must
+    // exclude the preceding `Fill` and rewrite BOTH `s_r1` and `s_r2` to `r0`.
+    for r2_first in [false, true] {
+        let gws = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+        let tws_src = blood.push_id(mut gws.temps, blood.Ordinal.of(6))
+        let tws_i = blood.push_id(mut gws.temps, blood.TY_ZERO)
+        let tws_el = blood.push_id(mut gws.temps, blood.Ordinal.of(1))
+        let tws_r1 = blood.push_id(mut gws.temps, blood.Ordinal.of(1))
+        let tws_r2 = blood.push_id(mut gws.temps, blood.Ordinal.of(1))
+        let tws_ret = blood.push_id(mut gws.temps, blood.TY_ZERO)
+        let plws_r0 = pt_place(mut gws, r0, [], 6)
+        let plws_el = pt_place(mut gws, .Temp { temp: tws_el }, [], 1)
+        let plws_r1 = pt_place(mut gws, .Temp { temp: tws_r1 }, [], 1)
+        let opws_src = blood.push_id(mut gws.ops, .Pure { dst: tws_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opws_fill = blood.push_id(mut gws.ops, .Fill { dst: plws_r0, src: tws_src })
+        let opws_i = blood.push_id(mut gws.ops, .Pure { dst: tws_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let sws_buf = blood.push_id(mut gws.uses, blood.cfg.UseSite { place: plws_r0, how: .View, op: blood.Ordinal.of(3) })
+        let opws_get = blood.push_id(mut gws.ops, .Intrinsic { dst: tws_el, row: .BufGet, args: [.Site { site: sws_buf }, .Temp { temp: tws_i }], type_args: [] })
+        let sws_r1 = blood.push_id(mut gws.uses, blood.cfg.UseSite { place: plws_el, how: .View, op: blood.Ordinal.of(if r2_first { 5 } else { 4 }) })
+        let sws_r2 = blood.push_id(mut gws.uses, blood.cfg.UseSite { place: plws_r1, how: .View, op: blood.Ordinal.of(if r2_first { 4 } else { 5 }) })
+        let opws_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opws_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if r2_first {
+            opws_r2 = blood.push_id(mut gws.ops, .Read { dst: tws_r2, site: sws_r2 })
+            opws_r1 = blood.push_id(mut gws.ops, .Read { dst: tws_r1, site: sws_r1 })
+        } else {
+            opws_r1 = blood.push_id(mut gws.ops, .Read { dst: tws_r1, site: sws_r1 })
+            opws_r2 = blood.push_id(mut gws.ops, .Read { dst: tws_r2, site: sws_r2 })
+        }
+        let opws_ret = blood.push_id(mut gws.ops, .Pure { dst: tws_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gws.blocks, blood.cfg.Block { ops: [opws_src, opws_fill, opws_i, opws_get, opws_r1], term: .Goto { to: blood.Ordinal.of(1) }, loop_head: .None })
+        let _ = blood.push_id(mut gws.blocks, blood.cfg.Block { ops: [opws_r2, opws_ret], term: .Return { value: tws_ret }, loop_head: .None })
+        let envws = pt_borrow_env(gws, 6)
+        envws.module.types.push(.Slice { elem: 1 })
+        envws.types.push(6)
+        let ixws = plan_order(gws)
+        let pws = pt_plan_releases([.Read, .Read, .Read])
+        let fws = blood.Facts { sig: empty_sig(0), complete: true }
+        let _ = blood.push_id(mut fws.release, .Read)
+        let _ = blood.push_id(mut fws.release, .Read)
+        let _ = blood.push_id(mut fws.release, .Read)
+        let acts_ws = PlanActs { drops: [], restores: [], unknown: [] }
+        let defsws = own_temp_defs(gws, .Unique)
+        let memows = compiler.abi_memo(envws.module)
+        let lentws: Vec<bool> = []
+        let ctxws = PlanBorrowCtx { env: envws, ix: ixws, p: pws, defs: defsws, lent: lentws }
+        plan_borrowed_binds(ctxws, fws, Vec.filled(6, false), [], mut gws, mut memows, mut acts_ws)?
+        assert gws.place_view(gws.use_site(sws_r1).place).root == r0
+        assert gws.place_view(gws.use_site(sws_r2).place).root == r0
+    }
+
+    // 18. `UnionField` prefix overlap: distinct sibling union arms share storage and MUST overlap
+    // even when nested field indices differ; identical union arms keep comparing nested fields.
+    assert plan_steps_overlap_prefix([.UnionField { index: 1 }, .Field { index: 1 }], [.UnionField { index: 0 }, .Field { index: 0 }], 2)
+    assert !plan_steps_overlap_prefix([.UnionField { index: 0 }, .Field { index: 1 }], [.UnionField { index: 0 }, .Field { index: 0 }], 2)
+    assert plan_steps_overlap_prefix([.UnionField { index: 1 }], [.UnionField { index: 0 }, .Field { index: 0 }], 2)
+    // End-to-end union `BufGet` + sibling-arm `Fill` (`U { a: { s: [str], n: u64 }, b: { n: u64, s: [str] } }`):
+    // `r0.a.s` and `r0.b.s` overlap physically, so rewriting `s_u` MUST be refused in BOTH `OpId` orders.
+    for rev in [false, true] {
+        let gu2 = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let tu2_i = blood.push_id(mut gu2.temps, blood.TY_ZERO)
+        let tu2_el = blood.push_id(mut gu2.temps, blood.Ordinal.of(1))
+        let tu2_r1 = blood.push_id(mut gu2.temps, blood.Ordinal.of(1))
+        let tu2_other = blood.push_id(mut gu2.temps, blood.Ordinal.of(6))
+        let tu2_r2 = blood.push_id(mut gu2.temps, blood.Ordinal.of(1))
+        let tu2_ret = blood.push_id(mut gu2.temps, blood.TY_ZERO)
+        let plu2_as = pt_place(mut gu2, r0, [.UnionField { index: 0 }, .Field { index: 0 }], 6)
+        let plu2_bs = pt_place(mut gu2, r0, [.UnionField { index: 1 }, .Field { index: 1 }], 6)
+        let plu2_el = pt_place(mut gu2, .Temp { temp: tu2_el }, [], 1)
+        let opu2_i = blood.push_id(mut gu2.ops, .Pure { dst: tu2_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let su2_buf = blood.push_id(mut gu2.uses, blood.cfg.UseSite { place: plu2_as, how: .View, op: blood.Ordinal.of(1) })
+        let opu2_get = blood.push_id(mut gu2.ops, .Intrinsic { dst: tu2_el, row: .BufGet, args: [.Site { site: su2_buf }, .Temp { temp: tu2_i }], type_args: [] })
+        let su2_sh = blood.push_id(mut gu2.uses, blood.cfg.UseSite { place: plu2_el, how: .View, op: blood.Ordinal.of(if rev { 3 } else { 2 }) })
+        let opu2_r1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opu2_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if rev {
+            opu2_r2 = blood.push_id(mut gu2.ops, .Read { dst: tu2_r2, site: su2_sh })
+            opu2_r1 = blood.push_id(mut gu2.ops, .Read { dst: tu2_r1, site: su2_sh })
+        } else {
+            opu2_r1 = blood.push_id(mut gu2.ops, .Read { dst: tu2_r1, site: su2_sh })
+            opu2_r2 = blood.push_id(mut gu2.ops, .Read { dst: tu2_r2, site: su2_sh })
+        }
+        let opu2_other = blood.push_id(mut gu2.ops, .Pure { dst: tu2_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opu2_fill = blood.push_id(mut gu2.ops, .Fill { dst: plu2_bs, src: tu2_other })
+        let opu2_ret = blood.push_id(mut gu2.ops, .Pure { dst: tu2_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gu2.blocks, blood.cfg.Block { ops: [opu2_i, opu2_get, opu2_r1, opu2_other, opu2_fill, opu2_r2, opu2_ret], term: .Return { value: tu2_ret }, loop_head: .None })
+        let envu2 = pt_borrow_env(gu2, 9)
+        // 6: [str], 7: struct A { s: [str], n: u64 }, 8: struct B { n: u64, s: [str] }, 9: union U { a: A, b: B }
+        envu2.module.types.push(.Slice { elem: 1 })
+        envu2.types.push(6)
+        envu2.module.structs.push(compiler.BirStructDef {
+            def: 1,
+            fields: [compiler.BirField { name: "s", ty: 6 }, compiler.BirField { name: "n", ty: 0 }],
+            field_ranges: [.None, .None],
+        })
+        envu2.module.types.push(.Struct { def: 1 })
+        envu2.types.push(7)
+        envu2.module.structs.push(compiler.BirStructDef {
+            def: 2,
+            fields: [compiler.BirField { name: "n", ty: 0 }, compiler.BirField { name: "s", ty: 6 }],
+            field_ranges: [.None, .None],
+        })
+        envu2.module.types.push(.Struct { def: 2 })
+        envu2.types.push(8)
+        envu2.module.structs.push(compiler.BirStructDef {
+            def: 3,
+            fields: [compiler.BirField { name: "a", ty: 7 }, compiler.BirField { name: "b", ty: 8 }],
+            field_ranges: [.None, .None],
+        })
+        envu2.module.types.push(.Struct { def: 3 })
+        envu2.types.push(9)
+        let ixu2 = plan_order(gu2)
+        let pu2 = pt_plan_releases([.Read, .Read])
+        let fu2 = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fu2.release, .Read)
+        let _ = blood.push_id(mut fu2.release, .Read)
+        let acts_u2 = PlanActs { drops: [], restores: [], unknown: [] }
+        let defsu2 = own_temp_defs(gu2, .Unique)
+        let memou2 = compiler.abi_memo(envu2.module)
+        let lentu2: Vec<bool> = []
+        let ctxu2 = PlanBorrowCtx { env: envu2, ix: ixu2, p: pu2, defs: defsu2, lent: lentu2 }
+        plan_borrowed_binds(ctxu2, fu2, Vec.filled(6, false), [], mut gu2, mut memou2, mut acts_u2)?
+        assert gu2.place_view(gu2.use_site(su2_sh).place).root == .Temp { temp: tu2_el }
+    }
+
+    // 19. Aggregate-mediated `BufGet` (`t0 = Read(r0); t1 = BufGet(t0.v, i); Fill(r0.s, rep);
+    // t2 = Read(t1)` on `Wrap { s: str, v: [str] }`): preserving `buf_prefix_len` across the
+    // intermediate read keeps BOTH `OpId` visitation orders (`t1` first vs `t2` first) rewriting to `r0`.
+    for t2_first in [false, true] {
+        let ga = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let ta_0 = blood.push_id(mut ga.temps, blood.Ordinal.of(7))
+        let ta_i = blood.push_id(mut ga.temps, blood.TY_ZERO)
+        let ta_1 = blood.push_id(mut ga.temps, blood.Ordinal.of(1))
+        let ta_rep = blood.push_id(mut ga.temps, blood.Ordinal.of(1))
+        let ta_2 = blood.push_id(mut ga.temps, blood.Ordinal.of(1))
+        let ta_ret = blood.push_id(mut ga.temps, blood.TY_ZERO)
+        let pla_r0 = pt_place(mut ga, r0, [], 7)
+        let pla_s = pt_place(mut ga, r0, [.Field { index: 0 }], 1)
+        let pla_t0v = pt_place(mut ga, .Temp { temp: ta_0 }, [.Field { index: 1 }], 6)
+        let pla_t1 = pt_place(mut ga, .Temp { temp: ta_1 }, [], 1)
+        let sa_r0 = blood.push_id(mut ga.uses, blood.cfg.UseSite { place: pla_r0, how: .View, op: blood.Ordinal.of(0) })
+        let opa_r0 = blood.push_id(mut ga.ops, .Read { dst: ta_0, site: sa_r0 })
+        let opa_i = blood.push_id(mut ga.ops, .Pure { dst: ta_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let sa_t0v = blood.push_id(mut ga.uses, blood.cfg.UseSite { place: pla_t0v, how: .View, op: blood.Ordinal.of(if t2_first { 3 } else { 2 }) })
+        let sa_t1 = blood.push_id(mut ga.uses, blood.cfg.UseSite { place: pla_t1, how: .View, op: blood.Ordinal.of(if t2_first { 2 } else { 3 }) })
+        let opa_get: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opa_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if t2_first {
+            opa_r2 = blood.push_id(mut ga.ops, .Read { dst: ta_2, site: sa_t1 })
+            opa_get = blood.push_id(mut ga.ops, .Intrinsic { dst: ta_1, row: .BufGet, args: [.Site { site: sa_t0v }, .Temp { temp: ta_i }], type_args: [] })
+        } else {
+            opa_get = blood.push_id(mut ga.ops, .Intrinsic { dst: ta_1, row: .BufGet, args: [.Site { site: sa_t0v }, .Temp { temp: ta_i }], type_args: [] })
+            opa_r2 = blood.push_id(mut ga.ops, .Read { dst: ta_2, site: sa_t1 })
+        }
+        let opa_rep = blood.push_id(mut ga.ops, .Pure { dst: ta_rep, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opa_fill = blood.push_id(mut ga.ops, .Fill { dst: pla_s, src: ta_rep })
+        let opa_ret = blood.push_id(mut ga.ops, .Pure { dst: ta_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut ga.blocks, blood.cfg.Block { ops: [opa_r0, opa_i, opa_get, opa_rep, opa_fill, opa_r2, opa_ret], term: .Return { value: ta_ret }, loop_head: .None })
+        let enva = pt_borrow_env(ga, 7)
+        enva.module.types.push(.Slice { elem: 1 })
+        enva.types.push(6)
+        enva.module.structs.push(compiler.BirStructDef {
+            def: 1,
+            fields: [compiler.BirField { name: "s", ty: 1 }, compiler.BirField { name: "v", ty: 6 }],
+            field_ranges: [.None, .None],
+        })
+        enva.module.types.push(.Struct { def: 1 })
+        enva.types.push(7)
+        let ixa = plan_order(ga)
+        let pa = pt_plan_releases([.Read, .Read, .Read])
+        let fa = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fa.release, .Read)
+        let _ = blood.push_id(mut fa.release, .Read)
+        let _ = blood.push_id(mut fa.release, .Read)
+        let acts_a = PlanActs { drops: [], restores: [], unknown: [] }
+        let defsa = own_temp_defs(ga, .Unique)
+        let memoa = compiler.abi_memo(enva.module)
+        let lenta: Vec<bool> = []
+        let ctxa = PlanBorrowCtx { env: enva, ix: ixa, p: pa, defs: defsa, lent: lenta }
+        plan_borrowed_binds(ctxa, fa, Vec.filled(6, false), [], mut ga, mut memoa, mut acts_a)?
+        assert ga.place_view(ga.use_site(sa_t0v).place).root == r0
+        assert ga.place_view(ga.use_site(sa_t1).place).root == r0
+    }
+
+    // 20. Direct terminal slice header (`t0 = Read(r0); BufLen(t0); Fill/Drop(r0); BufGet(t0, i)`
+    // sharing `sd2_sh` across two eligible rewrite initiators): `plan_repointable_prefix_len`
+    // recognizes the terminal `.Slice` header and refuses rewriting across an intervening `Fill` or
+    // `Drop(r0)` in BOTH `OpId` visitation orders (`BufLen` first and `BufGet` first).
+    for is_drop in [false, true] {
+        for rev in [false, true] {
+            let gd2 = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+            let td2_0 = blood.push_id(mut gd2.temps, blood.Ordinal.of(6))
+            let td2_a = blood.push_id(mut gd2.temps, blood.TY_ZERO)
+            let td2_other = blood.push_id(mut gd2.temps, blood.Ordinal.of(6))
+            let td2_i = blood.push_id(mut gd2.temps, blood.TY_ZERO)
+            let td2_b = blood.push_id(mut gd2.temps, blood.Ordinal.of(1))
+            let td2_ret = blood.push_id(mut gd2.temps, blood.TY_ZERO)
+            let pld2_r0 = pt_place(mut gd2, r0, [], 6)
+            let pld2_t0 = pt_place(mut gd2, .Temp { temp: td2_0 }, [], 6)
+            let sd2_r0 = blood.push_id(mut gd2.uses, blood.cfg.UseSite { place: pld2_r0, how: .View, op: blood.Ordinal.of(0) })
+            let opd2_r0 = blood.push_id(mut gd2.ops, .Read { dst: td2_0, site: sd2_r0 })
+            let sd2_sh = blood.push_id(mut gd2.uses, blood.cfg.UseSite { place: pld2_t0, how: .View, op: blood.Ordinal.of(if rev { 2 } else { 1 }) })
+            let opd2_a: blood.cfg.OpId = blood.Ordinal.of(0)
+            let opd2_b: blood.cfg.OpId = blood.Ordinal.of(0)
+            if rev {
+                opd2_b = blood.push_id(mut gd2.ops, .Intrinsic { dst: td2_b, row: .BufGet, args: [.Site { site: sd2_sh }, .Temp { temp: td2_i }], type_args: [] })
+                opd2_a = blood.push_id(mut gd2.ops, .Intrinsic { dst: td2_a, row: .BufLen, args: [.Site { site: sd2_sh }], type_args: [] })
+            } else {
+                opd2_a = blood.push_id(mut gd2.ops, .Intrinsic { dst: td2_a, row: .BufLen, args: [.Site { site: sd2_sh }], type_args: [] })
+                opd2_b = blood.push_id(mut gd2.ops, .Intrinsic { dst: td2_b, row: .BufGet, args: [.Site { site: sd2_sh }, .Temp { temp: td2_i }], type_args: [] })
+            }
+            let opd2_other = blood.push_id(mut gd2.ops, .Pure { dst: td2_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let opd2_fill = blood.push_id(mut gd2.ops, .Fill { dst: pld2_r0, src: td2_other })
+            let opd2_i = blood.push_id(mut gd2.ops, .Pure { dst: td2_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let opd2_ret = blood.push_id(mut gd2.ops, .Pure { dst: td2_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            if is_drop {
+                let _ = blood.push_id(mut gd2.blocks, blood.cfg.Block { ops: [opd2_r0, opd2_a, opd2_i, opd2_b, opd2_ret], term: .Return { value: td2_ret }, loop_head: .None })
+            } else {
+                let _ = blood.push_id(mut gd2.blocks, blood.cfg.Block { ops: [opd2_r0, opd2_a, opd2_other, opd2_fill, opd2_i, opd2_b, opd2_ret], term: .Return { value: td2_ret }, loop_head: .None })
+            }
+            let envd2 = pt_borrow_env(gd2, 6)
+            envd2.module.types.push(.Slice { elem: 1 })
+            envd2.types.push(6)
+            let ixd2 = plan_order(gd2)
+            let pd2 = pt_plan_releases([.Read, .Read])
+            let fd2 = blood.Facts { sig: empty_sig(1), complete: true }
+            let _ = blood.push_id(mut fd2.release, .Read)
+            let _ = blood.push_id(mut fd2.release, .Read)
+            let d2_drops: Vec<blood.cfg.Drop> = if is_drop {
+                [blood.cfg.Drop { slot: 0, steps: [], at: .AfterOp { op: opd2_a }, kind: .Value }]
+            } else { [] }
+            let d2_unk: Vec<Option<(u64, bool)>> = if is_drop { [.None] } else { [] }
+            let acts_d2 = PlanActs { drops: move d2_drops, restores: [], unknown: move d2_unk }
+            let defsd2 = own_temp_defs(gd2, .Unique)
+            let memod2 = compiler.abi_memo(envd2.module)
+            let lentd2: Vec<bool> = []
+            let ctxd2 = PlanBorrowCtx { env: envd2, ix: ixd2, p: pd2, defs: defsd2, lent: lentd2 }
+            plan_borrowed_binds(ctxd2, fd2, Vec.filled(6, false), [], mut gd2, mut memod2, mut acts_d2)?
+            assert gd2.place_view(gd2.use_site(sd2_sh).place).root == .Temp { temp: td2_0 }
+        }
+    }
+
+    // 20(b). Direct terminal shared-view cell (`r0: view Box`, `t0 = Read(r0); Fill(r0, other);
+    // Call(f, [t0])` with `View` convention): `plan_repointable_prefix_len` recognizes the
+    // terminal `.View` cell and refuses rewriting `sv_call` across the intervening `Fill(r0, other)`.
+    let gv = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+    let tv_0 = blood.push_id(mut gv.temps, blood.Ordinal.of(4))
+    let tv_other = blood.push_id(mut gv.temps, blood.Ordinal.of(4))
+    let tv_call = blood.push_id(mut gv.temps, blood.TY_ZERO)
+    let plv_r0 = pt_place(mut gv, r0, [], 4)
+    let plv_t0 = pt_place(mut gv, .Temp { temp: tv_0 }, [], 4)
+    let sv_r0 = blood.push_id(mut gv.uses, blood.cfg.UseSite { place: plv_r0, how: .View, op: blood.Ordinal.of(0) })
+    let opv_r0 = blood.push_id(mut gv.ops, .Read { dst: tv_0, site: sv_r0 })
+    let opv_other = blood.push_id(mut gv.ops, .Pure { dst: tv_other, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let opv_fill = blood.push_id(mut gv.ops, .Fill { dst: plv_r0, src: tv_other })
+    let sv_call = blood.push_id(mut gv.uses, blood.cfg.UseSite { place: plv_t0, how: .View, op: blood.Ordinal.of(3) })
+    let opv_call = blood.push_id(mut gv.ops, .Call { dst: tv_call, callee: .Slot { slot: 0 }, args: [.Site { site: sv_call }], type_args: [], evidence: [], conventions: [.View] })
+    let _ = blood.push_id(mut gv.blocks, blood.cfg.Block { ops: [opv_r0, opv_other, opv_fill, opv_call], term: .Return { value: tv_call }, loop_head: .None })
+    let envv = pt_borrow_env(gv, 4)
+    let ixv = plan_order(gv)
+    let pv = pt_plan_releases([.Read, .Read])
+    let fv = blood.Facts { sig: empty_sig(1), complete: true }
+    let _ = blood.push_id(mut fv.release, .Read)
+    let _ = blood.push_id(mut fv.release, .Read)
+    let acts_v = PlanActs { drops: [], restores: [], unknown: [] }
+    let defsv = own_temp_defs(gv, .Unique)
+    let memov = compiler.abi_memo(envv.module)
+    let lentv: Vec<bool> = []
+    let ctxv = PlanBorrowCtx { env: envv, ix: ixv, p: pv, defs: defsv, lent: lentv }
+    plan_borrowed_binds(ctxv, fv, Vec.filled(3, false), [], mut gv, mut memov, mut acts_v)?
+    assert gv.place_view(gv.use_site(sv_call).place).root == .Temp { temp: tv_0 }
+
+    // 21. Nested `BufGet` preserving accumulated `buf_prefix_len` (`t0 = BufGet(r0, i);
+    // t1 = BufGet(t0.v, j); Fill(r0[i].s, rep); t2 = Read(t1)` on `buf<Wrap { s: str, v: [str] }>`):
+    // BOTH `OpId` visitation orders (`t1` first vs `t2` first) recognize disjoint `r0[i].s` and
+    // rewrite BOTH `sn_t0v` and `sn_t1` to `r0`.
+    for t2_first in [false, true] {
+        let gn = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 1, ret: blood.TY_ZERO } }
+        let tn_i = blood.push_id(mut gn.temps, blood.TY_ZERO)
+        let tn_j = blood.push_id(mut gn.temps, blood.TY_ZERO)
+        let tn_0 = blood.push_id(mut gn.temps, blood.Ordinal.of(7))
+        let tn_1 = blood.push_id(mut gn.temps, blood.Ordinal.of(1))
+        let tn_rep = blood.push_id(mut gn.temps, blood.Ordinal.of(1))
+        let tn_2 = blood.push_id(mut gn.temps, blood.Ordinal.of(1))
+        let tn_ret = blood.push_id(mut gn.temps, blood.TY_ZERO)
+        let pln_r0 = pt_place(mut gn, r0, [], 8)
+        let pln_s = pt_place(mut gn, r0, [.Element { at: tn_i }, .Field { index: 0 }], 1)
+        let pln_t0v = pt_place(mut gn, .Temp { temp: tn_0 }, [.Field { index: 1 }], 6)
+        let pln_t1 = pt_place(mut gn, .Temp { temp: tn_1 }, [], 1)
+        let opn_i = blood.push_id(mut gn.ops, .Pure { dst: tn_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opn_j = blood.push_id(mut gn.ops, .Pure { dst: tn_j, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let sn_r0 = blood.push_id(mut gn.uses, blood.cfg.UseSite { place: pln_r0, how: .View, op: blood.Ordinal.of(2) })
+        let opn_g0 = blood.push_id(mut gn.ops, .Intrinsic { dst: tn_0, row: .BufGet, args: [.Site { site: sn_r0 }, .Temp { temp: tn_i }], type_args: [] })
+        let sn_t0v = blood.push_id(mut gn.uses, blood.cfg.UseSite { place: pln_t0v, how: .View, op: blood.Ordinal.of(if t2_first { 4 } else { 3 }) })
+        let sn_t1 = blood.push_id(mut gn.uses, blood.cfg.UseSite { place: pln_t1, how: .View, op: blood.Ordinal.of(if t2_first { 3 } else { 4 }) })
+        let opn_g1: blood.cfg.OpId = blood.Ordinal.of(0)
+        let opn_r2: blood.cfg.OpId = blood.Ordinal.of(0)
+        if t2_first {
+            opn_r2 = blood.push_id(mut gn.ops, .Read { dst: tn_2, site: sn_t1 })
+            opn_g1 = blood.push_id(mut gn.ops, .Intrinsic { dst: tn_1, row: .BufGet, args: [.Site { site: sn_t0v }, .Temp { temp: tn_j }], type_args: [] })
+        } else {
+            opn_g1 = blood.push_id(mut gn.ops, .Intrinsic { dst: tn_1, row: .BufGet, args: [.Site { site: sn_t0v }, .Temp { temp: tn_j }], type_args: [] })
+            opn_r2 = blood.push_id(mut gn.ops, .Read { dst: tn_2, site: sn_t1 })
+        }
+        let opn_rep = blood.push_id(mut gn.ops, .Pure { dst: tn_rep, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let opn_fill = blood.push_id(mut gn.ops, .Fill { dst: pln_s, src: tn_rep })
+        let opn_ret = blood.push_id(mut gn.ops, .Pure { dst: tn_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let _ = blood.push_id(mut gn.blocks, blood.cfg.Block { ops: [opn_i, opn_j, opn_g0, opn_g1, opn_rep, opn_fill, opn_r2, opn_ret], term: .Return { value: tn_ret }, loop_head: .None })
+        let envn = pt_borrow_env(gn, 8)
+        // 6: [str], 7: struct Wrap { s: str, v: [str] }, 8: buf<Wrap>
+        envn.module.types.push(.Slice { elem: 1 })
+        envn.types.push(6)
+        envn.module.structs.push(compiler.BirStructDef {
+            def: 1,
+            fields: [compiler.BirField { name: "s", ty: 1 }, compiler.BirField { name: "v", ty: 6 }],
+            field_ranges: [.None, .None],
+        })
+        envn.module.types.push(.Struct { def: 1 })
+        envn.types.push(7)
+        envn.module.types.push(.Buf { elem: 7 })
+        envn.types.push(8)
+        let ixn = plan_order(gn)
+        let pn = pt_plan_releases([.Read, .Read, .Read])
+        let fn_facts = blood.Facts { sig: empty_sig(1), complete: true }
+        let _ = blood.push_id(mut fn_facts.release, .Read)
+        let _ = blood.push_id(mut fn_facts.release, .Read)
+        let _ = blood.push_id(mut fn_facts.release, .Read)
+        let acts_n = PlanActs { drops: [], restores: [], unknown: [] }
+        let defsn = own_temp_defs(gn, .Unique)
+        let memon = compiler.abi_memo(envn.module)
+        let lentn: Vec<bool> = []
+        let ctxn = PlanBorrowCtx { env: envn, ix: ixn, p: pn, defs: defsn, lent: lentn }
+        plan_borrowed_binds(ctxn, fn_facts, Vec.filled(7, false), [], mut gn, mut memon, mut acts_n)?
+        assert gn.place_view(gn.use_site(sn_t0v).place).root == r0
+        assert gn.place_view(gn.use_site(sn_t1).place).root == r0
+    }
+
+    // 22. Scaling check across 16 distinct cross-block pairs (`BB_2k -> BB_2k+1`): each pair
+    // initializes its own single-store slice local `lk` in `BB_2k` before `BufGet` and consumes it
+    // in `BB_2k+1`. Verify all 16 rewrite cleanly AND that preceding source-block stores resolve in
+    // O(1) via `mut_op_off`/`mut_op_ids` with ZERO CFG reachability traversal (`!idx_sc.succ_built`).
+    let gsc = blood.cfg.Cfg { entry: blood.Ordinal.of(0), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
+    let tsc_ret = blood.push_id(mut gsc.temps, blood.TY_ZERO)
+    let sc_rels: Vec<blood.Release> = []
+    let sc_sites: Vec<blood.cfg.UseId> = []
+    let sc_pairs: Vec<(blood.cfg.Root, blood.cfg.OpId, blood.cfg.OpId)> = []
+    let n_sc: u64 = 16
+    for k in 0..n_sc {
+        let rk: blood.cfg.Root = .Local { local: blood.Ordinal.of(k) }
+        let t_src = blood.push_id(mut gsc.temps, blood.Ordinal.of(6))
+        let t_i = blood.push_id(mut gsc.temps, blood.TY_ZERO)
+        let t_el = blood.push_id(mut gsc.temps, blood.Ordinal.of(1))
+        let t_rd = blood.push_id(mut gsc.temps, blood.Ordinal.of(1))
+        let pl_rk = pt_place(mut gsc, rk, [], 6)
+        let pl_el = pt_place(mut gsc, .Temp { temp: t_el }, [], 1)
+        let op_src = blood.push_id(mut gsc.ops, .Pure { dst: t_src, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let op_fill = blood.push_id(mut gsc.ops, .Fill { dst: pl_rk, src: t_src })
+        let op_i = blood.push_id(mut gsc.ops, .Pure { dst: t_i, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        let s_buf = blood.push_id(mut gsc.uses, blood.cfg.UseSite { place: pl_rk, how: .View, op: blood.Ordinal.of(gsc.ops.rows.len()) })
+        sc_rels.push(.Read)
+        let op_get = blood.push_id(mut gsc.ops, .Intrinsic { dst: t_el, row: .BufGet, args: [.Site { site: s_buf }, .Temp { temp: t_i }], type_args: [] })
+        let s_rd = blood.push_id(mut gsc.uses, blood.cfg.UseSite { place: pl_el, how: .View, op: blood.Ordinal.of(gsc.ops.rows.len()) })
+        sc_rels.push(.Read)
+        sc_sites.push(s_rd)
+        let op_rd = blood.push_id(mut gsc.ops, .Read { dst: t_rd, site: s_rd })
+        sc_pairs.push((rk, op_get, op_rd))
+        let b_use: blood.cfg.BlockId = blood.Ordinal.of(2 * k + 1)
+        let _ = blood.push_id(mut gsc.blocks, blood.cfg.Block { ops: [op_src, op_fill, op_i, op_get], term: .Goto { to: b_use }, loop_head: .None })
+        if k + 1 < n_sc {
+            let b_next: blood.cfg.BlockId = blood.Ordinal.of(2 * k + 2)
+            let _ = blood.push_id(mut gsc.blocks, blood.cfg.Block { ops: [op_rd], term: .Goto { to: b_next }, loop_head: .None })
+        } else {
+            let op_ret = blood.push_id(mut gsc.ops, .Pure { dst: tsc_ret, scalar: .Lit { bits: 0 }, args: [], traps: false })
+            let _ = blood.push_id(mut gsc.blocks, blood.cfg.Block { ops: [op_rd, op_ret], term: .Return { value: tsc_ret }, loop_head: .None })
+        }
+    }
+    let envsc = pt_borrow_env(gsc, 6)
+    envsc.module.types.push(.Slice { elem: 1 })
+    envsc.types.push(6)
+    for sk in 1..n_sc {
+        envsc.header.slots.push(compiler.BirSlot { id: sk.to_u32(), name: "s", ty: 6, kind: .Local })
+    }
+    let ixsc = plan_order(gsc)
+    let psc = pt_plan_releases(sc_rels)
+    let fsc = blood.Facts { sig: empty_sig(0), complete: true }
+    for r in sc_rels { let _ = blood.push_id(mut fsc.release, r) }
+    let idx_sc = PlanBorrowIndex {}
+    for (rk, op_get, op_rd) in sc_pairs {
+        assert plan_prefix_unchanged_or(true, mut idx_sc, envsc, gsc, [], ixsc, rk, [], 0, op_get, op_rd)
+    }
+    assert !idx_sc.succ_built
+    let acts_sc = PlanActs { drops: [], restores: [], unknown: [] }
+    let defssc = own_temp_defs(gsc, .Unique)
+    let memosc = compiler.abi_memo(envsc.module)
+    let lentsc: Vec<bool> = []
+    let ctxsc = PlanBorrowCtx { env: envsc, ix: ixsc, p: psc, defs: defssc, lent: lentsc }
+    plan_borrowed_binds(ctxsc, fsc, Vec.filled(gsc.temps.rows.len(), false), [], mut gsc, mut memosc, mut acts_sc)?
+    for k in 0..n_sc {
+        let want: blood.cfg.Root = .Local { local: blood.Ordinal.of(k) }
+        assert gsc.place_view(gsc.use_site(sc_sites[k]).place).root == want
+    }
 }
 
 test "plan_boundary_kinds batches lending untakes and PlanStrViewIndex handles lent StrSlice chains with parked locals" {

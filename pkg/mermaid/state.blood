@@ -19,9 +19,20 @@ pub struct StateDiagram {
     priv note_nodes: Vec<NodeId>
 }
 
+@derive(Copy, Eq)
+priv enum StateNodeKind {
+    Regular
+    Start
+    End
+    Choice
+    Bar
+    Note
+}
+
 priv struct StParser {
     priv nodes: Vec<FlowNode>
     priv node_described: Vec<bool>
+    priv node_kinds: Vec<StateNodeKind>
     priv node_map: std.BTreeMap<str, u64>
     priv edges: Vec<FlowEdge>
     priv subgraphs: Vec<Subgraph>
@@ -33,11 +44,6 @@ priv struct StParser {
     priv root_region: u64
     priv classes: Vec<ClassDef>
     priv class_map: std.BTreeMap<str, u64>
-    priv start_nodes: Vec<NodeId>
-    priv end_nodes: Vec<NodeId>
-    priv choice_nodes: Vec<NodeId>
-    priv bar_nodes: Vec<NodeId>
-    priv note_nodes: Vec<NodeId>
     priv pseudo_seq: u64
     priv dir: Dir
     priv title: Option<str>
@@ -45,15 +51,14 @@ priv struct StParser {
     priv note_buf: str
     priv note_line: u32
     priv note_col: u32
-    priv in_acc_block: bool
+    priv acc_open: Option<(u32, u32)>
     priv limits: Limits
     priv total_label_bytes: u64
     priv total_label_lines: u64
     priv total_class_bytes: u64
 }
 
-priv fn st_charge_label(mut p: StParser, lbl: str, line: u32, col: u32) fails { Error } {
-    let (bytes, lines) = flw_check_label(lbl, line, col)?
+priv fn StParser.charge_label_delta(mut p: StParser, bytes: u64, lines: u64, line: u32, col: u32) fails { Error } {
     if bytes > MAX_TOTAL_LABEL_BYTES || p.total_label_bytes > MAX_TOTAL_LABEL_BYTES - bytes {
         fail .LimitExceeded { kind: .Labels, limit: MAX_TOTAL_LABEL_BYTES, line, col }
     }
@@ -62,6 +67,11 @@ priv fn st_charge_label(mut p: StParser, lbl: str, line: u32, col: u32) fails { 
     }
     p.total_label_bytes += bytes
     p.total_label_lines += lines
+}
+
+priv fn st_charge_label(mut p: StParser, lbl: str, line: u32, col: u32) fails { Error } {
+    let (bytes, lines) = flw_check_label(lbl, line, col)?
+    p.charge_label_delta(bytes, lines, line, col)?
 }
 
 priv fn st_charge_class(mut p: StParser, name: str, line: u32, col: u32) fails { Error } {
@@ -78,6 +88,12 @@ priv fn st_push_class(mut p: StParser, nid: NodeId, cls: str, line: u32, col: u3
     if cls.len() == 0 { return }
     st_charge_class(mut p, cls, line, col)?
     let _ = flw_push_class_capped(mut p.nodes[nid.index()].classes, cls, line, col)?
+}
+
+priv fn StParser.push_subgraph_class(mut p: StParser, subgraph_id: SubgraphId, class_name: str, line: u32, col: u32) fails { Error } {
+    if class_name.len() == 0 { return }
+    st_charge_class(mut p, class_name, line, col)?
+    let _ = flw_push_class_capped(mut p.subgraphs[subgraph_id.index()].classes, class_name, line, col)?
 }
 
 priv fn st_cur_sub(p: StParser) -> Option<SubgraphId> {
@@ -103,6 +119,7 @@ priv fn st_push_node(mut p: StParser, key: str, label: str, shape: NodeShape, de
     let sub = st_cur_sub(p)
     p.nodes.push(FlowNode { id, key: key.clone(), label: label.clone(), shape, declared, subgraph: sub })
     p.node_described.push(false)
+    p.node_kinds.push(.Regular)
     id
 }
 
@@ -123,7 +140,7 @@ priv fn st_intern(mut p: StParser, raw: str, is_target: bool, line: u32, col: u3
         }
         let id = st_push_node(mut p, tag, "", .Circle, true, line, col)?
         p.node_map.insert(tag, id.index())
-        if is_target { p.end_nodes.push(id) } else { p.start_nodes.push(id) }
+        p.node_kinds[id.index()] = if is_target { .End } else { .Start }
         return id
     }
     if p.node_map.get_cloned(key) is .Some(idx) {
@@ -203,7 +220,7 @@ priv fn st_valid_ident(s: str) -> bool {
     true
 }
 
-priv fn st_open_composite(mut p: StParser, id: str, title: str, line: u32, col: u32) fails { Error } {
+priv fn st_open_composite(mut p: StParser, id: str, title: str, line: u32, col: u32) -> SubgraphId fails { Error } {
     if p.sub_stack.len() >= p.limits.max_depth.to_u64() {
         fail .LimitExceeded { kind: .Depth, limit: p.limits.max_depth.to_u64(), line, col }
     }
@@ -216,7 +233,7 @@ priv fn st_open_composite(mut p: StParser, id: str, title: str, line: u32, col: 
         p.sub_lines.push(line)
         p.sub_cols.push(col)
         p.sub_regions.push(0)
-        return
+        return sid
     }
     if p.subgraphs.len() >= p.limits.max_subgraphs.to_u64() {
         fail .LimitExceeded { kind: .Subgraphs, limit: p.limits.max_subgraphs.to_u64(), line, col }
@@ -230,6 +247,7 @@ priv fn st_open_composite(mut p: StParser, id: str, title: str, line: u32, col: 
     p.sub_lines.push(line)
     p.sub_cols.push(col)
     p.sub_regions.push(0)
+    sid
 }
 
 priv fn st_close_composite(mut p: StParser, line: u32, col: u32) fails { Error } {
@@ -249,20 +267,23 @@ priv fn st_apply_stereotype(mut p: StParser, id_raw: str, tag_raw: str, line: u3
         fail .Syntax { line, col, message: "expected state identifier before stereotype" }
     }
     let tag = tag_raw.trim_view().to_owned()
-    let nid = st_intern(mut p, id, false, line, col)?
-    let idx = nid.index()
-    p.nodes[idx].declared = true
-    if std.text.eq_ignore_ascii_case(tag, "choice") {
-        p.nodes[idx].shape = .Diamond
-        p.nodes[idx].label = ""
-        p.choice_nodes.push(nid)
+    let (kind, shape) = if std.text.eq_ignore_ascii_case(tag, "choice") {
+        (StateNodeKind.Choice, NodeShape.Diamond)
     } else if std.text.eq_ignore_ascii_case(tag, "fork") || std.text.eq_ignore_ascii_case(tag, "join") {
-        p.nodes[idx].shape = .Rect
-        p.nodes[idx].label = ""
-        p.bar_nodes.push(nid)
+        (StateNodeKind.Bar, NodeShape.Rect)
     } else {
         fail .Syntax { line, col, message: "unknown state stereotype" }
     }
+    let nid = st_intern(mut p, id, false, line, col)?
+    let idx = nid.index()
+    let existing = p.node_kinds[idx]
+    if existing != .Regular && existing != kind {
+        fail .Syntax { line, col, message: "conflicting stereotype on state" }
+    }
+    p.nodes[idx].declared = true
+    p.nodes[idx].shape = shape
+    p.nodes[idx].label = ""
+    p.node_kinds[idx] = kind
     if cls is .Some(c) { st_push_class(mut p, nid, c, line, col)? }
 }
 
@@ -287,7 +308,8 @@ priv fn st_parse_state_decl(mut p: StParser, rest: str, line: u32, col: u32) fai
             fail .Syntax { line, col, message: "expected state identifier after 'as'" }
         }
         if opens_block {
-            st_open_composite(mut p, id, desc, line, col)?
+            let subgraph_id = st_open_composite(mut p, id, desc, line, col)?
+            if cls is .Some(class_name) { p.push_subgraph_class(subgraph_id, class_name, line, col)? }
             return
         }
         let nid = st_intern(mut p, id, false, line, col)?
@@ -299,12 +321,13 @@ priv fn st_parse_state_decl(mut p: StParser, rest: str, line: u32, col: u32) fai
         return
     }
     if opens_block {
-        let (id, _) = st_strip_class(head)
+        let (id, cls) = st_strip_class(head)
         if !st_valid_ident(id) || id == "[*]" {
             fail .Syntax { line, col, message: "expected composite state identifier" }
         }
         let title = ent_decode_label(id)
-        st_open_composite(mut p, id, title, line, col)?
+        let subgraph_id = st_open_composite(mut p, id, title, line, col)?
+        if cls is .Some(class_name) { p.push_subgraph_class(subgraph_id, class_name, line, col)? }
         return
     }
     // `state id <<choice|fork|join>>` or `state id [[choice|fork|join]]`.
@@ -340,7 +363,7 @@ priv fn st_add_note(mut p: StParser, target: str, text: str, line: u32, col: u32
     p.pseudo_seq += 1
     let key = "__st_note_${p.pseudo_seq}"
     let nid = st_push_node(mut p, key, dec, .Rect, true, line, col)?
-    p.note_nodes.push(nid)
+    p.node_kinds[nid.index()] = .Note
     st_add_edge(mut p, tid, nid, .Dotted, .None, .None, line, col)?
 }
 
@@ -429,8 +452,7 @@ priv fn st_parse_class_assign(mut p: StParser, rest: str, line: u32, col: u32) f
             fail .Syntax { line, col, message: "expected state identifier in 'class' statement" }
         }
         if p.sub_map.get_cloned(id) is .Some(si) {
-            st_charge_class(mut p, cls, line, col)?
-            let _ = flw_push_class_capped(mut p.subgraphs[si].classes, cls, line, col)?
+            p.push_subgraph_class(SubgraphId.of(si), cls, line, col)?
         } else {
             let nid = st_intern(mut p, id, false, line, col)?
             st_push_class(mut p, nid, cls, line, col)?
@@ -485,8 +507,8 @@ priv fn st_parse_stmt(
     let stmt = raw.trim_view().to_owned()
     if stmt.len() == 0 { return }
 
-    if p.in_acc_block {
-        if st_find_str(stmt, "}") is .Some(_) { p.in_acc_block = false }
+    if p.acc_open is .Some {
+        if st_find_str(stmt, "}") is .Some { p.acc_open = .None }
         return
     }
 
@@ -534,7 +556,7 @@ priv fn st_parse_stmt(
 
     if seq_take_kw(stmt, "accDescr") is .Some(rest) && rest.starts_with("{") {
         if st_find_str(rest, "}") is .None {
-            p.in_acc_block = true
+            p.acc_open = .Some((line, col))
         }
         return
     }
@@ -631,9 +653,21 @@ priv fn st_parse_stmt(
         let nid = st_intern(mut p, id, false, line, col)?
         let idx = nid.index()
         if p.node_described[idx] {
-            let combined = "${p.nodes[idx].label}\n$desc"
-            st_charge_label(mut p, combined, line, col)?
-            p.nodes[idx].label = combined
+            let (desc_bytes, desc_lines) = flw_check_label(desc, line, col)?
+            let old_bytes = p.nodes[idx].label.len()
+            if desc_bytes >= MAX_LABEL_BYTES || old_bytes > MAX_LABEL_BYTES - 1 - desc_bytes {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+            }
+            let old_lines = flw_count_lines(p.nodes[idx].label)
+            let old_part = if old_lines == 0 { 1u64 } else { old_lines }
+            let desc_part = if desc_lines == 0 { 1u64 } else { desc_lines }
+            let new_lines = old_part + desc_part
+            if new_lines > MAX_LABEL_LINES {
+                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_LINES, line, col }
+            }
+            p.charge_label_delta(desc_bytes + 1, new_lines - old_lines, line, col)?
+            p.nodes[idx].label.push("\n")
+            p.nodes[idx].label.push(desc)
         } else {
             st_charge_label(mut p, desc, line, col)?
             p.nodes[idx].label = desc
@@ -653,17 +687,6 @@ priv fn st_parse_stmt(
     }
 
     fail .Syntax { line, col, message: "unrecognized state diagram statement" }
-}
-
-priv fn st_remap_ids(ids: Vec<NodeId>, remap_sub: Vec<Option<SubgraphId>>, remap_node: Vec<u64>) -> Vec<NodeId> {
-    let out: Vec<NodeId> = Vec.with_capacity(ids.len())
-    for id in ids {
-        let idx = id.index()
-        if idx < remap_sub.len() && remap_sub[idx] is .None {
-            out.push(NodeId.of(remap_node[idx]))
-        }
-    }
-    out
 }
 
 /// Rewrites edges referencing a composite state's name onto `from_subgraph` / `to_subgraph`.
@@ -687,6 +710,7 @@ priv fn st_resolve_composite_refs(mut p: StParser) fails { Error } {
     }
     if !any { return }
     let kept: Vec<FlowNode> = Vec.with_capacity(n_nodes)
+    let kept_kinds: Vec<StateNodeKind> = Vec.with_capacity(n_nodes)
     for ni in 0..n_nodes {
         if remap_sub[ni] is .None {
             let new_idx = kept.len()
@@ -694,9 +718,11 @@ priv fn st_resolve_composite_refs(mut p: StParser) fails { Error } {
             let nd = p.nodes[ni].clone()
             nd.id = NodeId.of(new_idx)
             kept.push(move nd)
+            kept_kinds.push(p.node_kinds[ni])
         }
     }
     p.nodes = move kept
+    p.node_kinds = move kept_kinds
     for edge in mut p.edges {
         let fu = edge.from.index()
         if remap_sub[fu] is .Some(sid) {
@@ -713,11 +739,6 @@ priv fn st_resolve_composite_refs(mut p: StParser) fails { Error } {
             edge.to = NodeId.of(remap_node[fv])
         }
     }
-    p.start_nodes = st_remap_ids(p.start_nodes, remap_sub, remap_node)
-    p.end_nodes = st_remap_ids(p.end_nodes, remap_sub, remap_node)
-    p.choice_nodes = st_remap_ids(p.choice_nodes, remap_sub, remap_node)
-    p.bar_nodes = st_remap_ids(p.bar_nodes, remap_sub, remap_node)
-    p.note_nodes = st_remap_ids(p.note_nodes, remap_sub, remap_node)
 }
 
 priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Error } {
@@ -733,6 +754,7 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
     let p = StParser {
         nodes: [],
         node_described: [],
+        node_kinds: [],
         node_map: std.BTreeMap.new(),
         edges: [],
         subgraphs: [],
@@ -744,11 +766,6 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
         root_region: 0,
         classes: [],
         class_map: std.BTreeMap.new(),
-        start_nodes: [],
-        end_nodes: [],
-        choice_nodes: [],
-        bar_nodes: [],
-        note_nodes: [],
         pseudo_seq: 0,
         dir: .Down,
         title: hdr.title.clone(),
@@ -756,7 +773,7 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
         note_buf: "",
         note_line: 1,
         note_col: 1,
-        in_acc_block: false,
+        acc_open: .None,
         limits,
         total_label_bytes: 0,
         total_label_lines: 0,
@@ -801,8 +818,9 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
         let label_braces: u64 = 0
         let first_arrow: Option<(u64, u64)> = .None
         let is_style_stmt = ent_starts_keyword(src, stmt_start, "classDef") || ent_starts_keyword(src, stmt_start, "style")
-        let in_note = p.note_target is .Some(_)
-        if !in_note && !p.in_acc_block && b == '}' {
+        let in_note = p.note_target is .Some
+        let in_acc = p.acc_open is .Some
+        if !in_note && !in_acc && b == '}' {
             i += 1
             st_parse_stmt(mut p, "}", .None, line, stmt_col)?
             continue
@@ -811,7 +829,12 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
             let cb = src.byte(i)
             if ent_is_nl(cb) { break }
             if cb == '%' && i + 1 < n && src.byte(i + 1) == '%' && !in_quote { break }
-            if !in_note && !p.in_acc_block {
+            if in_acc {
+                if cb == '}' {
+                    i += 1
+                    break
+                }
+            } else if !in_note {
                 if cb == '"' { in_quote = !in_quote }
                 if !in_quote {
                     if cb == ':' {
@@ -854,7 +877,10 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
         st_parse_stmt(mut p, src[stmt_start..i].clone(), first_arrow, line, stmt_col)?
     }
 
-    if p.note_target is .Some(_) {
+    if p.acc_open is .Some((acc_line, acc_col)) {
+        fail .Syntax { line: acc_line, col: acc_col, message: "unclosed 'accDescr' block (expected '}')" }
+    }
+    if p.note_target is .Some {
         fail .Syntax { line: p.note_line, col: p.note_col, message: "unclosed 'note' block (expected 'end note')" }
     }
     if p.sub_stack.len() > 0 {
@@ -867,6 +893,23 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
         fail .Syntax { line: hdr.header_line, col: hdr.header_col, message: "state diagram has no states" }
     }
 
+    let start_nodes: Vec<NodeId> = []
+    let end_nodes: Vec<NodeId> = []
+    let choice_nodes: Vec<NodeId> = []
+    let bar_nodes: Vec<NodeId> = []
+    let note_nodes: Vec<NodeId> = []
+    for index in 0..p.node_kinds.len() {
+        let id = NodeId.of(index)
+        match p.node_kinds[index] {
+            .Regular => {}
+            .Start => start_nodes.push(id)
+            .End => end_nodes.push(id)
+            .Choice => choice_nodes.push(id)
+            .Bar => bar_nodes.push(id)
+            .Note => note_nodes.push(id)
+        }
+    }
+
     let graph = Flowchart {
         dir: p.dir,
         title: move p.title,
@@ -877,24 +920,52 @@ priv fn st_parse_state(src: str, limits_in: Limits) -> StateDiagram fails { Erro
     }
     StateDiagram {
         graph: move graph,
-        start_nodes: move p.start_nodes,
-        end_nodes: move p.end_nodes,
-        choice_nodes: move p.choice_nodes,
-        bar_nodes: move p.bar_nodes,
-        note_nodes: move p.note_nodes,
+        start_nodes: move start_nodes,
+        end_nodes: move end_nodes,
+        choice_nodes: move choice_nodes,
+        bar_nodes: move bar_nodes,
+        note_nodes: move note_nodes,
     }
+}
+
+priv fn StateDiagram.pseudo_style(
+    graph: Flowchart,
+    class_map: std.BTreeMap<str, u64>,
+    id: NodeId,
+    base: NodeStyle,
+) -> NodeStyle {
+    let .Some(node) = graph.nodes.get_view(id) else { return base.clone() }
+    let explicit = if class_map.len() > 0 {
+        lay_resolve_style(graph, class_map, node.classes, node.style, false)
+    } else {
+        node.style.clone()
+    }
+    NodeStyle.merge(base, explicit)
 }
 
 priv fn st_layout_state<M: TextMeasure>(sd: StateDiagram, style: Style, m: M) -> Scene fails { Error } {
     let met = lay_collect_metrics(sd.graph, style, m)?
     let n_nodes = met.node_w.len()
     let horiz = sd.graph.dir is .Right || sd.graph.dir is .Left
+    let has_pseudo = sd.start_nodes.len() > 0
+        || sd.end_nodes.len() > 0
+        || sd.choice_nodes.len() > 0
+        || sd.bar_nodes.len() > 0
+    let class_map: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    if has_pseudo && sd.graph.classes.len() > 0 {
+        for index in 0..sd.graph.classes.len() {
+            if sd.graph.classes.get_view(ClassId.of(index)) is .Some(class_def) {
+                class_map.insert(class_def.name.clone(), index)
+            }
+        }
+    }
     for id in sd.start_nodes {
         let i = id.index()
         if i < n_nodes {
             met.node_w[i] = ST_START_DIAM
             met.node_h[i] = ST_START_DIAM
-            met.node_styles[i] = NodeStyle { fill: .Some(style.text), stroke: .Some(style.text), stroke_width: .Some(1.0) }
+            let base = NodeStyle { fill: .Some(style.text), stroke: .Some(style.text), stroke_width: .Some(1.0) }
+            met.node_styles[i] = StateDiagram.pseudo_style(sd.graph, class_map, id, base)
         }
     }
     for id in sd.end_nodes {
@@ -902,7 +973,8 @@ priv fn st_layout_state<M: TextMeasure>(sd: StateDiagram, style: Style, m: M) ->
         if i < n_nodes {
             met.node_w[i] = ST_END_DIAM
             met.node_h[i] = ST_END_DIAM
-            met.node_styles[i] = NodeStyle { fill: .Some(style.node_fill), stroke: .Some(style.text), stroke_width: .Some(1.5) }
+            let base = NodeStyle { fill: .Some(style.node_fill), stroke: .Some(style.text), stroke_width: .Some(1.5) }
+            met.node_styles[i] = StateDiagram.pseudo_style(sd.graph, class_map, id, base)
         }
     }
     for id in sd.choice_nodes {
@@ -910,6 +982,7 @@ priv fn st_layout_state<M: TextMeasure>(sd: StateDiagram, style: Style, m: M) ->
         if i < n_nodes {
             met.node_w[i] = ST_CHOICE_DIAM
             met.node_h[i] = ST_CHOICE_DIAM
+            met.node_styles[i] = StateDiagram.pseudo_style(sd.graph, class_map, id, NodeStyle {})
         }
     }
     for id in sd.bar_nodes {
@@ -917,7 +990,8 @@ priv fn st_layout_state<M: TextMeasure>(sd: StateDiagram, style: Style, m: M) ->
         if i < n_nodes {
             met.node_w[i] = if horiz { ST_BAR_THICK } else { ST_BAR_LONG }
             met.node_h[i] = if horiz { ST_BAR_LONG } else { ST_BAR_THICK }
-            met.node_styles[i] = NodeStyle { fill: .Some(style.text), stroke: .Some(style.text), stroke_width: .Some(1.0) }
+            let base = NodeStyle { fill: .Some(style.text), stroke: .Some(style.text), stroke_width: .Some(1.0) }
+            met.node_styles[i] = StateDiagram.pseudo_style(sd.graph, class_map, id, base)
         }
     }
     for id in sd.note_nodes {

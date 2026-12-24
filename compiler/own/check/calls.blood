@@ -786,7 +786,8 @@ priv fn check_split_pairs(loans: LoanTable, n: u64) -> Vec<(u64, u64)> {
     pairs
 }
 
-/// Whether one `SplitHalf` pair inherits both `sh_a` and `sh_b` and strictly cuts `la` from `lb` without bypass.
+/// Whether one `SplitHalf` pair inherits both `sh_a` and `sh_b` and strictly cuts `la` from
+/// `lb` without bypass.
 priv fn check_split_cut_pair(loans: LoanTable, n: u64, w: u64, pairs: Vec<(u64, u64)>, la: u64, lb: u64, sh_a: u64, sh_b: u64) -> bool {
     for (s0, s1) in pairs {
         if !own_bit(loans.parent_words, s0 * w, sh_a) || !own_bit(loans.parent_words, s1 * w, sh_a) { continue }
@@ -929,7 +930,8 @@ priv fn check_split_lender_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTa
                             // Skip a local reborrow handle lender only when its slice header has
                             // actually been rebound away from `loan.parents` (or separated from
                             // `seed_raw` by `check_split_disjoint`); an unrebound non-opaque
-                            // `Reborrow` (e.g. an open generic or read-only reborrow) must stay visible.
+                            // `Reborrow` (e.g. an open generic or read-only reborrow) must stay
+                            // visible.
                             if loan.source is LoanSource.Reborrow && handle_is_ref(path_handle(d, lender))
                                 && check_split_reborrow_lender_rebound(g, d, loans, cur, w, li, lender, seed_raw) {
                                 continue

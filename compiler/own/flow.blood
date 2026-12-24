@@ -243,8 +243,9 @@ priv struct StateCursor {
 @derive(Copy)
 priv enum ParentEdge {
     /// Physical-storage inheritance (`flow_inherited_words`, `flow_inherited_ancestors`, or a
-    /// `flow_sigma` `Storage` edge whose argument cannot hold a handle via `flow_elem_ty_can_hold`):
-    /// drops a `MoveParamStorage { param }` loan's own `BlockEntry` `External` `Entry`
+    /// `flow_sigma` `Storage` edge whose argument cannot hold a handle via
+    /// `flow_elem_ty_can_hold`): drops a `MoveParamStorage(param)` loan's own `BlockEntry`
+    /// `External` `Entry`
     /// parents while keeping other parameters' `Entry` loans, `.Static` bounds, and copy taint.
     Storage
     /// Exact semantic provenance (`flow_sigma` on ref-capable or `Held` sources,
@@ -257,7 +258,7 @@ priv fn flow_push_parent_edge(mut cur: StateCursor, loans: LoanTable, lid: blood
     cur.parent_edge_lids.push(lid)
     let li = blood.Ordinal.index(lid)
     let n = loans.metas.len()
-    let strip_param: Option<u32> = if edge is .Storage && li < n && loans.metas[li].source is .MoveParamStorage { param } {
+    let strip_param: Option<u32> = if edge is .Storage && li < n && loans.metas[li].source is .MoveParamStorage(param) {
         .Some(param)
     } else {
         .None
@@ -271,7 +272,7 @@ priv fn flow_push_parent_edge(mut cur: StateCursor, loans: LoanTable, lid: blood
                 let p = wi * 64 + b
                 if p >= n { break }
                 if loans.metas[p].starts is .BlockEntry && loans.metas[p].role is .Entry
-                    && loans.metas[p].source is .External { origin }
+                    && loans.metas[p].source is .External(origin)
                     && origin.input() == .Some(param) {
                     word = word & ~(1u64 << b)
                 }
@@ -386,7 +387,6 @@ priv fn flow_slot_address(g: blood.cfg.Cfg, loans: LoanTable, li: u64) -> bool {
 priv fn flow_entry_opaque_path(d: BodyDomains, path: OwnPathId) -> bool {
     (path_handle(d, path) is .Slice | .Mut)
         || flow_behind_handle(d, path)
-        || flow_holds_own(d, path)
         || d.catch_all_roots.contains(path)
         || d.cut_slots.contains(path)
 }

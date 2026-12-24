@@ -218,14 +218,15 @@ priv struct EnvOriginFlags { has_sf: bool, has_task: bool, has_closure: bool }
 /// Per-local capabilities, roots, opened-pattern flags, and demanded leaves from `collect_local_domains`.
 priv struct LocalDomains { body_has_str_param: bool, local_root_cap: Vec<RootCap>, local_roots: Vec<OwnPathId>, opened: Vec<bool>, leaves: Vec<LeafInfo>, body_types: blood.Types, enum_prefixes: Vec<(OwnPathId, blood.TyId)> }
 
-/// Registered view slots, cross-block markers, reverse path map, cut catch-all roots, uncut closure-own slots, and cut slots.
-priv struct ViewSlotTable { view_slots: Vec<OwnPathId>, view_slot_cross_block: Vec<bool>, path_view_slot: Vec<Option<ViewSlotId>>, catch_all_roots: Vec<OwnPathId>, uncut_cl_own_slots: Vec<OwnPathId>, cut_slots: Vec<OwnPathId> }
+/// Registered view slots, cross-block markers, reverse path map, cut catch-all roots, uncut
+/// closure-own slots, and cut slots.
+priv struct ViewSlotTable { view_slots: Vec<OwnPathId>, view_slot_cross_block: Vec<bool>, path_view_slot: Vec<Option<ViewSlotId>>, catch_all_roots: Vec<OwnPathId>, uncut_cl_own_slots: Vec<OwnPathId>, priv cut_slots: Vec<OwnPathId> }
 
 /// Per-place linear/cell ancestor crossings (Probe D / Pain #136) and whether any use takes an indexed element.
 priv struct PlaceCrossings { linear: Vec<bool>, target: Vec<CrossedTarget>, cell: Vec<bool>, has_element_take: bool }
 
 /// Type- and path-level scope-frame, task, closure, handle, heap, and frame-slot tables.
-priv struct OriginTables { path_handle: Vec<HandleKind>, path_heap: Vec<bool>, path_scope_frame: Vec<bool>, path_contains_scope_frame: Vec<bool>, param_scope_frame: Vec<bool>, type_scope_frame: Vec<bool>, type_task: Vec<bool>, type_closure: Vec<bool>, type_is_closure: Vec<bool>, path_closure: Vec<bool>, path_contains_closure: Vec<bool>, frame_slots: Vec<ViewSlotId> }
+priv struct OriginTables { path_handle: Vec<HandleKind>, path_heap: Vec<bool>, path_scope_frame: Vec<bool>, path_contains_scope_frame: Vec<bool>, param_scope_frame: Vec<bool>, type_scope_frame: Vec<bool>, type_task: Vec<bool>, type_closure: Vec<bool>, type_is_closure: Vec<bool>, path_closure: Vec<bool>, path_contains_closure: Vec<bool>, frame_slots: Vec<ViewSlotId>, priv path_contains_task: Vec<bool> }
 
 /// Phase 1: intern every path in `ctx.g.paths` (keeping 1-to-1 `cfg_to_own`) and record closure-capture packet proofs.
 priv fn seed_domain_path_tree(ctx: DomainCtx, mut m: TypeMemo) -> OwnPathTree {
@@ -421,7 +422,7 @@ priv fn register_view_slots(ctx: DomainCtx, flags: EnvOriginFlags, locals: Local
             if ty_cut[ti] && !ty_vpaths[ti].contains(Vec.new<blood.PathStep>()) { ty_vpaths[ti].push(Vec.new<blood.PathStep>()) }
         }
     }
-    let slots = ViewSlotTable { view_slots: [], view_slot_cross_block: [], path_view_slot: Vec.filled(tree.paths.len(), Option<ViewSlotId>.None), catch_all_roots: [], uncut_cl_own_slots: [], cut_slots: [] }
+    let slots = ViewSlotTable { view_slots: [], view_slot_cross_block: [], path_view_slot: Vec.filled(tree.paths.len(), .None), catch_all_roots: [], uncut_cl_own_slots: [], cut_slots: [] }
     for li in 0..ctx.g.locals.rows.len() {
         let ti = blood.Ordinal.index(ctx.g.locals.rows[li].ty)
         if ti < ty_vpaths.len() {
@@ -544,6 +545,52 @@ priv fn collect_place_crossings(ctx: DomainCtx, opened: Vec<bool>, mut m: TypeMe
     PlaceCrossings { linear, target, cell, has_element_take }
 }
 
+/// Whether `key`'s type is itself a `Task` nominal, peeling refined and handle types. Fails
+/// closed on an unresolved key or an open generic parameter.
+priv fn origin_key_is_task(ctx: DomainCtx, mut m: TypeMemo, key: Option<ArgKey>) -> bool {
+    let .Some(start) = key else { return true }
+    let dh = ctx.g.header.hash
+    let a = start
+    for _: u32 in 0..MAX_TYPE_DEPTH {
+        let .Some(k) = own_unwrap_refined(dh, ctx.g.types, ctx.env, mut m, a) else { return true }
+        let node_opt: Option<blood.TyNode> = try { .Some(tm_node(dh, ctx.g.types, ctx.env, 0, m, k.home, k.ty)?) } catch { blood.Unsupported => .None }
+        let .Some(node) = node_opt else { return true }
+        match node {
+            .View(elem) | .Mut(elem) => a = ArgKey { home: k.home, ty: elem }
+            .Named { slot, .. } | .Variant { slot, .. } => {
+                let table = m.keys[k.home.to_u64()].table
+                let row = try { tm_row(dh, ctx.env, 0, table, slot)? } catch { blood.Unsupported => return true }
+                let r = row.to_u64()
+                if r >= ctx.env.sig_count() { return true }
+                return match sig_origin(ctx.env.sig_view(r)) {
+                    .Some(origin) => origin == blood.STD_TASKS_TASK_ORIGIN
+                    .None => false
+                }
+            }
+            .Param | .Infer => return true
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Whether `key`'s type mentions an open generic at any depth, failing closed on an
+/// unresolved key or signature row.
+priv fn origin_key_has_param(ctx: DomainCtx, mut m: TypeMemo, key: Option<ArgKey>) -> bool {
+    let .Some(start) = key else { return true }
+    let .Some(k) = own_unwrap_refined(ctx.g.header.hash, ctx.g.types, ctx.env, mut m, start) else { return true }
+    let stack: Vec<StackFrame> = []
+    tm_is_or(ctx.grants, ctx.g.types, ctx.env, mut m, TypeQ.HasParam, mut stack, k.home, k.ty, 1, true)
+}
+
+/// Whether `key`'s type contains a `Task` at any depth, failing closed on an unresolved key
+/// or an open generic parameter.
+priv fn origin_key_contains_task(ctx: DomainCtx, mut m: TypeMemo, key: Option<ArgKey>, mut origin_memo: OriginMemo) -> bool {
+    let .Some(k) = key else { return true }
+    if key_has_origin(ctx.g.header.hash, ctx.g.types, ctx.env, mut m, mut origin_memo, k, .Task, 0) { return true }
+    origin_key_has_param(ctx, mut m, .Some(k))
+}
+
 /// Phase 6: compute per-type, per-param, and per-path origin flags (scope frame, task, closure) plus `frame_slots`.
 /// Uses a fresh `OriginMemo` separate from `register_view_slots` so depth-64 cutoffs match.
 priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPathTree, view_slots: Vec<OwnPathId>, mut m: TypeMemo) -> OriginTables {
@@ -554,6 +601,7 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
     let type_closure: Vec<bool> = if flags.has_closure { Vec.filled(nt, false) } else { [] }
     let type_is_closure: Vec<bool> = if flags.has_closure { Vec.filled(nt, false) } else { [] }
     let any_closure = false
+    let any_task = false
     let origin_memo = origin_memo_new()
     if flags.has_sf || flags.has_task || flags.has_closure {
         for ti in 0..nt {
@@ -564,6 +612,7 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
             }
             if flags.has_task {
                 type_task[ti] = own.is_task || (own.holds_ref && key_has_origin(dh, ctx.g.types, ctx.env, mut m, mut origin_memo, ArgKey { home: 0, ty }, ScopeOriginKind.Task, 0))
+                if type_task[ti] { any_task = true }
             }
             if flags.has_closure {
                 if own.holds_ref || ctx.g.types.nodes[ti] is blood.TyNode.Closure {
@@ -591,10 +640,18 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
     let path_contains_scope_frame: Vec<bool> = Vec.with_capacity(tree.paths.len())
     let path_closure: Vec<bool> = if any_closure { Vec.with_capacity(tree.paths.len()) } else { [] }
     let path_contains_closure: Vec<bool> = if any_closure { Vec.with_capacity(tree.paths.len()) } else { [] }
+    let path_contains_task: Vec<bool> = if any_task { Vec.with_capacity(tree.paths.len()) } else { [] }
+    let path_is_task: Vec<bool> = if any_task { Vec.with_capacity(tree.paths.len()) } else { [] }
     for path in tree.paths {
         let is_arena = path.root is blood.cfg.Root.Arena
         let root_ty: blood.TyId = flow_root_ty(ctx.g, path.root) ?? blood.Ordinal.of(0)
         let rti = blood.Ordinal.index(root_ty)
+        let stepped_key: Option<ArgKey> = if !is_arena && path.steps.len() > 0 {
+            match flow_root_ty(ctx.g, path.root) {
+                .Some(rt) => own_project_key(dh, ctx.g.types, ctx.env, mut m, rt, path.steps)
+                .None => .None
+            }
+        } else { .None }
         if is_arena {
             path_heap.push(false); path_handle.push(HandleKind.Storage)
             path_scope_frame.push(false); path_contains_scope_frame.push(false)
@@ -610,7 +667,7 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
             path_contains_scope_frame.push(type_scope_frame[rti])
             if any_closure { path_closure.push(type_is_closure[rti]); path_contains_closure.push(type_closure[rti]) }
         } else {
-            let key = own_project_key(dh, ctx.g.types, ctx.env, mut m, root_ty, path.steps)
+            let key = if path.steps.len() > 0 { stepped_key } else { own_project_key(dh, ctx.g.types, ctx.env, mut m, root_ty, path.steps) }
             let root_sf: Option<bool> = if path.steps.len() == 0 && rti < nt { .Some(type_scope_frame[rti]) } else { .None }
             let check_cl = any_closure && rti < nt && type_closure[rti]
             let root_cl: Option<bool> = if path.steps.len() == 0 { .Some(true) } else { .None }
@@ -620,6 +677,28 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
             path_contains_scope_frame.push(pf.contains_scope_frame)
             if any_closure { path_closure.push(pf.closure); path_contains_closure.push(pf.contains_closure) }
         }
+        if any_task {
+            let parent_task = match path.up {
+                .Some(up) => {
+                    let ui = blood.Ordinal.index(up)
+                    if ui < path_is_task.len() { path_is_task[ui] } else { true }
+                }
+                .None => false
+            }
+            if is_arena {
+                path_contains_task.push(false)
+                path_is_task.push(false)
+            } else {
+                let key: Option<ArgKey> = if path.steps.len() > 0 { stepped_key } else {
+                    match flow_root_ty(ctx.g, path.root) {
+                        .Some(rt) => own_project_key(dh, ctx.g.types, ctx.env, mut m, rt, path.steps)
+                        .None => .None
+                    }
+                }
+                path_contains_task.push(parent_task || origin_key_contains_task(ctx, mut m, key, mut origin_memo))
+                path_is_task.push(parent_task || origin_key_is_task(ctx, mut m, key))
+            }
+        }
     }
     let frame_slots: Vec<ViewSlotId> = []
     if flags.has_sf {
@@ -628,7 +707,7 @@ priv fn collect_origin_tables(ctx: DomainCtx, flags: EnvOriginFlags, tree: OwnPa
             if pi < path_scope_frame.len() && path_scope_frame[pi] { frame_slots.push(blood.Ordinal.of(vi)) }
         }
     }
-    OriginTables { path_handle, path_heap, path_scope_frame, path_contains_scope_frame, param_scope_frame, type_scope_frame, type_task, type_closure, type_is_closure, path_closure, path_contains_closure, frame_slots }
+    OriginTables { path_handle, path_heap, path_scope_frame, path_contains_scope_frame, param_scope_frame, type_scope_frame, type_task, type_closure, type_is_closure, path_closure, path_contains_closure, frame_slots, path_contains_task }
 }
 
 /// Phase 7: filter buffer window shapes to owning, reference-free, non-linear get results.
@@ -692,6 +771,7 @@ priv fn build_body_domains_in(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Ve
         type_is_closure: origins.type_is_closure,
         path_closure: origins.path_closure,
         path_contains_closure: origins.path_contains_closure,
+        path_contains_task: origins.path_contains_task,
         frame_slots: origins.frame_slots,
         type_own,
         tree,

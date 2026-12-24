@@ -729,15 +729,22 @@ priv fn fast_is_virtual(p: Pager) -> bool {
     p.edits.live is .Some(lv) && lv.extent is .Virtual
 }
 
-/// Update or drop `leaf`'s cache entry after a fast insert that kept it local.
-@inline(always)
-priv fn fast_lc_sync_leaf(mut s: Session, leaf: PageId, next_t: Option<Ticket>, before: Epoch, was_virtual: bool) {
+@inline(never)
+priv fn fast_lc_sync_leaf_active(mut s: Session, leaf: PageId, next_t: Option<Ticket>, before: Epoch, was_virtual: bool) {
     // Only advance lc_mutation when the cache was already synced to `before`
     // at the current savepoint depth, so stale or outer-level entries are
     // never falsely revalidated.
-    if s.tree.lc_gen != 0 && s.pager.fast_paths && !was_virtual &&
+    if s.pager.fast_paths && !was_virtual &&
        s.tree.lc_mutation == before && s.tree.lc_levels == s.pager.edits.levels.len() {
         fd_lc_finish(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
+    }
+}
+
+/// Update or drop `leaf`'s cache entry after a fast insert that kept it local.
+@inline(always)
+priv fn fast_lc_sync_leaf(mut s: Session, leaf: PageId, next_t: Option<Ticket>, before: Epoch, was_virtual: bool) {
+    if s.tree.lc_gen != 0 {
+        fast_lc_sync_leaf_active(mut s, leaf, next_t, before, was_virtual)
     }
 }
 

@@ -7642,7 +7642,7 @@ test "fast_append_ints shape edge cases, fa_put_int_buf tail, slab_append_leaf_s
             assert fi.int_shape is .Some
             let stamp0 = st_wal.plan.stamp
             let epoch0 = db.session.pager.schema_epoch
-            for id in 1i64..6i64 {
+            for id in 1..6i64 {
                 st_wal.bind(1, .Int(id))?
                 st_wal.bind(2, .Int(id * 10))?
                 assert st_wal.step(mut db)? == .Done

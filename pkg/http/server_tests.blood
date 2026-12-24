@@ -929,7 +929,7 @@ priv layer SseWakeSlot.Memory: SseWakeSlot {
     }
 }
 
-priv layer SseWakeExchange: Exchange needs { SseHub, SseWakeSlot } {
+priv layer Exchange.SseWake: Exchange needs { SseHub, SseWakeSlot } {
     fn routes(mut b: RouterBuilder) fails { RouteConflict } {
         b.add_stream(.Get, "/events", 1)?
     }
@@ -1031,7 +1031,7 @@ test "SseHub.publish and push_to from a forked task wake idle BoundServer and se
                 h_cli.shutdown()
                 res
             }
-            let s_ok: bool = provide { SseWakeExchange, Ticker.None } {
+            let s_ok: bool = provide { Exchange.SseWake, Ticker.None } {
                 let r: Option<()> = try srv.run()
                 r is .Some
             }
@@ -1057,7 +1057,7 @@ test "SseHub.publish and push_to from a forked task wake idle BoundServer and se
                 std.tasks.CancelToken.cancel(tok)
                 res
             }
-            let s_ok: bool = provide { SseWakeExchange, Ticker.None } {
+            let s_ok: bool = provide { Exchange.SseWake, Ticker.None } {
                 let r: Option<()> = try serve_exchange_on(listener, ServeOptions { drain_ms: 200 })
                 r is .Some
             }

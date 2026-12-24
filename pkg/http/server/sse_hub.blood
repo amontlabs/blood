@@ -87,7 +87,7 @@ pub shareable service SseHub default SseHub.None {
     /// Claims exclusive consumer ownership of this hub for non-zero `reactor_id` with its
     /// [[OffloadWake]] handle. Returns `true` if unclaimed or already owned by `reactor_id`, and
     /// `false` if `reactor_id` is `0` or another reactor owns it (always releasing `wake` on
-    /// rejection; [[SseHub.None]] and the default implementation release wake and return true).
+    /// rejection; [[SseHub.None]] and the default implementation release `wake` and return `true`).
     /// Re-claiming as the current owner with [[OffloadWake.none]] keeps any already attached wake
     /// handle; passing a non-empty handle installs or replaces it (releasing any previous one) and
     /// signals it when live deliveries are already queued. Call without holding a tracked mutex.
@@ -110,10 +110,6 @@ pub layer http.SseHub.None: SseHub {
     @inline fn push_to(_conn: ConnId, _frame: SseFrame) -> bool { false }
     @inline fn drain_pending() -> Vec<SseDelivery> { [] }
     @inline fn subscriber_count(_topic: str) -> u64 { 0u64 }
-    fn claim_reactor(_reactor_id: u64, move wake: OffloadWake) -> bool {
-        wake.release()
-        true
-    }
     @inline fn release_reactor(_reactor_id: u64) {}
 }
 

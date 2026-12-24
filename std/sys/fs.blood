@@ -1116,6 +1116,18 @@ pub linear struct std.sys.AtomicFile {
     priv shown: str,
 }
 
+/// Rejects `leaf` when it is not a single path component under `flavor` (such as a Windows `:`
+/// alternate-data-stream separator past the path prefix), tagging the error with `path`.
+priv fn std.sys.require_sibling_leaf(
+    flavor: std.path.PathFlavor,
+    leaf: [u8],
+    path: str,
+) fails { std.sys.IoError } {
+    std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
 /// Creates an exclusive sibling staging file beside lossless `OsPath` `path` with `mode`
 /// (`OpenHow.CreateNew`, up to 64 seeded attempts via [[std.sys.Fs.temp_seed]]). With
 /// [[std.sys.SystemFs]] on POSIX, the umask applies to `mode`.
@@ -1141,6 +1153,7 @@ pub fn std.sys.AtomicFile.create_os(path: std.path.OsPath, mode: u32) -> std.sys
     let std.Option.Some { value: leaf } = path.file_name_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
+    std.sys.require_sibling_leaf(flavor, leaf, shown)?
     let std.Option.Some { value: dir } = path.parent_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
@@ -1712,6 +1725,10 @@ priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs
     let src_mode: u32 = (raw_mode & 511u16).to_u32();
     // Skip fclonefileat when source has SUID/SGID/sticky (0o7000) so those bits never hit disk.
     let allow_clone: bool = (raw_mode & 3584u16) == 0u16;
+    let flavor = std.path.host_flavor()
+    if std.path.file_name_view_in(flavor, to) is .Some(leaf) {
+        std.sys.require_sibling_leaf(flavor, leaf, to)?
+    }
     let dst_st: std.Option<std.sys.CStat> = try {
         std.Option.Some { value: std.os.lstat(to)? }
     } catch {
@@ -1740,7 +1757,6 @@ priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs
     if from_abs == to_abs {
         fail std.sys.io(std.sys.IoKind.Invalid, to)
     };
-    let flavor: std.path.PathFlavor = std.path.host_flavor();
     let leaf: str = try {
         std.path.file_name_in(flavor, to)?
     } catch {

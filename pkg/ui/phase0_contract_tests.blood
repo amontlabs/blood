@@ -278,7 +278,7 @@ priv fn check_vp_clean_zero_alloc(w: ui.Scene<u64>) -> bool {
     !w.reads_viewport() && (ui.lint_viewport_read(w) is .None)
 }
 
-test "phase0: reads_viewport helper distinguishes vp vs width/height/list/memo and idle has no deadline" {
+test "phase0: reads_viewport helper distinguishes vp/list vs width/height/memo and idle has no deadline" {
     let sh = ui.FakeShell {}
     let text = ui.OutlineText {}
 
@@ -296,8 +296,17 @@ test "phase0: reads_viewport helper distinguishes vp vs width/height/list/memo a
     assert w_vp.step_with(app_vp, mut sh, text, vp_contract_app_draw) is .Idle
     assert !w_vp.wants_frame() && (w_vp.next_deadline_ns() is .None)
 
+    // A list draws the rows its `ListAt` names and reads no viewport: a resize only relayouts it.
+    let w_list = ui.Scene.open<u64>(16, 300.0, 200.0)
+    w_list.prefer(.Instant)
+    let app_list = VpContractApp { mode: .UsesList }
+    let _ = w_list.step_with(app_list, mut sh, text, vp_contract_app_draw)
+    assert check_vp_clean_zero_alloc(w_list)
+    w_list.input_with(mut app_list, .Resize { width: 420.0, height: 260.0 }, vp_contract_app_draw, vp_contract_app_on)
+    assert w_list.step_with(app_list, mut sh, text, vp_contract_app_draw) is .Relayout
+
     // Tainted modes report ViewportRead and trigger Rebuild { cause: .Viewport } on resize.
-    let tainted: [VpMode; 4] = [.UsesWidth, .UsesHeight, .UsesList, .MemoWidth]
+    let tainted: [VpMode; 3] = [.UsesWidth, .UsesHeight, .MemoWidth]
     for mode in tainted {
         let wt = ui.Scene.open<u64>(16, 300.0, 200.0)
         wt.prefer(.Instant)

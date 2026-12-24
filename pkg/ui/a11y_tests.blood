@@ -81,7 +81,7 @@ test "paint frames build and diff no tree and send an empty update; only a focus
     let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
     let shell = ui.FakeShell {}
     let run = inbox_tape().run_with(mut w, mut app, mut shell, ui.OutlineText {}, inbox_draw, inbox_on)
-    assert run.kinds_text() == "rebuild:open paint paint paint paint rebuild:viewport idle"
+    assert run.kinds_text() == "rebuild:open paint paint paint paint relayout idle"
     assert run.a11y_text() == "9 0 0 0 1 0 0"
     assert w.a11y.diffs == 2
     assert shell.a11y_updates == 2 && shell.a11y_nodes == 9 && shell.a11y_removed == 0

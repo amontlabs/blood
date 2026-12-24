@@ -604,6 +604,40 @@ priv fn pool_resize_ev(w: i32, h: i32, t_ns: u64) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: w * 16, b: h * 16, t_ns }
 }
 
+@derive(Copy)
+priv struct ListPoolApp { at: ui.ListAt }
+
+priv fn list_pool_draw(s: ListPoolApp, mut v: ui.View<u64>) {
+    v.list("rows", ui.Box { h: .Fill }, s.at, |mut v| {
+        for r in s.at.first..s.at.end { v.row_ix(r, ui.Box { h: .Fixed { pt: 28.0 } }, |mut _v| {}) }
+    })
+}
+
+test "a virtual list relayouts inside the OS live-resize loop with the rows it declared" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        sh.core.handle = 101u64
+        let w = ui.Scene.open<u64>(64u64, 300.0, 200.0)
+        let app = ListPoolApp { at: ui.ListAt { first: 0, end: 40, anchor: 0, top: 0.0, sticky: .None, count: 10_000 } }
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_pool_draw)
+        let pool = ui.LiveRelayoutPool.empty()
+        assert pool.park(mut sh, mut w, false)
+        for i: i32 in 0..30 {
+            assert ui.live_relayout_dispatch(101u64, pool_resize_ev(300 + i * 10, 200 + i * 20, 1000u64 + i.to_u64()), pool.box_id()) == 1u64
+        }
+        pool.unpark_last(mut sh, mut w)
+        let .Some(rows) = w.slab.v.decl.find(ui.key("rows")) else {
+            assert false
+            return
+        }
+        assert w.slab.laid.target[rows.to_u64()].w == 590.0 && w.slab.laid.target[rows.to_u64()].h == 780.0
+        assert w.slab.laid.target[rows.to_u64() + 1u64].w == 590.0
+        pool.close()
+        sh.core.handle = 0u64
+        sh.close()
+    }
+}
+
 test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked target host" {
     provide { ui.WindowHost } {
         let app = PoolTestApp {}

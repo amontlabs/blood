@@ -714,10 +714,10 @@ pub fn View.open_grid<Msg>(mut v: ui.View<Msg>, key: str, b: ui.Box, cols: [ui.G
 
 /// Opens a window of a virtual list: declare rows `at.first..at.end` inside it, then, when
 /// `at.sticky` is set, its header row last, which stays pinned at the top. `Box.gap` is ignored
-/// because `VList` / `ListAt` tracks contiguous row heights without inter-row gaps. A list reads
-/// the viewport, so a resize rebuilds. Close with `View.end`.
+/// because `VList` / `ListAt` tracks contiguous row heights without inter-row gaps. `at` is the
+/// app's own state, so a list reads no viewport and a live resize relayouts the rows it declared:
+/// realize enough of them past each edge to cover the drag. Close with `View.end`.
 pub fn View.open_list<Msg>(mut v: ui.View<Msg>, key: str, b: ui.Box, at: ui.ListAt) -> ui.Group {
-    v.reads_viewport = true
     let top = if std.f32.is_finite(at.top) { at.top } else { 0.0 }
     let sticky: Option<ui.Sticky> = match at.sticky {
         .Some(s) => .Some(ui.Sticky { row: s.row, y: if std.f32.is_finite(s.y) { s.y } else { 0.0 } })

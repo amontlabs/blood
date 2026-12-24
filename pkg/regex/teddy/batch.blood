@@ -5,8 +5,10 @@
 ///
 /// Every batch and fused-prefilter SIMD scan loop lives here once (single-match SIMD loops remain
 /// in `teddy/scan.blood`) and is statically monomorphized over `CandidateSink` for full-match
-/// batch scanning (cold drain on non-macOS, inline drain on macOS) and fused `Matcher` prefilter
-/// scanning in `prefilter.blood`, with zero indirect calls.
+/// batch scanning (cold drain on non-macOS, inline drain on macOS, except
+/// `teddy_find_all_spans_into_pure`, which pairs inline `u8x16` `.Fat2`/`.Fat3Merged` with cold
+/// `run_wide_plan` for `.Slim2`, `.Fat3Inline`, and `.Tail` on every target) and fused `Matcher`
+/// prefilter scanning in `prefilter.blood`, with zero indirect calls.
 namespace regex
 
 /// Borrowed views of `Teddy`'s flat literal slab and first-byte CSR verification arrays.
@@ -46,7 +48,8 @@ priv trait CandidateSink {
     fn should_escalate(sink: Self, false_positives: u64, next_at: u64, remaining: u64) -> bool
 }
 
-/// Full-match batch sink used on non-macOS targets, using an out-of-line `@cold` drain so
+/// Full-match batch sink used on non-macOS targets (and the `.Slim2`, `.Fat3Inline`, and `.Tail`
+/// arms of `teddy_find_all_spans_into_pure` on every target), using an out-of-line `@cold` drain so
 /// caller-saved YMM lookup tables stay in hardware registers across non-matching chunks on x86-64.
 @derive(Copy)
 priv struct BatchColdSink { priv kind: MatchKind }

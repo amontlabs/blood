@@ -100,8 +100,8 @@ priv enum FanoutOp {
 priv const SHARED_HEAD: str = "ABCDEFGHIJKLMNOPQRSTUVWX"
 priv const LONG_SEGMENT: str = "long_shared_segment_0123456789abcdef_0123456789abcdef_"
 priv const POOL_COMPACT_MIN: u64 = 65_536
-priv const FAST_WALK_KEY_LIMIT: u64 = 128
-priv const FAST_WALK_DEPTH_LIMIT: u64 = 24
+priv const SPLIT_EDGE: u8 = 254
+priv const STOP_AT_VISIT: u64 = 2
 priv const MAP_TRIALS: u64 = 450
 priv const STR_TRIALS: u64 = 300
 priv const FANOUT_TRIALS: u64 = 350
@@ -248,7 +248,7 @@ priv const FANOUT_OPS: [FanoutOp; 10] = [
 priv fn budget_map_new() -> RadixMap<u64> { RadixMap.new() }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_map_with_capacity(cap: u64) -> RadixMap<u64> { RadixMap.with_capacity(cap) }
+priv fn budget_map_with_capacity(capacity: u64) -> RadixMap<u64> { RadixMap.with_capacity(capacity) }
 
 @budget(max_heap_allocs: 0)
 priv fn budget_map_get_view(map: RadixMap<MoveOnly>, key: [u8]) -> Option<u64> {
@@ -402,22 +402,19 @@ priv fn fill_padding_key_into(root: u8, edge: u8, suffix_len: u64, mut out: Vec<
     }
 }
 
-priv fn fill_split_key_into(root: u8, edge: u8, diff: u8, tail_len: u64, mut out: Vec<u8>) {
+priv fn fill_head_key_into(root: u8, mut out: Vec<u8>) {
     out.clear()
     out.push(root)
-    out.push(edge)
+    out.push(SPLIT_EDGE)
     out.push_bytes(SHARED_HEAD)
+}
+
+priv fn fill_split_key_into(root: u8, diff: u8, tail_len: u64, mut out: Vec<u8>) {
+    fill_head_key_into(root, mut out)
     out.push(diff)
     for i in 0..tail_len {
         out.push('0' + (i % 10).to_u8())
     }
-}
-
-priv fn fill_head_key_into(root: u8, edge: u8, mut out: Vec<u8>) {
-    out.clear()
-    out.push(root)
-    out.push(edge)
-    out.push_bytes(SHARED_HEAD)
 }
 
 priv fn fill_churn_key_into(round: u64, slot: u64, mut out: Vec<u8>) {
@@ -448,9 +445,9 @@ priv fn make_deep_chain_map(depth: u64) -> RadixMap<u64> {
     for d in 0..depth {
         key.push('a')
         map.insert(key.view_of(), 100 + d)
-        let alt = key.clone()
-        alt.push('b')
-        map.insert(alt.view_of(), 200 + d)
+        let branch = key.clone()
+        branch.push('b')
+        map.insert(branch.view_of(), 200 + d)
     }
     map
 }
@@ -464,22 +461,9 @@ priv fn make_route_map() -> RadixMap<MoveOnly> {
     map
 }
 
-priv fn make_padded_map(root: str, root_value: u64, count: u64, suffix_len: u64, base_value: u64) -> RadixMap<u64> {
-    let map: RadixMap<u64> = RadixMap.new()
-    map.insert_str(root, root_value)
-    let root_bytes: [u8] = root
-    let root_byte = root_bytes[0]
-    let key: Vec<u8> = Vec.with_capacity(suffix_len + 8)
-    for edge in 0..count {
-        fill_padding_key_into(root_byte, edge.to_u8(), suffix_len, mut key)
-        map.insert(key.view_of(), base_value + edge)
-    }
-    map
-}
-
-priv fn step_or_stop(mut visited: u64, limit: u64) fails { StopEarly } {
+priv fn step_or_stop_on_second(mut visited: u64) fails { StopEarly } {
     visited += 1
-    if visited == limit { fail StopEarly {} }
+    if visited == STOP_AT_VISIT { fail StopEarly {} }
 }
 
 // Assertion helpers
@@ -501,34 +485,39 @@ priv fn assert_longest_prefix_eq(got: Option<(u64, view u64)>, want: Option<(u64
 
 priv fn assert_bytes_eq(label: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
     if !std.bytes.eq(got, want) {
-        std.test.fail_msg("${label}: got len ${got.len()}, want len ${want.len()}")
+        let at = std.bytes.common_prefix_len(got, want)
+        if at < got.len() && at < want.len() {
+            std.test.fail_msg("${label}: first diff at offset ${at} (got ${got[at]}, want ${want[at]}); got len ${got.len()}, want len ${want.len()}")
+        } else {
+            std.test.fail_msg("${label}: got len ${got.len()}, want len ${want.len()}")
+        }
     }
 }
 
-priv fn assert_opt_entry_eq(
+priv fn assert_option_entry_eq(
     label: str,
     got: Option<(Vec<u8>, u64)>,
     want: Option<(Vec<u8>, u64)>,
 ) needs { std.test.Asserts } {
     match (got, want) {
-        (.Some((gk, gv)), .Some((wk, wv))) => {
-            assert_bytes_eq(label, gk.view_of(), wk.view_of())
-            assert gv == wv
+        (.Some((got_key, got_value)), .Some((want_key, want_value))) => {
+            assert_bytes_eq(label, got_key.view_of(), want_key.view_of())
+            assert got_value == want_value
         },
         (.None, .None) => return,
         _ => std.test.fail_msg("${label}: option presence mismatch"),
     }
 }
 
-priv fn assert_opt_bytes_entry_eq(
+priv fn assert_option_bytes_entry_eq(
     label: str,
     got: Option<(Vec<u8>, Vec<u8>)>,
     want_key: [u8],
     want_value: [u8],
 ) needs { std.test.Asserts } {
-    if got is .Some((gk, gv)) {
-        assert_bytes_eq("${label} key", gk.view_of(), want_key)
-        assert_bytes_eq("${label} value", gv.view_of(), want_value)
+    if got is .Some((got_key, got_value)) {
+        assert_bytes_eq("${label} key", got_key.view_of(), want_key)
+        assert_bytes_eq("${label} value", got_value.view_of(), want_value)
     } else {
         std.test.fail_msg("${label}: expected entry")
     }
@@ -570,6 +559,25 @@ priv fn assert_sorted_count(map: RadixMap<u64>, want_count: u64) needs { std.tes
     assert seen == want_count
 }
 
+priv fn assert_make_padded_map(
+    root: str,
+    root_value: u64,
+    count: u64,
+    suffix_len: u64,
+    base_value: u64,
+) -> RadixMap<u64> needs { std.test.Asserts } {
+    let map: RadixMap<u64> = RadixMap.new()
+    assert map.replace_str(root, root_value) is .None
+    let root_bytes: [u8] = root
+    let root_byte = root_bytes[0]
+    let key: Vec<u8> = Vec.with_capacity(suffix_len + 8)
+    for edge in 0..count {
+        fill_padding_key_into(root_byte, edge.to_u8(), suffix_len, mut key)
+        assert map.replace(key.view_of(), base_value + edge) is .None
+    }
+    map
+}
+
 priv fn assert_remove_padding_range(
     mut map: RadixMap<u64>,
     root: u8,
@@ -586,19 +594,20 @@ priv fn assert_remove_padding_range(
 }
 
 priv fn assert_map_matches_ref(map: RadixMap<u64>, model: RefMap) needs { std.test.Asserts } {
-    assert map.len() == ref_len(model)
-    assert map.is_empty() == (ref_len(model) == 0)
+    assert map.len() == model.len()
+    assert map.is_empty() == (model.len() == 0)
     assert map.prefix_live_bytes <= map.prefix_pool.len()
     let index = 0
     map.for_each { key, value =>
-        assert index < model.entries.len()
+        assert index < model.len()
         assert_bytes_eq("for_each key", key, model.entries[index].0.view_of())
         assert value == model.entries[index].1
+        assert map.get_cloned(key) == .Some(value)
         index += 1
     }
-    assert index == model.entries.len()
-    assert_opt_entry_eq("min_cloned", map.min_cloned(), ref_min(model))
-    assert_opt_entry_eq("max_cloned", map.max_cloned(), ref_max(model))
+    assert index == model.len()
+    assert_option_entry_eq("min_cloned", map.min_cloned(), model.min())
+    assert_option_entry_eq("max_cloned", map.max_cloned(), model.max())
 }
 
 priv fn assert_prefix_scan_matches_ref(
@@ -606,7 +615,7 @@ priv fn assert_prefix_scan_matches_ref(
     model: RefMap,
     prefix: [u8],
 ) needs { std.test.Asserts } {
-    let want = ref_entries_with_prefix(model, prefix)
+    let want = model.entries_with_prefix(prefix)
     assert map.count_prefix(prefix) == want.len()
     assert map.has_prefix(prefix) == (want.len() > 0)
 
@@ -615,6 +624,7 @@ priv fn assert_prefix_scan_matches_ref(
         assert index < want.len()
         assert_bytes_eq("for_each_prefix key", key, want[index].0.view_of())
         assert value == want[index].1
+        assert map.get_cloned(key) == .Some(value)
         index += 1
     }
     assert index == want.len()
@@ -631,67 +641,56 @@ priv fn assert_prefix_scan_matches_ref(
 }
 
 priv fn assert_set_matches_ref(set: RadixSet, model: RefMap) needs { std.test.Asserts } {
-    assert set.len() == ref_len(model)
-    assert set.is_empty() == (ref_len(model) == 0)
+    assert set.len() == model.len()
+    assert set.is_empty() == (model.len() == 0)
     let index = 0
     set.for_each { key =>
-        assert index < model.entries.len()
+        assert index < model.len()
         assert_bytes_eq("set for_each key", key, model.entries[index].0.view_of())
         index += 1
     }
-    assert index == model.entries.len()
+    assert index == model.len()
 }
 
 // Reference oracles and helpers
-priv fn ref_new() -> RefMap {
+priv fn RefMap.new() -> RefMap {
     RefMap { entries: [] }
 }
 
-priv fn ref_len(model: RefMap) -> u64 {
+priv fn RefMap.len(model: RefMap) -> u64 {
     model.entries.len()
 }
 
-priv fn ref_lower_bound(model: RefMap, key: [u8]) -> (u64, bool) {
-    let lo = 0
-    let hi = model.entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match std.bytes.cmp(model.entries[mid].0.view_of(), key) {
-            .Less => lo = mid + 1,
-            .Greater => hi = mid,
-            .Equal => return (mid, true),
-        }
-    }
-    (lo, false)
+priv fn RefMap.lower_bound(model: RefMap, key: [u8]) -> (u64, bool) {
+    let pos = model.entries.view_of().partition_point({ entry =>
+        std.bytes.cmp(entry.0.view_of(), key) is .Less
+    })
+    let found = pos < model.entries.len() && std.bytes.eq(model.entries[pos].0.view_of(), key)
+    (pos, found)
 }
 
-priv fn ref_replace(mut model: RefMap, key: [u8], value: u64) -> Option<u64> {
-    let (pos, found) = ref_lower_bound(model, key)
+priv fn RefMap.replace(mut model: RefMap, key: [u8], value: u64) -> Option<u64> fails { NotFound } {
+    let (pos, found) = model.lower_bound(key)
     if found {
         let old = model.entries[pos].1
         model.entries[pos].1 = value
         return .Some(old)
     }
-    model.entries.push((std.slice.to_vec(key), value))
-    let cur = model.entries.len() - 1
-    while cur > pos {
-        model.entries.swap(cur - 1, cur)
-        cur -= 1
-    }
+    model.entries.insert(pos, (std.slice.to_vec(key), value))?
     .None
 }
 
-priv fn ref_get(model: RefMap, key: [u8]) -> Option<u64> {
-    let (pos, found) = ref_lower_bound(model, key)
+priv fn RefMap.get(model: RefMap, key: [u8]) -> Option<u64> {
+    let (pos, found) = model.lower_bound(key)
     if found { .Some(model.entries[pos].1) } else { .None }
 }
 
-priv fn ref_contains(model: RefMap, key: [u8]) -> bool {
-    ref_lower_bound(model, key).1
+priv fn RefMap.contains(model: RefMap, key: [u8]) -> bool {
+    model.lower_bound(key).1
 }
 
-priv fn ref_remove(mut model: RefMap, key: [u8]) -> Option<u64> {
-    let (pos, found) = ref_lower_bound(model, key)
+priv fn RefMap.remove(mut model: RefMap, key: [u8]) -> Option<u64> {
+    let (pos, found) = model.lower_bound(key)
     if !found { return .None }
     match model.entries.try_remove(pos) {
         .Some((_, old)) => .Some(old),
@@ -699,7 +698,7 @@ priv fn ref_remove(mut model: RefMap, key: [u8]) -> Option<u64> {
     }
 }
 
-priv fn ref_longest_prefix(model: RefMap, key: [u8]) -> Option<(u64, u64)> {
+priv fn RefMap.longest_prefix(model: RefMap, key: [u8]) -> Option<(u64, u64)> {
     let best: Option<(u64, u64)> = .None
     for i in 0..model.entries.len() {
         let candidate = model.entries[i].0.view_of()
@@ -710,7 +709,7 @@ priv fn ref_longest_prefix(model: RefMap, key: [u8]) -> Option<(u64, u64)> {
     best
 }
 
-priv fn ref_prefixes_of(model: RefMap, key: [u8]) -> Vec<(u64, u64)> {
+priv fn RefMap.prefixes_of(model: RefMap, key: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     for i in 0..model.entries.len() {
         let candidate = model.entries[i].0.view_of()
@@ -721,7 +720,7 @@ priv fn ref_prefixes_of(model: RefMap, key: [u8]) -> Vec<(u64, u64)> {
     out
 }
 
-priv fn ref_entries_with_prefix(model: RefMap, prefix: [u8]) -> Vec<(Vec<u8>, u64)> {
+priv fn RefMap.entries_with_prefix(model: RefMap, prefix: [u8]) -> Vec<(Vec<u8>, u64)> {
     let out: Vec<(Vec<u8>, u64)> = []
     for i in 0..model.entries.len() {
         let candidate = model.entries[i].0.view_of()
@@ -732,7 +731,7 @@ priv fn ref_entries_with_prefix(model: RefMap, prefix: [u8]) -> Vec<(Vec<u8>, u6
     out
 }
 
-priv fn ref_count_prefix(model: RefMap, prefix: [u8]) -> u64 {
+priv fn RefMap.count_prefix(model: RefMap, prefix: [u8]) -> u64 {
     let count = 0
     for i in 0..model.entries.len() {
         if std.bytes.starts_with(model.entries[i].0.view_of(), prefix) {
@@ -742,27 +741,18 @@ priv fn ref_count_prefix(model: RefMap, prefix: [u8]) -> u64 {
     count
 }
 
-priv fn ref_remove_prefix(mut model: RefMap, prefix: [u8]) -> u64 {
-    let write = 0
-    let total = model.entries.len()
-    for read in 0..total {
-        if !std.bytes.starts_with(model.entries[read].0.view_of(), prefix) {
-            if write != read {
-                model.entries.swap(write, read)
-            }
-            write += 1
-        }
-    }
-    model.entries.truncate(write)
-    total - write
+priv fn RefMap.remove_prefix(mut model: RefMap, prefix: [u8]) -> u64 {
+    let before = model.entries.len()
+    model.entries.retain({ entry => !std.bytes.starts_with(entry.0.view_of(), prefix) })
+    before - model.entries.len()
 }
 
-priv fn ref_min(model: RefMap) -> Option<(Vec<u8>, u64)> {
+priv fn RefMap.min(model: RefMap) -> Option<(Vec<u8>, u64)> {
     if model.entries.len() == 0 { return .None }
     .Some((model.entries[0].0.clone(), model.entries[0].1))
 }
 
-priv fn ref_max(model: RefMap) -> Option<(Vec<u8>, u64)> {
+priv fn RefMap.max(model: RefMap) -> Option<(Vec<u8>, u64)> {
     let n = model.entries.len()
     if n == 0 { return .None }
     let last = n - 1
@@ -772,9 +762,9 @@ priv fn ref_max(model: RefMap) -> Option<(Vec<u8>, u64)> {
 // Seeded generators
 /// Skips `t.pick` when `model` has one entry because `std.Tape.pick(1)` still records a draw.
 priv fn draw_existing_key(mut t: std.Tape, model: RefMap) -> Vec<u8> {
-    let len = model.entries.len()
-    let idx = if len <= 1 { 0 } else { t.pick(len) }
-    model.entries[idx].0.clone()
+    let len = model.len()
+    let index = if len <= 1 { 0 } else { t.pick(len) }
+    model.entries[index].0.clone()
 }
 
 priv fn draw_stress_key(mut t: std.Tape) -> Vec<u8> {
@@ -805,11 +795,11 @@ priv fn draw_stress_key(mut t: std.Tape) -> Vec<u8> {
             }
         },
         .LongSegment => {
-            let seg = '0' + t.pick(3).to_u8()
-            let reps = t.uint_span(1, 5)
-            for _r in 0..reps {
+            let segment = '0' + t.pick(3).to_u8()
+            let repetitions = t.uint_span(1, 5)
+            for _r in 0..repetitions {
                 out.push_bytes(LONG_SEGMENT)
-                out.push(seg)
+                out.push(segment)
             }
             out.push('a' + t.pick(5).to_u8())
         },
@@ -873,9 +863,9 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     assert fresh_map.is_empty()
     assert fresh_map.len() == 0
 
-    let zero_cap_map = budget_map_with_capacity(0)
-    assert zero_cap_map.is_empty()
-    assert zero_cap_map.len() == 0
+    let zero_capacity_map = budget_map_with_capacity(0)
+    assert zero_capacity_map.is_empty()
+    assert zero_capacity_map.len() == 0
 
     let routes = make_route_map()
     assert routes.len() == 4
@@ -903,13 +893,26 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     assert budget_map_for_each_prefix(routes, b"/api/") == (3, 4706)
     assert budget_map_for_each(routes) == (4, 7610)
 
-    // Pre-size with spare slot for push-swap-pop overwrite, and warm free_nodes once for remove.
+    // Promoted Node4 (9-byte merged prefix > INLINE8_MAX) covers KIND_N4 count_prefix without allocating.
+    let promoted: RadixMap<MoveOnly> = RadixMap.new()
+    promoted.insert_str("abcdZ", MoveOnly { tag: 1, payload: [] })
+    promoted.insert_str("abcde1234x", MoveOnly { tag: 2, payload: [] })
+    promoted.insert_str("abcde1234y", MoveOnly { tag: 3, payload: [] })
+    promoted.insert_str("abcde1234z", MoveOnly { tag: 4, payload: [] })
+    assert promoted.remove_str("abcdZ") is .Some
+    assert promoted.nodes.get(promoted.root.to_u64()).kind == KIND_N4
+    assert budget_map_count_prefix(promoted, b"abcde1234x") == 1
+    assert budget_map_count_prefix(promoted, b"abcde1234") == 3
+
+    // Pre-size with spare slot for push-swap-pop overwrite; insert and remove a 32-byte key
+    // to warm free_nodes and leave dead pooled bytes (31 bytes > INLINE_MAX) for compact.
     let nums: RadixMap<u64> = RadixMap.with_capacity(8)
     nums.insert_str("a", 10)
     nums.insert_str("ab", 20)
     nums.insert_str("ac", 30)
-    nums.insert_str("warm", 99)
-    assert nums.remove_str("warm") == .Some(99)
+    let warm_key = "warm_pooled_prefix_key_012345678"
+    nums.insert_str(warm_key, 99)
+    assert nums.remove_str(warm_key) == .Some(99)
     assert budget_map_get_cloned(nums, b"ab") == .Some(20)
     assert budget_map_get_cloned(nums, b"missing") is .None
     assert budget_map_longest_prefix_cloned(nums, b"abcd") == .Some((2, 20))
@@ -923,10 +926,13 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     assert budget_map_remove(mut nums, b"ab") == .Some(200)
     assert nums.len() == 1
     assert budget_map_get_cloned(nums, b"ac") == .Some(300)
+    assert nums.prefix_pool.len() > 0
+    assert nums.prefix_live_bytes == 0
     budget_map_compact(mut nums)
+    assert nums.prefix_pool.len() == 0
+    assert nums.prefix_live_bytes == 0
     assert nums.len() == 1
     assert nums.get_cloned(b"ac") == .Some(300)
-    assert nums.prefix_pool.len() == nums.prefix_live_bytes
     budget_map_clear(mut nums)
     assert nums.is_empty()
     assert nums.len() == 0
@@ -1036,16 +1042,16 @@ test "RadixMap empty state, default construction, and empty key semantics" {
 
 test "RadixMap orders and queries binary keys containing NUL and 0xFF bytes" {
     let map: RadixMap<u64> = RadixMap.new()
-    let model = ref_new()
+    let model = RefMap.new()
     // Insert in reverse order to confirm unsigned byte ordering (0x7f < 0x80 < 0xff).
     let n = BINARY_KEYS.len()
     for offset in 0..n {
-        let idx = n - 1 - offset
-        let entry = BINARY_KEYS[idx]
+        let index = n - 1 - offset
+        let entry = BINARY_KEYS[index]
         let key = entry.bytes[0..entry.len]
-        let value = 100 + idx
+        let value = 100 + index
         assert map.replace(key, value) is .None
-        assert ref_replace(mut model, key, value) is .None
+        assert model.replace(key, value)? is .None
     }
     assert_map_matches_ref(map, model)
     assert_prefix_scan_matches_ref(map, model, [0x00])
@@ -1117,18 +1123,18 @@ test "RadixMap supports move-only values and independent cloned heap values" {
     }
     if blobs.longest_prefix_cloned(b"abc") is .Some((matched_len, copy)) {
         assert matched_len == 2
-        assert_bytes_eq("lpm cloned", copy.view_of(), [3, 4])
+        assert_bytes_eq("longest_prefix_cloned", copy.view_of(), [3, 4])
     } else {
-        std.test.fail_msg("expected lpm cloned")
+        std.test.fail_msg("expected longest_prefix_cloned")
     }
     let entries = blobs.entries_with_prefix_cloned(b"a")
     assert entries.len() == 2
     assert_bytes_eq("entry 0 key", entries[0].0.view_of(), b"a")
-    assert_bytes_eq("entry 0 val", entries[0].1.view_of(), [1, 2])
+    assert_bytes_eq("entry 0 value", entries[0].1.view_of(), [1, 2])
     assert_bytes_eq("entry 1 key", entries[1].0.view_of(), b"ab")
-    assert_bytes_eq("entry 1 val", entries[1].1.view_of(), [3, 4])
-    assert_opt_bytes_entry_eq("min blob", blobs.min_cloned(), b"a", [1, 2])
-    assert_opt_bytes_entry_eq("max blob", blobs.max_cloned(), b"z", [9])
+    assert_bytes_eq("entry 1 value", entries[1].1.view_of(), [3, 4])
+    assert_option_bytes_entry_eq("min blob", blobs.min_cloned(), b"a", [1, 2])
+    assert_option_bytes_entry_eq("max blob", blobs.max_cloned(), b"z", [9])
 }
 
 test "RadixMap splits and merges inline and pooled prefixes across exact boundaries" {
@@ -1144,14 +1150,14 @@ test "RadixMap splits and merges inline and pooled prefixes across exact boundar
     assert map.get_str("0123456789abcdef_tail_") is .None
     assert map.remove_str("0123456789abcdef_tail_") is .None
 
-    let lens: Vec<u64> = []
-    let vals: Vec<u64> = []
+    let lengths: Vec<u64> = []
+    let values: Vec<u64> = []
     map.for_each_prefixes_of(b"0123456789abcdef_tail_alpha_more") { matched_len, value =>
-        lens.push(matched_len)
-        vals.push(value)
+        lengths.push(matched_len)
+        values.push(value)
     }
-    assert lens == [4, 8, 9, 16, 27]
-    assert vals == [6, 1, 2, 5, 3]
+    assert lengths == [4, 8, 9, 16, 27]
+    assert values == [6, 1, 2, 5, 3]
 
     // Delete intermediate splits so paths re-compress across inline and pooled boundaries.
     assert map.remove_str("0123456789abcdef_tail_beta") == .Some(4)
@@ -1166,27 +1172,27 @@ test "RadixMap splits and merges inline and pooled prefixes across exact boundar
 
     // Cover merge totals 8, 9, 16, 17, 21, 256 (both fast and tail-byte inline child), and 257.
     for case in MERGE_BOUNDARY_CASES {
-        let m: RadixMap<u64> = RadixMap.new()
+        let case_map: RadixMap<u64> = RadixMap.new()
         let keep = make_merge_key(case.parent_len, 'm', case.child_len)
         let drop_low = make_merge_key(case.parent_len, 'b', 2)
         let drop_high = make_merge_key(case.parent_len, 'z', 2)
-        m.insert(keep.view_of(), 11)
-        m.insert(drop_low.view_of(), 22)
-        m.insert(drop_high.view_of(), 33)
-        assert m.remove(drop_low.view_of()) == .Some(22)
-        assert m.remove(drop_high.view_of()) == .Some(33)
-        assert m.len() == 1
-        assert_view_eq(m.get_view(keep.view_of()), .Some(11))
+        case_map.insert(keep.view_of(), 11)
+        case_map.insert(drop_low.view_of(), 22)
+        case_map.insert(drop_high.view_of(), 33)
+        assert case_map.remove(drop_low.view_of()) == .Some(22)
+        assert case_map.remove(drop_high.view_of()) == .Some(33)
+        assert case_map.len() == 1
+        assert_view_eq(case_map.get_view(keep.view_of()), .Some(11))
         let total = case.parent_len + 1 + case.child_len
-        let want_live = if total > 16 { total } else { 0 }
-        assert m.prefix_live_bytes == want_live
-        m.compact()
-        assert m.prefix_pool.len() == want_live
-        assert_view_eq(m.get_view(keep.view_of()), .Some(11))
+        let want_live = if total > INLINE_MAX { total } else { 0 }
+        assert case_map.prefix_live_bytes == want_live
+        case_map.compact()
+        assert case_map.prefix_pool.len() == want_live
+        assert_view_eq(case_map.get_view(keep.view_of()), .Some(11))
         // Flip the final byte to confirm pooled/inline tail bytes were copied faithfully.
         let miss = keep.clone()
         miss[total - 1] = '!'
-        assert m.get_view(miss.view_of()) is .None
+        assert case_map.get_view(miss.view_of()) is .None
     }
 }
 
@@ -1221,8 +1227,8 @@ test "RadixMap grows and shrinks across every adaptive fanout tier and hysteresi
     }
     assert seen == 256
 
-    assert_opt_entry_eq("min 256", map.min_cloned(), .Some((['p', 'f', 'x', '/', 0], 1000)))
-    assert_opt_entry_eq("max 256", map.max_cloned(), .Some((['p', 'f', 'x', '/', 255], 1255)))
+    assert_option_entry_eq("min 256", map.min_cloned(), .Some((['p', 'f', 'x', '/', 0], 1000)))
+    assert_option_entry_eq("max 256", map.max_cloned(), .Some((['p', 'f', 'x', '/', 255], 1255)))
 
     // Remove all 256 in a different permutation (coprime step 137) and verify shrink hysteresis.
     for i in 0..256 {
@@ -1248,24 +1254,24 @@ test "RadixMap grows and shrinks across every adaptive fanout tier and hysteresi
     assert map.is_empty()
 
     // Exercise Node48 free-slot reuse across all four 64-bit presence words.
-    let n48_map: RadixMap<u64> = RadixMap.new()
+    let node48_map: RadixMap<u64> = RadixMap.new()
     for i in 0..24 {
         let byte = (i * 10 + 3).to_u8()
-        n48_map.insert([byte], i)
+        node48_map.insert([byte], i)
     }
-    assert n48_map.nodes.get(n48_map.root.to_u64()).kind == KIND_N48
+    assert node48_map.nodes.get(node48_map.root.to_u64()).kind == KIND_N48
     for i in 0..6 {
         let byte = (i * 40 + 3).to_u8()
-        assert n48_map.remove([byte]) == .Some(i * 4)
+        assert node48_map.remove([byte]) == .Some(i * 4)
     }
     for i in 0..6 {
         let byte = (i * 40 + 7).to_u8()
-        assert n48_map.replace([byte], 500 + i) is .None
+        assert node48_map.replace([byte], 500 + i) is .None
     }
-    assert n48_map.len() == 24
-    assert n48_map.count_prefix(b"") == 24
-    assert_opt_entry_eq("n48 min", n48_map.min_cloned(), .Some(([7], 500)))
-    assert_opt_entry_eq("n48 max", n48_map.max_cloned(), .Some(([233], 23)))
+    assert node48_map.len() == 24
+    assert node48_map.count_prefix(b"") == 24
+    assert_option_entry_eq("node48 min", node48_map.min_cloned(), .Some(([7], 500)))
+    assert_option_entry_eq("node48 max", node48_map.max_cloned(), .Some(([233], 23)))
 }
 
 test "RadixMap promotes inline NodeTwo and NodeThree across 8-byte and 16-byte merge boundaries" {
@@ -1281,7 +1287,6 @@ test "RadixMap promotes inline NodeTwo and NodeThree across 8-byte and 16-byte m
     assert_view_eq(map.get_str("abcde1234x"), .Some(2))
     assert_view_eq(map.get_str("abcde1234y"), .Some(3))
     assert_view_eq(map.get_str("abcde1234z"), .Some(4))
-    assert map.count_prefix(b"abcde1234") == 3
 
     // Shrinking a 9-byte-prefix Node4 to 2 children must stay Node4 to preserve prefix_hi.
     assert map.remove_str("abcde1234y") == .Some(3)
@@ -1325,7 +1330,7 @@ test "RadixMap scans mixed Node16 inline, pooled, and internal children around 1
     assert_view_eq(map.get_str("k/2_exact_16_bytes!"), .Some(3))
     assert_view_eq(map.get_str("k/3_exact_17_bytes!!"), .Some(4))
 
-    let vals: Vec<u64> = Vec.with_capacity(16)
+    let values: Vec<u64> = Vec.with_capacity(16)
     let prev: Vec<u8> = Vec.with_capacity(64)
     let has_prev = false
     let allocs_before = std.perf.heap_allocs()
@@ -1336,16 +1341,16 @@ test "RadixMap scans mixed Node16 inline, pooled, and internal children around 1
         prev.clear()
         prev.push_bytes(key)
         has_prev = true
-        vals.push(value)
+        values.push(value)
     }
     let allocs_after = std.perf.heap_allocs()
     assert allocs_after == allocs_before
-    assert vals == [1, 2, 3, 4, 5, 6, 7, 8, 10, 9, 11]
+    assert values == [1, 2, 3, 4, 5, 6, 7, 8, 10, 9, 11]
 
     assert map.keys_with_prefix(b"k/4").len() == 2
     assert map.entries_with_prefix_cloned(b"k/9").len() == 0
 
-    // Split a 17-byte pooled suffix into two inline prefixes and merge back.
+    // Split a 17-byte pooled suffix into a 16-byte inline prefix and two leaf edges, then merge back.
     map.insert_str("k/3_exact_17_bytes!?", 40)
     assert_view_eq(map.get_str("k/3_exact_17_bytes!!"), .Some(4))
     assert_view_eq(map.get_str("k/3_exact_17_bytes!?"), .Some(40))
@@ -1355,11 +1360,11 @@ test "RadixMap scans mixed Node16 inline, pooled, and internal children around 1
 
 test "RadixMap for_each and for_each_prefix spill from stack to heap for long keys and deep trees" {
     let map: RadixMap<u64> = RadixMap.new()
-    let model = ref_new()
+    let model = RefMap.new()
     map.insert_str("p/0_short_a", 1)
-    assert ref_replace(mut model, b"p/0_short_a", 1) is .None
+    assert model.replace(b"p/0_short_a", 1)? is .None
     map.insert_str("p/1_short_b", 2)
-    assert ref_replace(mut model, b"p/1_short_b", 2) is .None
+    assert model.replace(b"p/1_short_b", 2)? is .None
 
     let long_a: Vec<u8> = Vec.with_capacity(300)
     long_a.push_bytes("p/2_")
@@ -1367,23 +1372,23 @@ test "RadixMap for_each and for_each_prefix spill from stack to heap for long ke
         long_a.push('a' + (i % 26).to_u8())
     }
     map.insert(long_a.view_of(), 3)
-    assert ref_replace(mut model, long_a.view_of(), 3) is .None
+    assert model.replace(long_a.view_of(), 3)? is .None
 
     let long_b = long_a.clone()
     long_b.push('z')
     map.insert(long_b.view_of(), 4)
-    assert ref_replace(mut model, long_b.view_of(), 4) is .None
+    assert model.replace(long_b.view_of(), 4)? is .None
 
     let deep: Vec<u8> = Vec.with_capacity(64)
     deep.push_bytes("p/3_")
     for d in 0..30 {
         deep.push('a')
         map.insert(deep.view_of(), 100 + d)
-        assert ref_replace(mut model, deep.view_of(), 100 + d) is .None
-        let alt = deep.clone()
-        alt.push('b')
-        map.insert(alt.view_of(), 200 + d)
-        assert ref_replace(mut model, alt.view_of(), 200 + d) is .None
+        assert model.replace(deep.view_of(), 100 + d)? is .None
+        let branch = deep.clone()
+        branch.push('b')
+        map.insert(branch.view_of(), 200 + d)
+        assert model.replace(branch.view_of(), 200 + d)? is .None
     }
 
     assert map.len() == 64
@@ -1392,7 +1397,7 @@ test "RadixMap for_each and for_each_prefix spill from stack to heap for long ke
 
     // Isolate the short-key deep subtree to exercise depth spill without key-length spill.
     let deep_prev: Vec<u8> = Vec.with_capacity(64)
-    let deep_vals: Vec<u64> = Vec.with_capacity(64)
+    let deep_values: Vec<u64> = Vec.with_capacity(64)
     let has_prev = false
     let allocs_before = std.perf.heap_allocs()
     map.for_each_prefix(b"p/3_") { key, value =>
@@ -1402,32 +1407,34 @@ test "RadixMap for_each and for_each_prefix spill from stack to heap for long ke
         deep_prev.clear()
         deep_prev.push_bytes(key)
         has_prev = true
-        deep_vals.push(value)
+        assert map.get_cloned(key) == .Some(value)
+        deep_values.push(value)
     }
     let allocs_after = std.perf.heap_allocs()
     assert allocs_after > allocs_before
-    assert deep_vals.len() == 60
+    assert deep_values.len() == 60
     for i in 0..30 {
-        assert deep_vals[i] == 100 + i
+        assert deep_values[i] == 100 + i
     }
     for i in 30..60 {
-        assert deep_vals[i] == 200 + (59 - i)
+        assert deep_values[i] == 200 + (59 - i)
     }
 
-    // Check the exact 128-byte (inline) versus 129-byte (heap-spill) key boundary.
-    for key_len in [FAST_WALK_KEY_LIMIT, FAST_WALK_KEY_LIMIT + 1] {
+    // Check the exact 128-byte (stack) versus 129-byte (heap-spill) key boundary.
+    for key_len in [WALK_FAST_KEY_CAP, WALK_FAST_KEY_CAP + 1] {
         let boundary: RadixMap<u64> = RadixMap.new()
         let key = Vec.filled(key_len, 'm')
         boundary.insert(key.view_of(), key_len)
         let seen_len = 0
         let before = std.perf.heap_allocs()
-        boundary.for_each { k, v =>
-            seen_len = k.len()
-            assert v == key_len
+        boundary.for_each { emitted_key, value =>
+            seen_len = emitted_key.len()
+            assert value == key_len
+            assert boundary.get_cloned(emitted_key) == .Some(value)
         }
         let after = std.perf.heap_allocs()
         assert seen_len == key_len
-        if key_len <= FAST_WALK_KEY_LIMIT {
+        if key_len <= WALK_FAST_KEY_CAP {
             assert after == before
         } else {
             assert after > before
@@ -1445,7 +1452,7 @@ test "RadixMap for_each and for_each_prefix spill deterministically above depth 
         let prev: Vec<u8> = Vec.with_capacity(64)
         let got: Vec<u64> = Vec.with_capacity(depth * 2)
         let has_prev = false
-        let a0 = std.perf.heap_allocs()
+        let allocs_before = std.perf.heap_allocs()
         map.for_each { key, value =>
             if has_prev {
                 assert std.bytes.cmp(prev.view_of(), key) is .Less
@@ -1456,13 +1463,13 @@ test "RadixMap for_each and for_each_prefix spill deterministically above depth 
             assert map.get_cloned(key) == .Some(value)
             got.push(value)
         }
-        let a1 = std.perf.heap_allocs()
+        let allocs_after = std.perf.heap_allocs()
         assert got == want
-        if depth <= FAST_WALK_DEPTH_LIMIT { assert a1 == a0 } else { assert a1 > a0 }
+        if depth <= WALK_FAST_DEPTH_CAP { assert allocs_after == allocs_before } else { assert allocs_after > allocs_before }
 
         got.clear()
         has_prev = false
-        let b0 = std.perf.heap_allocs()
+        let prefix_allocs_before = std.perf.heap_allocs()
         map.for_each_prefix(b"p/3_") { key, value =>
             if has_prev {
                 assert std.bytes.cmp(prev.view_of(), key) is .Less
@@ -1473,9 +1480,9 @@ test "RadixMap for_each and for_each_prefix spill deterministically above depth 
             assert map.get_cloned(key) == .Some(value)
             got.push(value)
         }
-        let b1 = std.perf.heap_allocs()
+        let prefix_allocs_after = std.perf.heap_allocs()
         assert got == want
-        if depth <= FAST_WALK_DEPTH_LIMIT { assert b1 == b0 } else { assert b1 > b0 }
+        if depth <= WALK_FAST_DEPTH_CAP { assert prefix_allocs_after == prefix_allocs_before } else { assert prefix_allocs_after > prefix_allocs_before }
     }
 }
 
@@ -1488,7 +1495,7 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
 
     let visited = 0
     let stopped = try {
-        map.for_each { _k, _v => step_or_stop(mut visited, 2)? }?
+        map.for_each { _k, _v => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1496,7 +1503,7 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
 
     visited = 0
     stopped = try {
-        map.for_each_prefix(b"ab") { _k, _v => step_or_stop(mut visited, 2)? }?
+        map.for_each_prefix(b"ab") { _k, _v => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1504,7 +1511,32 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
 
     visited = 0
     stopped = try {
-        map.for_each_prefixes_of(b"abcdef") { _l, _v => step_or_stop(mut visited, 2)? }
+        map.for_each_prefixes_of(b"abcdef") { _l, _v => step_or_stop_on_second(mut visited)? }
+        false
+    } catch { StopEarly {} => true }
+    assert stopped
+    assert visited == 2
+
+    // Promoted Node4 with inline leaf children exercises the KIND_N4 fast-path callback error return.
+    let promoted: RadixMap<u64> = RadixMap.new()
+    promoted.insert_str("abcdZ", 1)
+    promoted.insert_str("abcde1234x", 2)
+    promoted.insert_str("abcde1234y", 3)
+    promoted.insert_str("abcde1234z", 4)
+    assert promoted.remove_str("abcdZ") == .Some(1)
+    assert promoted.nodes.get(promoted.root.to_u64()).kind == KIND_N4
+
+    visited = 0
+    stopped = try {
+        promoted.for_each { _k, _v => step_or_stop_on_second(mut visited)? }?
+        false
+    } catch { StopEarly {} => true }
+    assert stopped
+    assert visited == 2
+
+    visited = 0
+    stopped = try {
+        promoted.for_each_prefix(b"abcde1234") { _k, _v => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1523,7 +1555,7 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
 
     visited = 0
     stopped = try {
-        spill_map.for_each { _k, _v => step_or_stop(mut visited, 2)? }?
+        spill_map.for_each { _k, _v => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1531,7 +1563,7 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
 
     visited = 0
     stopped = try {
-        spill_map.for_each_prefix(spill_prefix.view_of()) { _k, _v => step_or_stop(mut visited, 2)? }?
+        spill_map.for_each_prefix(spill_prefix.view_of()) { _k, _v => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1539,7 +1571,7 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
 
     visited = 0
     stopped = try {
-        spill_set.for_each { _k => step_or_stop(mut visited, 2)? }?
+        spill_set.for_each { _k => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1551,7 +1583,7 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
     assert set.insert_str("p3")
     visited = 0
     stopped = try {
-        set.for_each_prefix(b"p") { _k => step_or_stop(mut visited, 2)? }?
+        set.for_each_prefix(b"p") { _k => step_or_stop_on_second(mut visited)? }?
         false
     } catch { StopEarly {} => true }
     assert stopped
@@ -1596,48 +1628,48 @@ test "RadixMap compacts dead prefix pool bytes under heavy churn" {
 
 test "RadixMap replace split compaction preserves pooled head for pooled and inline tails" {
     for case in SPLIT_TAIL_CASES {
-        let map = make_padded_map("A", 1, 254, 300, 1000)
+        let map = assert_make_padded_map("A", 1, 254, 300, 1000)
         let key: Vec<u8> = Vec.with_capacity(384)
-        fill_split_key_into('A', 254, 'x', case.first_tail_len, mut key)
-        let k1 = key.clone()
-        assert map.replace(k1.view_of(), 10) is .None
+        fill_split_key_into('A', 'x', case.first_tail_len, mut key)
+        let first_key = key.clone()
+        assert map.replace(first_key.view_of(), 10) is .None
 
         assert_remove_padding_range(mut map, 'A', 0, 254, 300, 1000)
         assert map.len() == 2
         assert map.prefix_pool.len() == case.pool_before
         assert map.prefix_live_bytes == case.live_before
 
-        fill_split_key_into('A', 254, 'y', 24, mut key)
-        let k2 = key.clone()
-        assert map.replace(k2.view_of(), 20) is .None
+        fill_split_key_into('A', 'y', 24, mut key)
+        let second_key = key.clone()
+        assert map.replace(second_key.view_of(), 20) is .None
         assert map.prefix_pool.len() < case.pool_before
         assert map.prefix_pool.len() == case.pool_after
         assert map.prefix_live_bytes == case.pool_after
 
         assert_view_eq(map.get_str("A"), .Some(1))
-        assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-        assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+        assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+        assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
         assert map.len() == 3
         assert_sorted_values(map, [1, 10, 20])
 
-        fill_split_key_into('A', 254, 'z', 24, mut key)
+        fill_split_key_into('A', 'z', 24, mut key)
         assert map.get_view(key.view_of()) is .None
 
         map.compact()
         assert map.prefix_pool.len() == case.pool_after
         assert map.prefix_live_bytes == case.pool_after
-        assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-        assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+        assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+        assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
     }
 }
 
 test "RadixMap replace split compaction triggers at the exact one-byte live threshold" {
-    let map = make_padded_map("A", 1, 254, 384, 2000)
+    let map = assert_make_padded_map("A", 1, 254, 384, 2000)
     let key: Vec<u8> = Vec.with_capacity(448)
     // 256-byte pooled leaf prefix: 24-byte head + 1 split byte + 231-byte pooled tail.
-    fill_split_key_into('A', 254, 'x', 231, mut key)
-    let k1 = key.clone()
-    assert map.replace(k1.view_of(), 10) is .None
+    fill_split_key_into('A', 'x', 231, mut key)
+    let first_key = key.clone()
+    assert map.replace(first_key.view_of(), 10) is .None
 
     // Keep pads 0..=62 so live = 63 * 384 + 256 = 24_448 and 4 * live == pool = 97_792.
     assert_remove_padding_range(mut map, 'A', 63, 254, 384, 2000)
@@ -1645,15 +1677,15 @@ test "RadixMap replace split compaction triggers at the exact one-byte live thre
     assert map.prefix_live_bytes == 24_448
     assert map.prefix_live_bytes * 4 == map.prefix_pool.len()
 
-    fill_split_key_into('A', 254, 'y', 24, mut key)
-    let k2 = key.clone()
-    assert map.replace(k2.view_of(), 20) is .None
+    fill_split_key_into('A', 'y', 24, mut key)
+    let second_key = key.clone()
+    assert map.replace(second_key.view_of(), 20) is .None
     assert map.prefix_pool.len() == 24_471
     assert map.prefix_live_bytes == 24_471
 
     assert_view_eq(map.get_str("A"), .Some(1))
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
     for edge in 0..63 {
         fill_padding_key_into('A', edge.to_u8(), 384, mut key)
         assert_view_eq(map.get_view(key.view_of()), .Some(2000 + edge))
@@ -1664,20 +1696,20 @@ test "RadixMap replace split compaction triggers at the exact one-byte live thre
     map.compact()
     assert map.prefix_pool.len() == 24_471
     assert map.prefix_live_bytes == 24_471
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
 }
 
 test "RadixMap replace split compaction keeps in-bounds live padding and pooled head intact" {
-    let map = make_padded_map("A", 1, 64, 384, 1000)
+    let map = assert_make_padded_map("A", 1, 64, 384, 1000)
     assert_remove_padding_range(mut map, 'A', 0, 64, 384, 1000)
     assert map.prefix_pool.len() == 24_576
     assert map.prefix_live_bytes == 0
 
     let key: Vec<u8> = Vec.with_capacity(448)
-    fill_split_key_into('A', 254, 'x', 24, mut key)
-    let k1 = key.clone()
-    assert map.replace(k1.view_of(), 10) is .None
+    fill_split_key_into('A', 'x', 24, mut key)
+    let first_key = key.clone()
+    assert map.replace(first_key.view_of(), 10) is .None
     assert map.prefix_pool.len() == 24_625
 
     for edge in 0..193 {
@@ -1690,15 +1722,15 @@ test "RadixMap replace split compaction keeps in-bounds live padding and pooled 
     assert map.prefix_pool.len() >= POOL_COMPACT_MIN
     assert map.prefix_live_bytes * 4 < map.prefix_pool.len()
 
-    fill_split_key_into('A', 254, 'y', 24, mut key)
-    let k2 = key.clone()
-    assert map.replace(k2.view_of(), 20) is .None
+    fill_split_key_into('A', 'y', 24, mut key)
+    let second_key = key.clone()
+    assert map.replace(second_key.view_of(), 20) is .None
     assert map.prefix_pool.len() == 24_648
     assert map.prefix_live_bytes == 24_648
 
     assert_view_eq(map.get_str("A"), .Some(1))
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
     for edge in 0..64 {
         fill_padding_key_into('A', edge.to_u8(), 384, mut key)
         assert_view_eq(map.get_view(key.view_of()), .Some(1000 + edge))
@@ -1709,31 +1741,31 @@ test "RadixMap replace split compaction keeps in-bounds live padding and pooled 
     }
 
     // A corrupted head byte misses instead of aliasing a live pooled prefix.
-    fill_split_key_into('A', 254, 'y', 24, mut key)
+    fill_split_key_into('A', 'y', 24, mut key)
     key[2] = 'Q'
     assert map.get_view(key.view_of()) is .None
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
     assert map.len() == 67
     assert_sorted_count(map, 67)
 
     map.compact()
     assert map.prefix_pool.len() == 24_648
     assert map.prefix_live_bytes == 24_648
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
 }
 
 test "RadixMap replace split compaction preserves non-root internal split and pooled children" {
-    let map = make_padded_map("R", 100, 254, 300, 3000)
+    let map = assert_make_padded_map("R", 100, 254, 300, 3000)
     let key: Vec<u8> = Vec.with_capacity(384)
-    fill_split_key_into('R', 254, 'x', 24, mut key)
-    let k1 = key.clone()
-    assert map.replace(k1.view_of(), 10) is .None
+    fill_split_key_into('R', 'x', 24, mut key)
+    let first_key = key.clone()
+    assert map.replace(first_key.view_of(), 10) is .None
 
-    let k1b = k1.clone()
-    k1b.push('!')
-    assert map.replace(k1b.view_of(), 11) is .None
+    let first_child_key = first_key.clone()
+    first_child_key.push('!')
+    assert map.replace(first_child_key.view_of(), 11) is .None
     assert map.prefix_pool.len() == 76_249
 
     assert_remove_padding_range(mut map, 'R', 0, 254, 300, 3000)
@@ -1741,56 +1773,56 @@ test "RadixMap replace split compaction preserves non-root internal split and po
     assert map.prefix_pool.len() == 76_249
     assert map.prefix_live_bytes == 49
 
-    fill_split_key_into('R', 254, 'y', 24, mut key)
-    let k2 = key.clone()
-    assert map.replace(k2.view_of(), 20) is .None
+    fill_split_key_into('R', 'y', 24, mut key)
+    let second_key = key.clone()
+    assert map.replace(second_key.view_of(), 20) is .None
     assert map.prefix_pool.len() == 72
     assert map.prefix_live_bytes == 72
 
     assert_view_eq(map.get_str("R"), .Some(100))
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k1b.view_of()), .Some(11))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(first_child_key.view_of()), .Some(11))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
     assert map.len() == 4
     assert_sorted_values(map, [100, 10, 11, 20])
 
     map.compact()
     assert map.prefix_pool.len() == 72
     assert map.prefix_live_bytes == 72
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k1b.view_of()), .Some(11))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(first_child_key.view_of()), .Some(11))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
 }
 
 test "RadixMap replace split leaves prefix-of-existing-key branch compaction-free" {
-    let map = make_padded_map("A", 1, 254, 300, 1000)
+    let map = assert_make_padded_map("A", 1, 254, 300, 1000)
     let key: Vec<u8> = Vec.with_capacity(384)
-    fill_split_key_into('A', 254, 'x', 24, mut key)
-    let k1 = key.clone()
-    assert map.replace(k1.view_of(), 10) is .None
+    fill_split_key_into('A', 'x', 24, mut key)
+    let first_key = key.clone()
+    assert map.replace(first_key.view_of(), 10) is .None
 
     assert_remove_padding_range(mut map, 'A', 0, 254, 300, 1000)
     assert map.len() == 2
     assert map.prefix_pool.len() == 76_249
     assert map.prefix_live_bytes == 49
 
-    fill_head_key_into('A', 254, mut key)
-    let k2 = key.clone()
-    assert map.replace(k2.view_of(), 20) is .None
+    fill_head_key_into('A', mut key)
+    let second_key = key.clone()
+    assert map.replace(second_key.view_of(), 20) is .None
     assert map.prefix_pool.len() == 76_249
     assert map.prefix_live_bytes == 48
 
     assert_view_eq(map.get_str("A"), .Some(1))
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
     assert map.len() == 3
     assert_sorted_values(map, [1, 20, 10])
 
     map.compact()
     assert map.prefix_pool.len() == 48
     assert map.prefix_live_bytes == 48
-    assert_view_eq(map.get_view(k1.view_of()), .Some(10))
-    assert_view_eq(map.get_view(k2.view_of()), .Some(20))
+    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
 }
 
 test "RadixMap mid-split and pooled-merge compaction preserve relocated prefixes" {
@@ -1811,7 +1843,7 @@ test "RadixMap mid-split and pooled-merge compaction preserve relocated prefixes
     assert_view_eq(map.get_str("z"), .Some(2))
     assert_longest_prefix_eq(map.longest_prefix_str("aaaaaaaaaaaaaaaaaaaaaaaa_SHARED_24_BYTES_AAAA_11111111111111111111_extra"), .Some((66, 100)))
 
-    // Trigger pooled merge compaction with a 301-byte merged prefix (> 256-byte stack buffer).
+    // Trigger pooled merge compaction with 301-byte keys (299-byte merged prefix after 'a' and 'b' edges: 148 + 1 + 150, > 256-byte stack buffer).
     let big_a = make_merge_key(150, 'A', 150)
     let big_b = make_merge_key(150, 'B', 150)
     map.insert(big_a.view_of(), 301)
@@ -1871,10 +1903,10 @@ test "RadixMap remove_prefix frees doomed pooled subtrees and wide spilled subtr
     // Exercise count_prefix and remove_prefix stack spill (> 64 pending nodes) on a non-root Node256.
     let wide: RadixMap<u64> = RadixMap.new()
     wide.insert_str("keep", 7)
-    let wkey: [u8; 3] = ['w', '/', 0]
+    let wide_key: [u8; 3] = ['w', '/', 0]
     for b in 0..256 {
-        wkey[2] = b.to_u8()
-        wide.insert(wkey, b)
+        wide_key[2] = b.to_u8()
+        wide.insert(wide_key, b)
     }
     assert wide.count_prefix(b"w/") == 256
     assert wide.remove_prefix(b"w/") == 256
@@ -1914,13 +1946,13 @@ test "RadixSet supports full lifecycle, prefix queries, default construction, an
     assert set.has_prefix(b"alp")
     assert set.count_prefix(b"alp") == 3
 
-    let alp_lens: Vec<u64> = []
-    set.for_each_prefix(b"alp") { key => alp_lens.push(key.len()) }
-    assert alp_lens == [5, 8, 6]
+    let alp_lengths: Vec<u64> = []
+    set.for_each_prefix(b"alp") { key => alp_lengths.push(key.len()) }
+    assert alp_lengths == [5, 8, 6]
 
-    let all_lens: Vec<u64> = []
-    set.for_each { key => all_lens.push(key.len()) }
-    assert all_lens == [2, 5, 8, 6, 4]
+    let all_lengths: Vec<u64> = []
+    set.for_each { key => all_lengths.push(key.len()) }
+    assert all_lengths == [2, 5, 8, 6, 4]
 
     assert set.remove([0x00, 0xff])
     assert !set.remove([0x00, 0xff])
@@ -1940,10 +1972,10 @@ test "RadixSet supports full lifecycle, prefix queries, default construction, an
 test "seeded RadixMap matches sorted reference across mixed mutations and queries" (seed: u64) {
     let t = std.tape.fresh(seed)
     let map: RadixMap<u64> = RadixMap.new()
-    let model = ref_new()
+    let model = RefMap.new()
 
     for step in 0..MAP_TRIALS {
-        let op = if ref_len(model) == 0 {
+        let op = if model.len() == 0 {
             MAP_OPS_EMPTY[t.pick(MAP_OPS_EMPTY.len())]
         } else {
             MAP_OPS_NONEMPTY[t.pick(MAP_OPS_NONEMPTY.len())]
@@ -1952,34 +1984,34 @@ test "seeded RadixMap matches sorted reference across mixed mutations and querie
             .Replace => {
                 let key = draw_stress_key(mut t)
                 let value = step + 1
-                assert map.replace(key.view_of(), value) == ref_replace(mut model, key.view_of(), value)
+                assert map.replace(key.view_of(), value) == model.replace(key.view_of(), value)?
             },
             .Insert => {
                 let key = draw_stress_key(mut t)
                 let value = step + 1
                 map.insert(key.view_of(), value)
-                let _ = ref_replace(mut model, key.view_of(), value)
+                let _ = model.replace(key.view_of(), value)?
             },
             .Remove => {
                 let key = draw_stress_key(mut t)
-                assert map.remove(key.view_of()) == ref_remove(mut model, key.view_of())
+                assert map.remove(key.view_of()) == model.remove(key.view_of())
             },
             .RemoveExisting => {
                 let key = draw_existing_key(mut t, model)
-                assert map.remove(key.view_of()) == ref_remove(mut model, key.view_of())
+                assert map.remove(key.view_of()) == model.remove(key.view_of())
             },
             .Get => {
                 let key = draw_stress_key(mut t)
                 let key_view = key.view_of()
-                let want = ref_get(model, key_view)
+                let want = model.get(key_view)
                 assert_view_eq(map.get_view(key_view), want)
                 assert map.get_cloned(key_view) == want
-                assert map.contains(key_view) == ref_contains(model, key_view)
+                assert map.contains(key_view) == model.contains(key_view)
             },
             .LongestPrefix => {
                 let key = draw_stress_key(mut t)
                 let key_view = key.view_of()
-                let want = ref_longest_prefix(model, key_view)
+                let want = model.longest_prefix(key_view)
                 assert_longest_prefix_eq(map.longest_prefix(key_view), want)
                 assert map.longest_prefix_cloned(key_view) == want
             },
@@ -1988,7 +2020,7 @@ test "seeded RadixMap matches sorted reference across mixed mutations and querie
                 let key_view = key.view_of()
                 let got: Vec<(u64, u64)> = []
                 map.for_each_prefixes_of(key_view) { matched_len, value => got.push((matched_len, value)) }
-                let want = ref_prefixes_of(model, key_view)
+                let want = model.prefixes_of(key_view)
                 assert got == want
             },
             .PrefixScan => {
@@ -1997,28 +2029,27 @@ test "seeded RadixMap matches sorted reference across mixed mutations and querie
             },
             .RemovePrefix => {
                 let key = draw_stress_key(mut t)
-                assert map.remove_prefix(key.view_of()) == ref_remove_prefix(mut model, key.view_of())
+                assert map.remove_prefix(key.view_of()) == model.remove_prefix(key.view_of())
             },
             .CompactAndBounds => {
                 map.compact()
                 assert map.prefix_pool.len() == map.prefix_live_bytes
-                assert_opt_entry_eq("min", map.min_cloned(), ref_min(model))
-                assert_opt_entry_eq("max", map.max_cloned(), ref_max(model))
+                assert_option_entry_eq("min", map.min_cloned(), model.min())
+                assert_option_entry_eq("max", map.max_cloned(), model.max())
             },
         }
-        assert map.len() == ref_len(model)
-        assert map.is_empty() == (ref_len(model) == 0)
-        if step % 150 == 149 {
+        assert map.len() == model.len()
+        assert map.is_empty() == (model.len() == 0)
+        if step % 150 == 149 || step + 1 == MAP_TRIALS {
             assert_map_matches_ref(map, model)
         }
     }
-    assert_map_matches_ref(map, model)
 }
 
 test "seeded RadixMap matches sorted reference across string and shared-prefix keys" (seed: u64) {
     let t = std.tape.fresh(seed)
     let map: RadixMap<u64> = RadixMap.new()
-    let model = ref_new()
+    let model = RefMap.new()
 
     for step in 0..STR_TRIALS {
         let op = STR_OPS[t.pick(STR_OPS.len())]
@@ -2026,26 +2057,26 @@ test "seeded RadixMap matches sorted reference across string and shared-prefix k
             .Replace => {
                 let key = draw_ascii_key(mut t)?
                 let value = step + 1
-                assert map.replace_str(key, value) == ref_replace(mut model, key, value)
+                assert map.replace_str(key, value) == model.replace(key, value)?
             },
             .Insert => {
                 let key = draw_ascii_key(mut t)?
                 let value = step + 1
                 map.insert_str(key, value)
-                let _ = ref_replace(mut model, key, value)
+                let _ = model.replace(key, value)?
             },
             .Remove => {
                 let key = draw_ascii_key(mut t)?
-                assert map.remove_str(key) == ref_remove(mut model, key)
+                assert map.remove_str(key) == model.remove(key)
             },
             .Get => {
                 let key = draw_ascii_key(mut t)?
-                assert_view_eq(map.get_str(key), ref_get(model, key))
-                assert map.contains_str(key) == ref_contains(model, key)
+                assert_view_eq(map.get_str(key), model.get(key))
+                assert map.contains_str(key) == model.contains(key)
             },
             .LongestPrefix => {
                 let key = draw_ascii_key(mut t)?
-                assert_longest_prefix_eq(map.longest_prefix_str(key), ref_longest_prefix(model, key))
+                assert_longest_prefix_eq(map.longest_prefix_str(key), model.longest_prefix(key))
             },
             .PrefixScan => {
                 let key = draw_ascii_key(mut t)?
@@ -2053,14 +2084,14 @@ test "seeded RadixMap matches sorted reference across string and shared-prefix k
             },
             .RemovePrefix => {
                 let key = draw_ascii_key(mut t)?
-                assert map.remove_prefix(key) == ref_remove_prefix(mut model, key)
+                assert map.remove_prefix(key) == model.remove_prefix(key)
             },
             .Compact => {
                 map.compact()
                 assert map.prefix_pool.len() == map.prefix_live_bytes
             },
         }
-        assert map.len() == ref_len(model)
+        assert map.len() == model.len()
     }
     assert_map_matches_ref(map, model)
 }
@@ -2068,7 +2099,7 @@ test "seeded RadixMap matches sorted reference across string and shared-prefix k
 test "seeded RadixMap fanout churn and compaction preserve sorted reference order" (seed: u64) {
     let t = std.tape.fresh(seed)
     let map: RadixMap<u64> = RadixMap.new()
-    let model = ref_new()
+    let model = RefMap.new()
 
     for step in 0..FANOUT_TRIALS {
         let op = FANOUT_OPS[t.pick(FANOUT_OPS.len())]
@@ -2076,27 +2107,27 @@ test "seeded RadixMap fanout churn and compaction preserve sorted reference orde
             .Insert => {
                 let key = draw_fanout_key(mut t)
                 let value = step + 1
-                assert map.replace(key.view_of(), value) == ref_replace(mut model, key.view_of(), value)
+                assert map.replace(key.view_of(), value) == model.replace(key.view_of(), value)?
             },
             .Remove => {
-                let key = if ref_len(model) > 0 && t.bool() {
+                let key = if model.len() > 0 && t.bool() {
                     draw_existing_key(mut t, model)
                 } else {
                     draw_fanout_key(mut t)
                 }
-                assert map.remove(key.view_of()) == ref_remove(mut model, key.view_of())
+                assert map.remove(key.view_of()) == model.remove(key.view_of())
             },
             .Lookup => {
                 let key = draw_fanout_key(mut t)
                 let key_view = key.view_of()
-                assert_view_eq(map.get_view(key_view), ref_get(model, key_view))
-                assert_longest_prefix_eq(map.longest_prefix(key_view), ref_longest_prefix(model, key_view))
+                assert_view_eq(map.get_view(key_view), model.get(key_view))
+                assert_longest_prefix_eq(map.longest_prefix(key_view), model.longest_prefix(key_view))
             },
             .Bounds => {
-                assert_opt_entry_eq("fanout min", map.min_cloned(), ref_min(model))
-                assert_opt_entry_eq("fanout max", map.max_cloned(), ref_max(model))
+                assert_option_entry_eq("fanout min", map.min_cloned(), model.min())
+                assert_option_entry_eq("fanout max", map.max_cloned(), model.max())
                 for prefix in FANOUT_PREFIXES {
-                    let want_count = ref_count_prefix(model, prefix)
+                    let want_count = model.count_prefix(prefix)
                     assert map.count_prefix(prefix) == want_count
                     assert map.has_prefix(prefix) == (want_count > 0)
                 }
@@ -2113,10 +2144,10 @@ test "seeded RadixMap fanout churn and compaction preserve sorted reference orde
 test "seeded RadixSet matches sorted reference across binary, deep, and long keys" (seed: u64) {
     let t = std.tape.fresh(seed)
     let set = RadixSet.new()
-    let model = ref_new()
+    let model = RefMap.new()
 
     for step in 0..SET_TRIALS {
-        let op = if ref_len(model) == 0 {
+        let op = if model.len() == 0 {
             SET_OPS_EMPTY[t.pick(SET_OPS_EMPTY.len())]
         } else {
             SET_OPS_NONEMPTY[t.pick(SET_OPS_NONEMPTY.len())]
@@ -2124,26 +2155,26 @@ test "seeded RadixSet matches sorted reference across binary, deep, and long key
         match op {
             .Insert => {
                 let key = draw_stress_key(mut t)
-                let was_new = ref_replace(mut model, key.view_of(), 1) is .None
+                let was_new = model.replace(key.view_of(), 1)? is .None
                 assert set.insert(key.view_of()) == was_new
             },
             .Remove => {
                 let key = draw_stress_key(mut t)
-                let existed = ref_remove(mut model, key.view_of()) is .Some
+                let existed = model.remove(key.view_of()) is .Some
                 assert set.remove(key.view_of()) == existed
             },
             .RemoveExisting => {
                 let key = draw_existing_key(mut t, model)
-                let existed = ref_remove(mut model, key.view_of()) is .Some
+                let existed = model.remove(key.view_of()) is .Some
                 assert set.remove(key.view_of()) == existed
             },
             .Contains => {
                 let key = draw_stress_key(mut t)
-                assert set.contains(key.view_of()) == ref_contains(model, key.view_of())
+                assert set.contains(key.view_of()) == model.contains(key.view_of())
             },
             .LongestPrefixLen => {
                 let key = draw_stress_key(mut t)
-                let want: Option<u64> = match ref_longest_prefix(model, key.view_of()) {
+                let want: Option<u64> = match model.longest_prefix(key.view_of()) {
                     .Some((matched_len, _)) => .Some(matched_len),
                     .None => .None,
                 }
@@ -2152,7 +2183,7 @@ test "seeded RadixSet matches sorted reference across binary, deep, and long key
             .PrefixScan => {
                 let key = draw_stress_key(mut t)
                 let key_view = key.view_of()
-                let want = ref_entries_with_prefix(model, key_view)
+                let want = model.entries_with_prefix(key_view)
                 assert set.count_prefix(key_view) == want.len()
                 assert set.has_prefix(key_view) == (want.len() > 0)
                 let index = 0
@@ -2165,14 +2196,13 @@ test "seeded RadixSet matches sorted reference across binary, deep, and long key
             },
             .RemovePrefix => {
                 let key = draw_stress_key(mut t)
-                assert set.remove_prefix(key.view_of()) == ref_remove_prefix(mut model, key.view_of())
+                assert set.remove_prefix(key.view_of()) == model.remove_prefix(key.view_of())
             },
         }
-        assert set.len() == ref_len(model)
-        assert set.is_empty() == (ref_len(model) == 0)
-        if step % 175 == 174 {
+        assert set.len() == model.len()
+        assert set.is_empty() == (model.len() == 0)
+        if step % 175 == 174 || step + 1 == SET_TRIALS {
             assert_set_matches_ref(set, model)
         }
     }
-    assert_set_matches_ref(set, model)
 }

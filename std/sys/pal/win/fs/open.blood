@@ -456,7 +456,8 @@ priv fn win_open_nofollow(flags: i32) -> bool {
 /// system files when called with `FILE_ATTRIBUTE_NORMAL`, and strip a symlink's reparse point
 /// under `OPEN_REPARSE_POINT` before `O_NOFOLLOW` can return `ELOOP`. Deferred truncation also
 /// preserves existing file attributes, alternate data streams, and extended attributes (matching
-/// POSIX `O_TRUNC`), and leaves `O_RDONLY | O_TRUNC` failing `EACCES` without truncating.
+/// POSIX `O_TRUNC`), and leaves `O_RDONLY | O_TRUNC` on existing regular files failing `EACCES`
+/// without truncating (newly created files skip truncation).
 priv fn win_open_defer_trunc(flags: i32) -> bool {
     let is_dir_req = (flags & std.os.o_directory()) != 0
     let is_creat = (flags & std.os.O_CREAT) != 0
@@ -525,7 +526,7 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
                 std.rt.win_opt_ptr(path_ptr),
                 access,
                 std.sys.WIN_SHARE_ALL,
-                Option.None,
+                .None,
                 disp,
                 cf_flags,
                 0,

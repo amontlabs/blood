@@ -439,8 +439,56 @@ pub fn std.rt.win_lseek(raw: i32, offset: i64, whence: i32) -> u64 fails { std.o
     }
 }
 
+/// Sets a `LARGE_INTEGER` file-size info class (`FileAllocationInfo` or `FileEndOfFileInfo`)
+/// on `h` via `SetFileInformationByHandle` without moving the file cursor.
+priv fn win_set_file_size_info(h: u64, info_class: u32, len: u64) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        // Both FileEndOfFileInfo and FileAllocationInfo are a single 8-byte LARGE_INTEGER.
+        let (ok, gle): (i32, u32) = provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(WIN_FEOFI_SIZE, 0)
+            std.bytes.store_u64_le_slice(mut buf, 0, len)
+            let res = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h,
+                    info_class,
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(buf)),
+                    WIN_FEOFI_SIZE.to_u32(),
+                )
+            }
+            // Capture GetLastError before Arena teardown can invoke Win32 calls.
+            let err: u32 = if res == 0 {
+                provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            } else {
+                0
+            }
+            (res, err)
+        }
+        if ok == 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Truncates open disk handle `h` to zero bytes by setting `FileEndOfFileInfo(0)` first (matching
+/// `SetEndOfFile` so non-MS-FSA filesystems shrink EOF and update modification time), then
+/// issuing `FileAllocationInfo(0)` to release clusters immediately while ignoring
+/// unsupported-class errors once EOF is already zero.
+priv fn win_truncate_disk_handle(h: u64) fails { std.os.Errno } {
+    win_set_file_size_info(h, WIN_FILE_INFO_END_OF_FILE, 0)?
+    let _: i32 = try {
+        win_set_file_size_info(h, WIN_FILE_INFO_ALLOCATION, 0)?
+        0
+    } catch {
+        std.os.Errno { code }
+            if code == std.os.EINVAL || code == std.os.ENOTSUP || code == std.os.ENOSYS => 0,
+        _ => ?,
+    }
+}
+
 /// Atomically truncates or extends `raw` to exactly `len` bytes via
-/// `SetFileInformationByHandle(FileEndOfFileInfo)` — never mutates or races the file cursor.
+/// `SetFileInformationByHandle(FileEndOfFileInfo)` without mutating the file cursor.
 pub fn std.rt.win_ftruncate(raw: i32, len: u64) fails { std.os.Errno } {
     if len > std.sys.MAX_FILE_LEN { fail std.os.Errno { code: std.os.EINVAL } }
     if std.os.target() is .Windows {
@@ -449,17 +497,7 @@ pub fn std.rt.win_ftruncate(raw: i32, len: u64) fails { std.os.Errno } {
         if !(pin.kind is std.os.WinFdKind.File) {
             fail std.os.Errno { code: std.os.EINVAL }
         }
-        let ok: i32 = provide { std.mem.Arena } {
-            let eof_buf: [u8] = std.slice.new<u8>(WIN_FEOFI_SIZE, 0u8)
-            std.bytes.store_u64_le_slice(mut eof_buf, 0u64, len)
-            provide { WinFsSys } {
-                WinFsSys.set_file_information_by_handle(pin.handle, WIN_FILE_INFO_END_OF_FILE, std.rt.win_opt_ptr(win_fs_u8_ptr(eof_buf)), WIN_FEOFI_SIZE.to_u32())
-            }
-        }
-        if ok == 0 {
-            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
-        }
+        win_set_file_size_info(pin.handle, WIN_FILE_INFO_END_OF_FILE, len)?
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }

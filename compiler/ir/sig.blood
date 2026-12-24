@@ -728,6 +728,11 @@ pub fn DefSubject.id(s: DefSubject) -> Hash {
     }
 }
 
+/// Whether `sig` declares a `@repr(C, nopad)` struct.
+pub fn sig_is_nopad_struct(sig: Sig) -> bool {
+    sig.node is .Struct { repr: .C { nopad: true }, .. }
+}
+
 /// A structural summary is evidence for a *value* use, never a layout. Only the
 /// query wire carries this column. Ordinary signatures, including closed units,
 /// still carry the original checked fields and full signature hash.

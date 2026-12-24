@@ -337,6 +337,7 @@ priv fn meta_refused_val(move field: str, move reason: str, mut h: Heap, mut clk
     let rec = heap_own(mut h, move Cell.Record { fields: [Val.Str { s: field }, Val.Str { s: reason }] }, mut clk, f)?
     meta_enum_val(META_RESULT_ERR, [rec], mut h, mut clk, f)?
 }
+
 @derive(Copy)
 priv enum DeriveHint { Omit, Suggest }
 
@@ -515,7 +516,7 @@ priv fn meta_buf_resolve_head(h: Heap, head: MetaBufHead, extra_keys: u64, mut f
 priv fn meta_buf_cell_at(h: Heap, cell: CellId, i: u64, origin: MetaBufOrigin) -> Val fails { Gap } {
     let cid = heap_check_id(h, cell)?
     match h.cells[cid.raw.to_u64()] {
-        .Prefix { .. } | .Bytes { .. } | .Plain(.Record { .. }) => heap_holder_at(h, cid, i)?,
+        .Prefix | .Bytes | .Plain(.Record) => heap_holder_at(h, cid, i)?,
         .Plain(.Buf(items)) => {
             if origin is .View { fail Gap { what: "buffer view over a non-buffer cell" } }
             if i < items.len() { items[i].clone() } else { fail Gap { what: "buffer view outside its bank" } }
@@ -686,18 +687,18 @@ priv fn meta_eval_takes_part_in(vals: Vec<Val>, mut h: Heap, mut clk: EvalClock,
     let tid = meta_handle_id(meta_field(vals[0], 1, h)?, h)?
     let tname = meta_def_name(vals[0], tid, mut h, mut f, mut clk, mut flipped)?
     let why: str = if variant == META_TY_BOOL {
-        meta_no_impl_reason(fname.len, "bool", tname, .Omit, clk, f)?
+        meta_no_impl_reason(fname.len(), "bool", tname, .Omit, clk, f)?
     } else if variant == META_TY_STR {
-        meta_no_impl_reason(fname.len, "str", tname, .Omit, clk, f)?
+        meta_no_impl_reason(fname.len(), "str", tname, .Omit, clk, f)?
     } else if variant == META_TY_SCALAR && fields.len() == 1 {
         let sv = meta_enum_tag(fields[0], h)?
         let spell = if sv.to_u64() < blood.codec.SCALARS.len { blood.codec.SCALARS[sv.to_u64()].spell } else { "scalar" }
-        meta_no_impl_reason(fname.len, spell, tname, .Omit, clk, f)?
+        meta_no_impl_reason(fname.len(), spell, tname, .Omit, clk, f)?
     } else if variant == META_TY_NAMED && fields.len() == 2 {
         let did = meta_handle_id(fields[0], h)?
         let dn = meta_def_name(vals[0], did, mut h, mut f, mut clk, mut flipped)?
         if meta_buf_head(h, meta_vec_buf(fields[1], h)?)?.len == 0 && dn.len > 0 {
-            meta_no_impl_reason(fname.len, dn, tname, .Suggest, clk, f)?
+            meta_no_impl_reason(fname.len(), dn, tname, .Suggest, clk, f)?
         } else {
             let pre = "its type has no `"; let suf = "` impl"
             meta_refused_check(fname.len, seq_cap_add(pre.len, seq_cap_add(tname.len, suf.len)), clk, f)?

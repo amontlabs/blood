@@ -14,6 +14,13 @@ priv const ASSERT_DIFF_LEAD_BYTES: u64 = 40
 /// the message directly instead of a truncated `"..." != ""` comparison.
 pub const FAIL_MSG_PREFIX: str = "\x1eBLOOD_FAIL_MSG_V1\x1f"
 pub const FAIL_MSG_SUFFIX: str = "\x1e"
+/// Framed prefix, closing sentinel, and distinct right-hand sentinel emitted by `std.test.skip` in
+/// `std/asserts.blood`. The non-empty `SKIP_RHS` prevents `fail_msg`, `assert_msg`, `fail_tagged`,
+/// `assert_eq_str`, `expect`, and `assert s == ""` from borrowing the closing `!= ""` operand on
+/// native stderr.
+pub const SKIP_PREFIX: str = "\x1eBLOOD_SKIP_V1\x1f"
+pub const SKIP_SUFFIX: str = "\x1e"
+pub const SKIP_RHS: str = "\x1eBLOOD_SKIP_V1\x1e"
 /// Generous UTF-8-safe emitted byte cap for framed `fail_msg` / `assert_msg` payloads (tracks
 /// emitted bytes including 4-byte `\xHH` escapes so control-heavy or multi-MB inputs cannot
 /// blow up diagnostic/JSON buffers while keeping 2 KiB / 4 KiB / 8 KiB messages complete).
@@ -192,12 +199,25 @@ pub fn format_fail_msg(msg: str) -> str {
     format_fail_msg_range(msg, 0u64, msg.len)
 }
 
+/// Unwrap a sanitized `std.test.skip` detail produced by [[format_assert_str_cmp]], returning
+/// `None` for ordinary failure text or an empty/whitespace-only reason.
+pub fn decode_skip_detail(detail: str) -> Option<str> {
+    if detail.len() < SKIP_PREFIX.len() + SKIP_SUFFIX.len() { return .None }
+    if !detail.starts_with(SKIP_PREFIX) || !detail.ends_with(SKIP_SUFFIX) { return .None }
+    let reason = detail[SKIP_PREFIX.len()..(detail.len() - SKIP_SUFFIX.len())]
+    if !test_skip_reason_ok(reason) { return .None }
+    .Some(reason.clone())
+}
+
 /// Format a failed string comparison. Short operands keep the plain quote-diff form; a long
 /// `!=` mismatch prints the same bounded window around the first differing scalar from both
 /// strings, followed by its exact byte/line/column, so two long strings differing at the tail
 /// never print the same prefix. `op` is the relation that held instead (`!=` or `==`).
 /// Framed `std.test.fail_msg` / `assert_msg` payloads (`FAIL_MSG_PREFIX`..`FAIL_MSG_SUFFIX`)
 /// against `""` are printed directly (bounded by `FAIL_MSG_MAX_OUT_BYTES`) without `!= ""`.
+/// Framed `std.test.skip` payloads (`SKIP_PREFIX`..`SKIP_SUFFIX`) against `SKIP_RHS` with a
+/// non-blank reason keep their outer raw frame around the sanitized, bounded reason so
+/// [[decode_skip_detail]] can distinguish them from `fail_msg` (whose controls are escaped).
 pub fn format_assert_str_cmp(lhs: str, rhs: str, op: str) -> str {
     if op == "!=" && rhs.len == 0u64
         && lhs.len >= FAIL_MSG_PREFIX.len + FAIL_MSG_SUFFIX.len
@@ -205,6 +225,18 @@ pub fn format_assert_str_cmp(lhs: str, rhs: str, op: str) -> str {
         && lhs.ends_with(FAIL_MSG_SUFFIX)
     {
         return format_fail_msg_range(lhs, FAIL_MSG_PREFIX.len, lhs.len - FAIL_MSG_SUFFIX.len)
+    }
+    if op == "!=" && rhs == SKIP_RHS
+        && lhs.len() >= SKIP_PREFIX.len() + SKIP_SUFFIX.len()
+        && lhs.starts_with(SKIP_PREFIX)
+        && lhs.ends_with(SKIP_SUFFIX)
+    {
+        let inner_start = SKIP_PREFIX.len()
+        let inner_end = lhs.len() - SKIP_SUFFIX.len()
+        if test_skip_reason_ok(lhs[inner_start..inner_end]) {
+            let clean = format_fail_msg_range(lhs, inner_start, inner_end)
+            return "${SKIP_PREFIX}${clean}${SKIP_SUFFIX}"
+        }
     }
     if lhs.len <= ASSERT_MAX_STR_BYTES && rhs.len <= ASSERT_MAX_STR_BYTES {
         return "${quote_assert_str(lhs)} $op ${quote_assert_str(rhs)}"

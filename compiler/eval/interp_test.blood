@@ -5,6 +5,7 @@ namespace blood.eval;
 /// Structured verdict for one evaluated test or property case.
 pub enum TestVerdict {
     Pass { steps: u64 }
+    Skipped { reason: str, steps: u64 }
     Fail { kind: compiler.BirTrapKind, func: u32, steps: u64, site: Option<u32>, detail: str = "" }
     /// A fallible test returned its failure variant: its native run names the error.
     Errored { steps: u64 }
@@ -76,7 +77,13 @@ priv fn eval_verdict_deadline<C: EvalDeadline>(m: compiler.BirModule, index: Vec
             }
         } else { TestVerdict.Pass { steps: ans.steps } }
     } catch {
-        Trap { kind, func, steps, site, detail } => TestVerdict.Fail { kind, func, steps, site, detail }
+        Trap { kind, func, steps, site, detail } => {
+            if kind is .AssertionFailed && blood.decode_skip_detail(detail) is .Some(reason) {
+                .Skipped { reason, steps }
+            } else {
+                .Fail { kind, func, steps, site, detail }
+            }
+        }
         Gap { what } => TestVerdict.Gap { what }
     }
 }

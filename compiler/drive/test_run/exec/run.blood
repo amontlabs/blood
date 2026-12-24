@@ -305,6 +305,11 @@ priv fn k2_witness_finish_attempt(mut h: K2TestHost, id: blood_core.DefId, name:
                 false
             }
         }
+        .Skipped => {
+            // A runtime skip did not exercise the test; keep the saved witness for a later run.
+            let _ = h.witness_kept.insert(id_text)
+            false
+        }
         .Complete => {
             let _ = test_witness_remove(h.db, k2_witness_scope(h, id), sw.hash)
             k2_dedup_failed_replay(mut h, id, name, sw, obs.engine, base_engine, vm_only)
@@ -420,7 +425,7 @@ priv fn k2_implicit_replay_should_fallback(obs: blood.runner.TestObservation, ba
         .Complete | .Drift | .Gap => true
         .Timeout => base_engine is .Auto && !vm_only && obs.engine is .Vm
         .Failed => obs.stop_note is blood.runner.TestStopNote.AllRejected
-        .Crash => false
+        .Crash | .Skipped => false
     }
 }
 

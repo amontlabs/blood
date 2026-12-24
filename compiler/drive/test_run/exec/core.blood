@@ -194,6 +194,7 @@ priv enum K2ChoiceVerdict {
     Unrun
     Listed
     Passed
+    Skipped
     Failed
     Gap { why: str }
 }
@@ -227,6 +228,17 @@ priv fn k2_classify_choice(r: K2Receipt, c: K2Choice, blocked: bool, stopped_aft
                 .Passed
             }
         }
+        .Skipped => {
+            let route = k2_routed(r.requested_engine, r.source, r.trace, c, tier, engine, o)
+            let max_ran = if c.tape && r.source is .Default { blood.runner.prop_attempt_limit(c.cases) } else { c.cases }
+            if o.ran == 0 || o.ran > max_ran {
+                .Refused { why: "incomplete test cases" }
+            } else if !route {
+                .Refused { why: "wrong execution engine" }
+            } else {
+                .Skipped
+            }
+        }
         .Timeout | .Crash | .Failed => .Failed
         .Gap | .Drift => .Gap { why: o.detail.clone() }
     }
@@ -238,6 +250,7 @@ fn k2_reduce(move r: K2Receipt) -> K2Receipt {
     let blocked = r.refusals.len() > 0
     let stopped_after_fail = !r.listing && r.stopped && k2_receipt_has_failure(r)
     let unrun: u64 = 0u64
+    let runtime_skipped: u64 = 0
     for c in r.choices {
         if !r.listing && c.refusal is .None && c.engine is .Some && c.tier is .Some && c.cases > 0 {
             if c.observation is .Some(o) {
@@ -250,13 +263,14 @@ fn k2_reduce(move r: K2Receipt) -> K2Receipt {
             .Unrun => unrun += 1u64
             .Listed => r.listed += 1
             .Passed => r.passed += 1
+            .Skipped => { runtime_skipped += 1; r.skipped += 1 }
             .Failed => r.failed += 1
         }
     }
     r.stopped = stopped_after_fail && unrun > 0u64
     if r.picked == 0 && r.skipped == 0 && r.refusals.len() == 0 { k2_notice(mut r, "selection", "no matching tests") }
     r.refused = r.refusals.len()
-    let answered = if r.listing { r.listed } else { r.passed }
+    let answered = if r.listing { r.listed } else { r.passed + runtime_skipped }
     r.ok = r.failed == 0 && r.refused == 0 && answered == r.picked && (answered > 0 || r.skipped > 0)
     r.exit_code = if r.ok { 0u8 } else if r.failed > 0 { 1u8 } else { 2u8 }
     r

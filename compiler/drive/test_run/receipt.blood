@@ -16,7 +16,7 @@ fn k2_route_name(route: K2Route) -> str {
 fn k2_text_observation(mut text: str, o: blood.runner.TestObservation, strip: bool) {
     if o.cutover is .Some(reason) { text.push("  cutover to ${k2_engine_name(o.engine)}: $reason\n") }
     let stop = match o.stop {
-        .Complete => "pass", .Failed => "fail", .Timeout => "timeout", .Crash => "crash", .Gap => "gap", .Drift => "drift"
+        .Complete => "pass", .Skipped => "skip", .Failed => "fail", .Timeout => "timeout", .Crash => "crash", .Gap => "gap", .Drift => "drift"
     }
     text.push("  $stop cases=${o.ran}")
     if o.seed is .Some(seed) { text.push(" seed=$seed") }

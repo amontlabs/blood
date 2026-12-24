@@ -50,6 +50,35 @@ pub fn std.r#test.fail_msg(label: str) needs { std.r#test.Asserts } {
     assert std.r#test.fail_msg_tag(label) == ""
 }
 
+/// ASCII RS + tag + US prefix, closing RS sentinel, and distinct right-hand sentinel for runtime
+/// skips emitted by [[std.test.skip]]. The non-empty right-hand sentinel keeps `fail_msg`,
+/// `assert_msg`, `fail_tagged`, `assert_eq_str`, `expect`, and `assert s == ""` from borrowing the
+/// closing `!= ""` operand on native stderr.
+priv const SKIP_PREFIX: str = "\x1eBLOOD_SKIP_V1\x1f"
+priv const SKIP_SUFFIX: str = "\x1e"
+priv const SKIP_RHS: str = "\x1eBLOOD_SKIP_V1\x1e"
+
+priv fn skip_tag(reason: str) -> str {
+    "${SKIP_PREFIX}${reason}${SKIP_SUFFIX}"
+}
+
+/// Stops the calling test immediately and reports it as skipped with `reason` (counted under
+/// `skipped=`, exiting 0 when no test fails or is refused, and never cached as a pass). Fails the
+/// test if `reason` is empty or ASCII-whitespace-only, matching `@skip("reason")`. Like a failed
+/// `assert`, this stops without unwinding or running `defer`/`errdefer`.
+///
+/// In a `prop` or multi-seed test, `skip` skips the whole test on the first trial that calls it.
+/// To discard only one generated input and keep running trials, call [[std.Gen.reject]] or
+/// [[std.Tape.reject]] instead.
+pub fn std.test.skip(reason: str) needs { std.test.Asserts } {
+    if reason.trim().len() == 0 {
+        std.test.fail_msg("std.test.skip requires a non-empty reason")
+        return
+    }
+    let msg = skip_tag(reason)
+    assert msg == SKIP_RHS
+}
+
 /// ASCII RS + tag + US prefix for structured inline failure tags embedded by
 /// [[std.test.fail_tagged]]. Placed at byte 0 of the failed assertion string (36 raw bytes total
 /// before the label) so `format_assert_str_cmp`'s 200-byte truncation preserves it in both the

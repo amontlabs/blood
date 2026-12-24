@@ -1039,12 +1039,13 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
         cold.close()
         assert read_index("/cache", .Selection)?.library != 0
 
-        // Publish and reopen before each check so `std` binding pages start non-resident,
-        // matching a fresh process on both the first and steady-state (post-certify) edits.
+        // Plan edits on a separate cursor, then stage them on a freshly reopened session at the
+        // sealed head so `std` binding pages start non-resident (matching a fresh process) while
+        // `owner.owner()` still matches `selection.index` across both edits.
         let link_code = phase_code(.Link)
         for next_leaf in ["7", "9"] {
             let edited = std.text.replace(app_base, "{ 3 }", "{ $next_leaf }")
-            let writer = blood.store_v2.recover_tip("/store")?
+            let planner = blood.store_v2.recover_tip("/store")?
             let edit_reg: Vec<blood.drive.V2Decl> = []
             let edit_sites = blood.drive.ImportSites {}
             let edit_delta = blood.ingest.IngestDelta {
@@ -1063,14 +1064,11 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
                 ],
             }
             let next_edits = blood.drive.import_query_edits(
-                mut writer, blood.drive.QueryStd {}, edit_delta, .WhenClean, [], 1,
+                mut planner, blood.drive.QueryStd {}, edit_delta, .WhenClean, [], 1,
                 names, mut edit_reg, mut edit_sites,
             )?
-            let _ = ingest_k2(mut writer, move next_edits)?
-            let cuts = blood.store_v2.Cuts {}
-            writer.publish(mut cuts)?
-
             let fresh_owner = blood.store_v2.recover_tip("/store")?
+            let _ = ingest_k2(mut fresh_owner, move next_edits)?
             let warm = QuerySession.check(move fresh_owner, req)?
             assert warm.is_clean()
             assert warm.result.stats.rebuilds == 0
@@ -1085,7 +1083,7 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
         // Editing the durable `std` package still triggers a full rebuild matching cold.
         let std_edited = std.text.replace(std_ffi, "{ 11 }", "{ 33 }")
         let app_last = std.text.replace(app_base, "{ 3 }", "{ 9 }")
-        let std_writer = blood.store_v2.recover_tip("/store")?
+        let std_planner = blood.store_v2.recover_tip("/store")?
         let std_reg: Vec<blood.drive.V2Decl> = []
         let std_sites = blood.drive.ImportSites {}
         let std_delta = blood.ingest.IngestDelta {
@@ -1104,15 +1102,14 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
             ],
         }
         let std_edits = blood.drive.import_query_edits(
-            mut std_writer, blood.drive.QueryStd {}, std_delta, .WhenClean, [], 1,
+            mut std_planner, blood.drive.QueryStd {}, std_delta, .WhenClean, [], 1,
             names, mut std_reg, mut std_sites,
         )?
-        let _ = ingest_k2(mut std_writer, move std_edits)?
-        let std_cuts = blood.store_v2.Cuts {}
-        std_writer.publish(mut std_cuts)?
-
-        let rebuilt = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
+        let std_owner = blood.store_v2.recover_tip("/store")?
+        let _ = ingest_k2(mut std_owner, move std_edits)?
+        let rebuilt = QuerySession.check(move std_owner, req)?
         assert rebuilt.is_clean() && rebuilt.result.stats.rebuilds == 1
+        assert rebuilt.result.stats.library_changed
         let std_oracle = cold_at_tip(req)?
         assert rebuilt.replay_evidence()?.0 == std_oracle.replay_evidence()?.0
         rebuilt.close()

@@ -953,6 +953,14 @@ test "slice_split_at_mut tracks moved-aggregate slice entry loans and foreign no
     if bad_cut_sub_pkg != "live_view" { errs.push("bad_cut_sub_pkg=${bad_cut_sub_pkg}") }
     let bad_cut_sub_pkg_ro = sp("${sub_p}${wp255}fn clobber(mut s: SubP) -> u64 { s.y[0] }\nfn probe(move w: WrapP, mut xs: [Outer]) -> u64 { let t = xs; w.sub.x = xs; w.sub.y = std.buf.slice<u64>(t[0].items.items, 0, 1); clobber(mut w.sub) }", ".probe")?
     if bad_cut_sub_pkg_ro != "live_view" { errs.push("bad_cut_sub_pkg_ro=${bad_cut_sub_pkg_ro}") }
+    let bad_rec_arr_pop = sp("struct Node { xs: [u64], kids: std.Vec<Node> }\nfn probe(move p: [Node; 1]) { let n = std.buf_pop<Node>(mut p[0].kids.items); let a = n.xs; let b = n.xs; take_mv(mut a, b) }", ".probe")?
+    if bad_rec_arr_pop != "cannot_mutate_immutable_borrow" { errs.push("bad_rec_arr_pop=${bad_rec_arr_pop}") }
+    let bad_rec_node_d2 = sp("struct Node { xs: [u64], kids: std.Vec<Node> }\nfn probe(move p: Node) { let n = std.buf_pop<Node>(mut p.kids.items[0].kids.items); let a = n.xs; let b = n.xs; take_mv(mut a, b) }", ".probe")?
+    if bad_rec_node_d2 != "cannot_mutate_immutable_borrow" { errs.push("bad_rec_node_d2=${bad_rec_node_d2}") }
+    let bad_rec_arr_push_pop = sp("struct Node { xs: [u64], kids: std.Vec<Node> }\nfn probe(move p: [Node; 1], move extra: Node) { std.buf_push<Node>(mut p[0].kids.items, move extra); let n = std.buf_pop<Node>(mut p[0].kids.items); let a = n.xs; let b = n.xs; take_mv(mut a, b) }", ".probe")?
+    if bad_rec_arr_push_pop != "aliased_call_arguments" { errs.push("bad_rec_arr_push_pop=${bad_rec_arr_push_pop}") }
+    let ok_rec_arr_ro = sp("struct Node { xs: [u64], kids: std.Vec<Node> }\nfn probe(move p: [Node; 1]) -> u64 { let n = std.buf_pop<Node>(mut p[0].kids.items); n.xs[0] }", ".probe")?
+    if ok_rec_arr_ro != "accepted" { errs.push("ok_rec_arr_ro=${ok_rec_arr_ro}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }
 
@@ -1072,42 +1080,42 @@ test "flow_push_parent_edge strips same-param Entry on Storage edges only" {
 test "cut_slots marks truncated storage prefixes without marking uncut or generic storage" {
     let sub_c = "struct Sub { c: () -> u64, v: std.Vec<u64>, xs: [u64] }\n"
     let wrap255 = p0_wide("struct Wrap", 255, "sub: Sub")
-    let pb_cut = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
+    let pb_cut = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
     let d_cut = build_body_domains_with(pb_cut.cfg, pb_cut.env, pb_cut.callees)?
     let r_cut = flow_root(d_cut, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
     let s_cut = flow_child(d_cut, r_cut, .Field(255)) ?? fail NotFound {}
     assert d_cut.cut_slots.contains(s_cut) && !d_cut.uncut_cl_own_slots.contains(s_cut)
-    let pb_ok = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${sub_c}struct Wrap { sub: Sub }\nfn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
+    let pb_ok = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${sub_c}struct Wrap { sub: Sub }\nfn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
     let d_ok = build_body_domains_with(pb_ok.cfg, pb_ok.env, pb_ok.callees)?
     let r_ok = flow_root(d_ok, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
     let s_ok = flow_child(d_ok, r_ok, .Field(0)) ?? fail NotFound {}
     assert !d_ok.cut_slots.contains(s_ok) && d_ok.uncut_cl_own_slots.contains(s_ok)
-    let pb_gen = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\nstruct S<T> { v: T }\nfn probe<T: std.Copy>(move p: S<T>) -> T { p.v }", ".probe")?
+    let pb_gen = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\nstruct S<T> { v: T }\nfn probe<T: std.Copy>(move p: S<T>) -> T { p.v }", ".probe")?
     let d_gen = build_body_domains_with(pb_gen.cfg, pb_gen.env, pb_gen.callees)?
     assert d_gen.cut_slots.len() == 0
-    let pb_vec_t = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\nfn probe<T: std.Copy>(move v: std.Vec<T>) -> T { std.buf_pop<T>(mut v.items) }", ".probe")?
+    let pb_vec_t = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\nfn probe<T: std.Copy>(move v: std.Vec<T>) -> T { std.buf_pop<T>(mut v.items) }", ".probe")?
     let d_vec_t = build_body_domains_with(pb_vec_t.cfg, pb_vec_t.env, pb_vec_t.callees)?
     assert d_vec_t.cut_slots.len() == 0
-    let pb_arr2 = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\nfn probe(move p: [[[u64]; 1]; 1]) -> u64 { let x = p[0][0]; x[0] }", ".probe")?
+    let pb_arr2 = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\nfn probe(move p: [[[u64]; 1]; 1]) -> u64 { let x = p[0][0]; x[0] }", ".probe")?
     let d_arr2 = build_body_domains_with(pb_arr2.cfg, pb_arr2.env, pb_arr2.callees)?
     assert d_arr2.cut_slots.len() > 0
     for cs in d_arr2.cut_slots {
         assert d_arr2.path_view_slot[blood.Ordinal.index(cs)] is .Some && !d_arr2.uncut_cl_own_slots.contains(cs)
     }
-    let pb_vec2 = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\nfn probe(move p: std.Vec<std.Vec<[u64]>>) -> u64 { let x = std.buf_get<[u64]>(std.buf_get<std.Vec<[u64]>>(p.items, 0).items, 0); x[0] }", ".probe")?
+    let pb_vec2 = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\nfn probe(move p: std.Vec<std.Vec<[u64]>>) -> u64 { let x = std.buf_get<[u64]>(std.buf_get<std.Vec<[u64]>>(p.items, 0).items, 0); x[0] }", ".probe")?
     let d_vec2 = build_body_domains_with(pb_vec2.cfg, pb_vec2.env, pb_vec2.callees)?
     assert d_vec2.cut_slots.len() > 0
     for cs in d_vec2.cut_slots {
         assert d_vec2.path_view_slot[blood.Ordinal.index(cs)] is .Some && !d_vec2.uncut_cl_own_slots.contains(cs)
     }
-    let pb_arr2_view = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\nfn probe(move p: [[view [u64]; 1]; 1]) -> u64 { let x = p[0][0]; x[0] }", ".probe")?
+    let pb_arr2_view = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\nfn probe(move p: [[view [u64]; 1]; 1]) -> u64 { let x = p[0][0]; x[0] }", ".probe")?
     let d_arr2_view = build_body_domains_with(pb_arr2_view.cfg, pb_arr2_view.env, pb_arr2_view.callees)?
     assert d_arr2_view.cut_slots.len() == 0
     let d65 = "struct D65 { xs: [u64] }\n"
     for i in 0..65 { d65.push("struct D${64 - i} { f: D${65 - i} }\n") }
     let pf = "p"
     for _ in 0..65 { pf.push(".f") }
-    let pb_d = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${d65}fn probe(move p: D0) -> u64 { ${pf}.xs[0] }", ".probe")?
+    let pb_d = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${d65}fn probe(move p: D0) -> u64 { ${pf}.xs[0] }", ".probe")?
     let d_d = build_body_domains_with(pb_d.cfg, pb_d.env, pb_d.callees)?
     let r_d = flow_root(d_d, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
     let cur_d = r_d
@@ -1117,15 +1125,31 @@ test "cut_slots marks truncated storage prefixes without marking uncut or generi
         if step == 2 { f3 = cur_d }
     }
     assert d_d.cut_slots.contains(cur_d) && !d_d.cut_slots.contains(r_d) && !d_d.cut_slots.contains(f3)
+    assert d_d.unslotted_cut_roots.len() == 0
     for cs in d_d.cut_slots {
         assert d_d.path_view_slot[blood.Ordinal.index(cs)] is .Some && !d_d.uncut_cl_own_slots.contains(cs)
     }
+    let rec_c = "struct Node { xs: [u64], kids: std.Vec<Node> }\n"
+    let pb_rec = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${rec_c}fn probe(move p: [Node; 1]) {}", ".probe")?
+    let d_rec = build_body_domains_with(pb_rec.cfg, pb_rec.env, pb_rec.callees)?
+    let r_rec = flow_root(d_rec, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    assert d_rec.path_view_slot[blood.Ordinal.index(r_rec)] is .Some
+    assert d_rec.unslotted_cut_roots == [r_rec] && d_rec.cut_slots.len() == 0 && !d_rec.uncut_cl_own_slots.contains(r_rec)
+    let srec_c = "@derive(Copy) struct SNode { xs: [u64], kids: [SNode] }\n"
+    let pb_srec = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${srec_c}fn probe(move p: SNode) -> u64 { p.xs[0] }", ".probe")?
+    let d_srec = build_body_domains_with(pb_srec.cfg, pb_srec.env, pb_srec.callees)?
+    let r_srec = flow_root(d_srec, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    assert !d_srec.unslotted_cut_roots.contains(r_srec) && !d_srec.cut_slots.contains(r_srec)
+    let vrec_c = "struct VNode { xs: [u64], kids: std.Vec<view VNode> }\n"
+    let pb_vrec = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${vrec_c}fn probe(move p: [VNode; 1]) -> u64 { p[0].xs[0] }", ".probe")?
+    let d_vrec = build_body_domains_with(pb_vrec.cfg, pb_vrec.env, pb_vrec.callees)?
+    assert d_vrec.unslotted_cut_roots.len() == 0 && d_vrec.cut_slots.len() == 0
 }
 
 test "check_package_folded and check_package_loans catch same-slot parent-child on cut_slots" {
     let sub_c = "struct Sub { c: () -> u64, v: std.Vec<u64>, xs: [u64] }\n"
     let wrap255 = p0_wide("struct Wrap", 255, "sub: Sub")
-    let pb = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p;\n${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
+    let pb = compile_probe_closed("${STRICT_STD}${P0_STD}namespace p\n${sub_c}${wrap255}fn probe(move p: Wrap) -> u64 { p.sub.xs[0] }", ".probe")?
     let d = build_body_domains_with(pb.cfg, pb.env, pb.callees)?
     let o = build_callee_oracle(pb.cfg, pb.env, mut d, pb.callees, .None, [])?
     let m = build_mode_with(pb.cfg, pb.env, d, o)?
@@ -1153,13 +1177,13 @@ test "check_package_folded and check_package_loans catch same-slot parent-child 
 }
 
 test "check_task_consume skips non-task sibling slots and path_has_task fails closed" {
-    let hdr = "namespace std.tasks;\n@derive(Copy) struct CancelToken { priv a: u64, priv b: u64 }\nstruct ScopeFrame { x: u64 }\nlinear struct Task<T, E> { x: u64 }\nservice Tasks {\n    fn scope_enter(p: CancelToken, mc: u64) -> ScopeFrame\n    fn scope_exit(f: ScopeFrame)\n    fn join_raw(move t: Task<(), u64>)\n}\nfn mk() -> CancelToken { CancelToken { a: 0u64, b: 0u64 } }\nfn fork(mut f: ScopeFrame, job: || -> ()) -> Task<(), u64> { job(); Task<(), u64> { x: 0u64 } }\nfn Task.cancel(move t: Task<(), u64>) { let Task { x: _ } = t }\nstruct Bundle { t: std.tasks.Task<(), u64>, xs: [u64] }\nfn drop_bundle(move b: Bundle) { let Bundle { t, .. } = b; std.tasks.Task.cancel(move t) }\nfn take_mv(mut a: [u64], b: [u64]) { a[0] = b[0] }\n"
+    let hdr = "namespace std.tasks\n@derive(Copy) struct CancelToken { priv a: u64, priv b: u64 }\nstruct ScopeFrame { x: u64 }\nlinear struct Task<T, E> { x: u64 }\nservice Tasks {\n    fn scope_enter(p: CancelToken, mc: u64) -> ScopeFrame\n    fn scope_exit(f: ScopeFrame)\n    fn join_raw(move t: Task<(), u64>)\n}\nfn mk() -> CancelToken { CancelToken { a: 0, b: 0 } }\nfn fork(mut f: ScopeFrame, job: () -> ()) -> Task<(), u64> { job(); Task<(), u64> { x: 0 } }\nfn Task.cancel(move t: Task<(), u64>) { let Task { x: _ } = t }\nstruct Bundle { t: std.tasks.Task<(), u64>, xs: [u64] }\nfn drop_bundle(move b: Bundle) { let Bundle { t, .. } = b; std.tasks.Task.cancel(move t) }\nfn take_mv(mut a: [u64], b: [u64]) { a[0] = b[0] }\n"
     let base = "${STRICT_STD}${P0_STD}${hdr}"
     let errs: Vec<str> = []
     let ok_fwd_pb = compile_probe_closed_home("${base}fn f(move b: Bundle) { drop_bundle(move b) }", ".f")?
     let ok_fwd = probe_actual(ok_fwd_pb)
     if ok_fwd != "accepted" { errs.push("ok_fwd=${ok_fwd}") }
-    let bad_fwd_mut = probe_actual(compile_probe_closed_home("${base}const RO: [u64] = [1u64, 2u64]\nfn f() needs { std.tasks.Tasks } { let x = 1u64; let sf = std.tasks.Tasks.scope_enter(std.tasks.mk(), 0u64); let t = std.tasks.fork(mut sf, || { x = x + 1u64 }); let b = Bundle { t: move t, xs: RO }; drop_bundle(move b) }", ".f")?)
+    let bad_fwd_mut = probe_actual(compile_probe_closed_home("${base}const RO: [u64] = [1, 2]\nfn f() needs { std.tasks.Tasks } { let x = 1u64; let sf = std.tasks.Tasks.scope_enter(std.tasks.mk(), 0); let t = std.tasks.fork(mut sf, { => x = x + 1u64 }); let b = Bundle { t: move t, xs: RO }; drop_bundle(move b) }", ".f")?)
     if bad_fwd_mut != "live_view" { errs.push("bad_fwd_mut=${bad_fwd_mut}") }
     let bad_xs_alias = probe_actual(compile_probe_closed_home("${base}fn f(move b: Bundle) { let x = b.xs; let y = b.xs; take_mv(mut x, y) }", ".f")?)
     if bad_xs_alias != "aliased_call_arguments" { errs.push("bad_xs_alias=${bad_xs_alias}") }
@@ -1185,5 +1209,131 @@ test "check_task_consume skips non-task sibling slots and path_has_task fails cl
     assert path_has_task(d, root) && path_has_task(d, tpath) && path_has_task(d, xspath)
     d.path_contains_task = [true]
     assert path_has_task(d, xspath)
+    let wrap_def = "struct Wrap<U> { v: U }\n"
+    let open_b = "${wrap_def}linear struct OpenB<T> { t: std.tasks.Task<(), u64>, s: Wrap<[T]>, rv: Wrap<view T> }\nfn inspect_open<T: std.Copy>(move b: OpenB<T>) { let OpenB { t, s, rv } = b; std.tasks.Task.cancel(move t); let _ = s; let _ = rv }\n"
+    let pbo = compile_probe_closed_home("${base}${open_b}fn probe_open<T: std.Copy>(move b: OpenB<T>) { inspect_open<T>(move b) }", ".probe_open")?
+    let d_open = build_body_domains_with(pbo.cfg, pbo.env, pbo.callees)?
+    let ro = flow_root(d_open, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    let so = flow_child(d_open, ro, .Field(1)) ?? fail NotFound {}
+    let svo = flow_child(d_open, so, .Field(0)) ?? fail NotFound {}
+    let rvo = flow_child(d_open, ro, .Field(2)) ?? fail NotFound {}
+    let rvov = flow_child(d_open, rvo, .Field(0)) ?? fail NotFound {}
+    assert path_has_task(d_open, so) && path_has_task(d_open, svo) && path_has_task(d_open, rvo)
+    assert path_has_task(d_open, rvov)
+    let conc_b = "${wrap_def}linear struct ConcB { t: std.tasks.Task<(), u64>, s: Wrap<[u64]>, rv: Wrap<view u64>, vs: std.Vec<[u64]> }\nfn inspect_conc(move b: ConcB) { let ConcB { t, s, rv, vs } = b; std.tasks.Task.cancel(move t); let _ = s; let _ = rv; let _ = vs }\n"
+    let pbc = compile_probe_closed_home("${base}${conc_b}fn probe_conc(move b: ConcB) { inspect_conc(move b) }", ".probe_conc")?
+    let dc = build_body_domains_with(pbc.cfg, pbc.env, pbc.callees)?
+    let rc = flow_root(dc, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    let sc = flow_child(dc, rc, .Field(1)) ?? fail NotFound {}
+    let svc = flow_child(dc, sc, .Field(0)) ?? fail NotFound {}
+    let rvc = flow_child(dc, rc, .Field(2)) ?? fail NotFound {}
+    let rvvc = flow_child(dc, rvc, .Field(0)) ?? fail NotFound {}
+    let vsc = flow_child(dc, rc, .Field(3)) ?? fail NotFound {}
+    let itemsc = flow_child(dc, vsc, .Field(0)) ?? fail NotFound {}
+    let elem_c = flow_child(dc, itemsc, .Element) ?? fail NotFound {}
+    assert !path_has_task(dc, sc) && !path_has_task(dc, svc) && !path_has_task(dc, rvc)
+    assert !path_has_task(dc, rvvc) && !path_has_task(dc, elem_c)
+    // `mut T` is not a surface struct-field type; rewrite every `TyNode.View` to
+    // `TyNode.Mut { elem }` to exercise `OpenB` and `ConcB` with `Mut` fields too.
+    let bo_cfg = pbo.cfg.clone()
+    let bo_env = pbo.env.clone()
+    let mut_open = false
+    for i in 0..bo_cfg.types.nodes.len() {
+        if bo_cfg.types.nodes[i] is blood.TyNode.View { elem } {
+            bo_cfg.types.nodes[i] = blood.TyNode.Mut { elem }
+            mut_open = true
+        }
+    }
+    for si in 0..bo_env.sigs.len() {
+        for i in 0..bo_env.sigs[si].types.nodes.len() {
+            if bo_env.sigs[si].types.nodes[i] is blood.TyNode.View { elem } {
+                bo_env.sigs[si].types.nodes[i] = blood.TyNode.Mut { elem }
+                mut_open = true
+            }
+        }
+    }
+    assert mut_open
+    let d_open_mut = build_body_domains_with(bo_cfg, bo_env, pbo.callees)?
+    let ro_m = flow_root(d_open_mut, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    let rvo_m = flow_child(d_open_mut, ro_m, .Field(2)) ?? fail NotFound {}
+    let rvov_m = flow_child(d_open_mut, rvo_m, .Field(0)) ?? fail NotFound {}
+    assert path_has_task(d_open_mut, rvo_m) && path_has_task(d_open_mut, rvov_m)
+    let bc_cfg = pbc.cfg.clone()
+    let bc_env = pbc.env.clone()
+    let mut_conc = false
+    for i in 0..bc_cfg.types.nodes.len() {
+        if bc_cfg.types.nodes[i] is blood.TyNode.View { elem } {
+            bc_cfg.types.nodes[i] = blood.TyNode.Mut { elem }
+            mut_conc = true
+        }
+    }
+    for si in 0..bc_env.sigs.len() {
+        for i in 0..bc_env.sigs[si].types.nodes.len() {
+            if bc_env.sigs[si].types.nodes[i] is blood.TyNode.View { elem } {
+                bc_env.sigs[si].types.nodes[i] = blood.TyNode.Mut { elem }
+                mut_conc = true
+            }
+        }
+    }
+    assert mut_conc
+    let d_conc_mut = build_body_domains_with(bc_cfg, bc_env, pbc.callees)?
+    let rc_m = flow_root(d_conc_mut, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    let rvc_m = flow_child(d_conc_mut, rc_m, .Field(2)) ?? fail NotFound {}
+    let rvvc_m = flow_child(d_conc_mut, rvc_m, .Field(0)) ?? fail NotFound {}
+    assert !path_has_task(d_conc_mut, rvc_m) && !path_has_task(d_conc_mut, rvvc_m)
+    let gb = "struct BundleG<T> { t: std.tasks.Task<(), u64>, xs: [T] }\nfn drop_bundle_g<T: std.Copy>(move b: BundleG<T>) { let BundleG { t, .. } = b; std.tasks.Task.cancel(move t) }\n"
+    let bad_gb_fwd = probe_actual(compile_probe_closed_home("${base}${gb}fn fg<T: std.Copy>(move b: BundleG<T>) { drop_bundle_g<T>(move b) }", ".fg")?)
+    if bad_gb_fwd != "live_view" { errs.push("bad_gb_fwd=${bad_gb_fwd}") }
+    std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
+}
+
+test "seed_oracle inherits cut_slots for late escape paths under a cut root" {
+    let errs: Vec<str> = []
+    let wide = p0_wide("struct Wide", 256, "h: H")
+    let src = "${STRICT_STD}${P0_STD}namespace p\nstruct H { xs: [u64] }\n${SPLIT_H}${wide}fn cb(mut h: H, xs: [u64]) {}\nfn probe(move w: Wide, mut other: [u64]) { cb(mut w.h, other); let a = w.h.xs; let b = w.h.xs; take_mv(mut a, b) }"
+    let pb = compile_probe_closed(src, ".probe")?
+    let patched = pb.callees.clone()
+    let stash_sig = empty_sig(2)
+    stash_sig.escapes = [blood.EscapeRow { into_param: 0, into_steps: [], kind: .View, sources: [.Held { input: 1, steps: [] }] }]
+    let was_patched = false
+    for op in pb.cfg.ops.rows {
+        if op is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, args } && args.len() == 2
+            && !(pb.cfg.types.nodes[blood.Ordinal.index(sg_arg_ty(pb.cfg, args[0]))] is blood.TyNode.Slice)
+            && slot.to_u64() < patched.len() {
+            patched[slot.to_u64()] = .Some(stash_sig.clone())
+            was_patched = true
+        }
+    }
+    if !was_patched { errs.push("unpatched") }
+    let d_seeded = build_body_domains_with(pb.cfg, pb.env, patched)?
+    let seeded_m = type_memo_new()
+    let seeded_seen: Vec<u8> = []
+    let o_seeded = build_callee_oracle_rec(pb.cfg, pb.cfg, pb.cfg, .None, pb.env, mut d_seeded, patched, .None, [], [], mut seeded_seen, mut seeded_m, true)?
+    let d_late = build_body_domains_from(pb.cfg, pb.env, [], [])?
+    let o_late = build_callee_oracle(pb.cfg, pb.env, mut d_late, patched, .None, [])?
+    let r_s = flow_root(d_seeded, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    let wh_s = flow_child(d_seeded, r_s, .Field(256)) ?? fail NotFound {}
+    assert d_seeded.path_view_slot[blood.Ordinal.index(wh_s)] is .Some && d_seeded.cut_slots.contains(wh_s)
+    let r_l = flow_root(d_late, .Local(blood.Ordinal.of(0))) ?? fail NotFound {}
+    let wh_l = flow_child(d_late, r_l, .Field(256)) ?? fail NotFound {}
+    assert d_late.path_view_slot[blood.Ordinal.index(wh_l)] is .Some && d_late.cut_slots.contains(wh_l)
+    assert d_late.cut_slots == d_seeded.cut_slots
+    let m_s = build_mode_with(pb.cfg, pb.env, d_seeded, o_seeded)?
+    let f_s = solve_flow(pb.cfg, pb.env, d_seeded, m_s, o_seeded)?
+    let found_s = for m in f_s.loans.metas {
+        if m.role is LoanRole.Entry && m.kind is .Mut && m.lender_len > 0
+            && f_s.loans.lender_pool[m.lender_off.to_u64()] == wh_s { break true }
+    } else { false }
+    if !found_s { errs.push("seeded_entry_loan") }
+    let m_l = build_mode_with(pb.cfg, pb.env, d_late, o_late)?
+    let f_l = solve_flow(pb.cfg, pb.env, d_late, m_l, o_late)?
+    let found_l = for m in f_l.loans.metas {
+        if m.role is LoanRole.Entry && m.kind is .Mut && m.lender_len > 0
+            && f_l.loans.lender_pool[m.lender_off.to_u64()] == wh_l { break true }
+    } else { false }
+    if !found_l { errs.push("late_entry_loan") }
+    let rejected = try { let _ = check_body_full(pb.cfg.clone(), pb.env, patched, .None)?; "accepted" }
+        catch { blood.Rejected { diags } => sp_join_codes([blood.code_name(d.code) for d in diags]), _ => ? }
+    if !rejected.contains("aliased_call_arguments") { errs.push("probe=${rejected}") }
     std.r#test.assert_msg(errs.len() == 0, sp_join_codes(errs))
 }

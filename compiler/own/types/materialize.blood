@@ -235,6 +235,7 @@ pub fn BodyDomains.seed_oracle(mut d: BodyDomains, g: blood.cfg.Cfg, env: blood.
         let any_sf = d.type_scope_frame.any(|b| b)
         let any_cl = d.type_closure.len() != 0
         while d.path_view_slot.len() < d.tree.paths.len() {
+            // path_contains_task stays unextended; path_has_task fails closed past its length.
             let ix = d.path_view_slot.len()
             let key: Option<ArgKey> = if flow_root_ty(g, d.tree.paths[ix].root) is Option.Some(value) { own_project_key(g.header.hash, g.types, env, mut memo, value, d.tree.paths[ix].steps) } else { Option<ArgKey>.None }
             let pf = classify_projected_path(g, env, mut memo, mut origin_memo, key, any_sf, .None, any_cl, .None)
@@ -258,6 +259,7 @@ pub fn BodyDomains.seed_oracle(mut d: BodyDomains, g: blood.cfg.Cfg, env: blood.
         for path in extra {
             let pi = blood.Ordinal.index(path)
             if d.path_view_slot[pi] is Option.Some { continue }
+            inherit_cut_slot(d.tree, d.path_view_slot, d.catch_all_roots, d.unslotted_cut_roots, mut d.cut_slots, path)
             let vid: ViewSlotId = blood.Ordinal.of(d.view_slots.len())
             d.path_view_slot[pi] = Option.Some(vid)
             d.view_slots.push(path)

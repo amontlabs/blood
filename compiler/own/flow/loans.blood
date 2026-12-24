@@ -350,9 +350,13 @@ priv fn flow_seed_entry_loans(ctx: FlowLoanCtx, zero: blood.cfg.OpId, mut loans:
         // Every writable non-`view`, non-callable handle path inside a `move` parameter (including
         // nested aggregate fields, paths behind handles, collapsed container slots, and cut
         // slots/roots) is the callee's to write: mint it `Mut` so `flow_opaque_loan` tracks
-        // copies of it like a top-level slice.
-        let moved_opaque = binder == .Move && handle != .View && handle != .Callable && flow_entry_opaque_path(ctx.d, path)
-        let kind = if !viewed && (handle == .Mut || moved_opaque || (handle != .View && binder == .Mut)) { blood.LoanKind.Mut } else { blood.LoanKind.View }
+        // copies of it like a top-level slice. A `move` parameter root in `unslotted_cut_roots`
+        // is also minted `Mut` (matching `mut` parameters) so `flow_sigma`'s ancestor fallback
+        // takes the seeded `Result` loan instead of forwarding a `View` entry loan, while
+        // `flow_opaque_loan` keeps disjoint top-level fields of recursive structs independent.
+        let moved_mut = binder == .Move && handle != .View && handle != .Callable
+            && (flow_entry_opaque_path(ctx.d, path) || ctx.d.unslotted_cut_roots.contains(path))
+        let kind = if !viewed && (handle == .Mut || moved_mut || (handle != .View && binder == .Mut)) { blood.LoanKind.Mut } else { blood.LoanKind.View }
         // An open position inside a `mut` parameter (`v.items[]` of a `mut v: Vec<V>`) lends
         // what it holds, as a read parameter's does (`own_entry_held`): a shared loan on no
         // place of this frame (`flow_held_entry_slot`). A clone of the element keeps the views

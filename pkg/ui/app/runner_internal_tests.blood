@@ -2995,3 +2995,55 @@ test "Runner clears applied_origin on rejection, height change, or removal so su
         assert r.live[0u64].applied_origin is .None
     }
 }
+
+priv fn push_quit_app(mut r: ui.app.Runner<TWin, TMsg>, seq: u64, t_ns: u64) {
+    push_ev(mut r, seq, ui.engine.EV_QUIT, 0i32, t_ns)
+    let at = r.ev_n - 1u64
+    r.ev_buf.set(at, ui.engine.HostEvent { mods: ui.QUIT_APP, ..r.ev_buf.get(at) })
+}
+
+test "app-level quit reaches Shell.on_quit once and leaves every window open" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let seq_m = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        let seq_a = add_headless(mut r, .Aux, "A", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_close(.CloseA)
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        // The host fans one Cmd+Q out to every window.
+        push_quit_app(mut r, seq_m, 100u64)
+        push_quit_app(mut r, seq_a, 101u64)
+        let pump = advance_route(mut r)
+        assert pump is .On { msg: .QuitReq, .. }
+        assert r.open_count() == 2u64 && r.pending_shell.is_empty()
+        // User cancels quit: completing the pump and reconciling resets quit_fired so a second
+        // Cmd+Q delivers QuitReq again.
+        assert complete_shell_pump(mut r, pump) is .Done
+        assert r.quit_fired && !r.quit_queued
+        r.reconcile_windows()
+        assert !r.quit_fired
+        push_quit_app(mut r, seq_m, 102u64)
+        push_quit_app(mut r, seq_a, 103u64)
+        let pump2 = advance_route(mut r)
+        assert pump2 is .On { msg: .QuitReq, .. }
+        assert complete_shell_pump(mut r, pump2) is .Done
+        r.reconcile_windows()
+
+        // Contrast: a plain window-close EV_QUIT (mods == 0) still goes to on_close, not on_quit.
+        push_ev(mut r, seq_m, ui.engine.EV_QUIT, 0i32, 104u64)
+        let close_pump = advance_route(mut r)
+        assert close_pump is .On { msg: .CloseA, .. }
+        assert complete_shell_pump(mut r, close_pump) is .Done
+
+        // Without on_quit an app-level quit still closes each window by its own policy.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        let seq2 = add_headless(mut r2, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        push_quit_app(mut r2, seq2, 100u64)
+        assert advance_route(mut r2) is .Done
+        assert r2.open_count() == 0u64 && r2.should_exit()
+    }
+}

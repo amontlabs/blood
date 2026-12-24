@@ -1994,6 +1994,12 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
         // Match polled event by monotonic window sequence id (safe across removals mid-batch).
         let .Some(ix) = find_live_seq(r, seq) else { continue }
         if ev.kind == ui.engine.EV_QUIT {
+            // Quitting the app asks the app once, however many windows the host told; closing a
+            // window (`mods == 0`) keeps asking that window.
+            if (ev.mods & ui.QUIT_APP) != 0u32 && (r.sh.quit_msg is .Some(_)) {
+                let _ = queue_on_quit_once(mut r)
+                continue
+            }
             let wid = r.live[ix].id
             let slot_seq = r.live[ix].seq
             let close_idx = live_close_msg_idx(r, ix)

@@ -119,13 +119,20 @@ pub fn ensure_private_dir(dir: str) -> str needs { std.os.Libc } fails { Fallbac
     dir.clone()
 }
 
-/// Ensure `/tmp/$prefix-$uid` exists as a private `0700` directory owned by the current UID
-/// (`windows_worker_dir` on Windows).
-pub fn private_worker_dir(prefix: str) -> str needs { std.os.Libc } fails { Fallback } {
-    if std.os.target_os() == 2u8 { return windows_worker_dir(prefix)? }
-    if std.os.target_os() > 1u8 { fail Fallback { reason: "POSIX worker directory required" } }
+/// Resolve `/tmp/$prefix-$uid` (`windows_worker_dir_path` on Windows) without creating or
+/// checking the directory.
+pub fn private_worker_dir_path(prefix: str) -> str fails { Fallback } {
+    if std.os.target_os() == 2 { return windows_worker_dir_path(prefix)? }
+    if std.os.target_os() > 1 { fail Fallback { reason: "POSIX worker directory required" } }
+    if !is_safe_win_leaf_part(prefix) { fail Fallback { reason: "worker directory prefix is invalid" } }
     let uid = checked_worker_uid()?
-    ensure_private_dir("/tmp/$prefix-$uid")?
+    "/tmp/$prefix-$uid"
+}
+
+/// Ensure `/tmp/$prefix-$uid` exists as a private `0700` directory owned by the current UID
+/// (`windows_worker_dir_path` on Windows).
+pub fn private_worker_dir(prefix: str) -> str needs { std.os.Libc } fails { Fallback } {
+    ensure_private_dir(private_worker_dir_path(prefix)?)?
 }
 
 /// Strip trailing `/` bytes from `path`, leaving `"/"` and `""` intact.

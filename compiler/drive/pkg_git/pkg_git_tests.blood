@@ -61,7 +61,7 @@ priv fn git_cache_mktree(repo: str, spec_path: str) -> str needs { std.os.Libc }
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", r#""$1" --git-dir "$2" mktree < "$3""#, "mktree", exe.clone(), repo.clone(), spec_path.clone()]
     cmd.timeout_ns = PKG_GIT_TIMEOUT_NS
-    cmd.env = .Some(pkg_git_isolated_env(.None, true))
+    cmd.env = .Some(pkg_git_isolated_env(.None))
     let out = provide { std.sys.SystemProcess } {
         try { std.sys.Process.run(cmd)? } catch {
             std.sys.Nonzero { output } => fail PkgFault { why: "$exe: ${output.stderr.trim()}" }
@@ -1648,8 +1648,8 @@ test "pkg_git clone and ls-remote ignore poisoned CWD .git/config and ambient GI
         assert pkg_git_resolve_rev(cache, origin, "v1.0.0", false, .Allow)? == sha1
         assert pkg_git_resolve_rev(cache, origin, "HEAD", false, .Allow)? == sha1
 
-        // Offline env also pins GIT_NO_LAZY_FETCH=1 and strips blocked vars.
-        let env_off = pkg_git_isolated_env(.None, true)
+        // Isolated env always pins GIT_NO_LAZY_FETCH=1 and strips blocked vars.
+        let env_off = pkg_git_isolated_env(.None)
         assert env_off.contains("GIT_NO_LAZY_FETCH=1")
         assert env_off.contains("GIT_CONFIG_NOSYSTEM=1")
         assert env_off.contains("GIT_CONFIG_GLOBAL=/dev/null")
@@ -1684,7 +1684,7 @@ test "pkg_git_isolated_env strips all GIT_* except GIT_SSL_CAINFO and GIT_SSL_CA
         blood.drive_core.host_setenv("GIT_SSL_CAINFO", ca_file)
         blood.drive_core.host_setenv("GIT_SSL_CAPATH", ca_dir)
 
-        let env_off = pkg_git_isolated_env(.None, true)
+        let env_off = pkg_git_isolated_env(.None)
         assert !env_off.contains("GIT_ALLOW_PROTOCOL=ext:file:http:https:ssh")
         assert !env_off.contains("GIT_REDIRECT_STDOUT=$redir_file")
         assert !env_off.contains("SSH_ASKPASS=/bin/false")
@@ -1692,10 +1692,10 @@ test "pkg_git_isolated_env strips all GIT_* except GIT_SSL_CAINFO and GIT_SSL_CA
         assert env_off.contains("GIT_SSL_CAPATH=$ca_dir")
         assert env_off.contains("GIT_NO_LAZY_FETCH=1")
 
-        let env_on = pkg_git_isolated_env(.Some("$root/idx"), false)
-        assert !env_on.contains("GIT_NO_LAZY_FETCH=1")
-        assert env_on.contains("GIT_INDEX_FILE=$root/idx")
-        assert env_on.contains("GIT_SSL_CAINFO=$ca_file")
+        let env_idx = pkg_git_isolated_env(.Some("$root/idx"))
+        assert env_idx.contains("GIT_NO_LAZY_FETCH=1")
+        assert env_idx.contains("GIT_INDEX_FILE=$root/idx")
+        assert env_idx.contains("GIT_SSL_CAINFO=$ca_file")
     }
 }
 
@@ -2994,5 +2994,201 @@ test "pkg_git_is_promisor enforces single-origin promisor invariant and fails cl
         assert !pkg_git_is_locale_env("PATH=/bin", false)
         assert !pkg_git_is_locale_env("LC_ALL_EXTRA=1", true)
         assert !pkg_git_is_locale_env("LC_ALL_EXTRA=1", false)
+    }
+}
+
+test "pkg_git pins a single GIT_NO_LAZY_FETCH=1 for all protocols" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let saved = bp_save_env([
+            "BLOOD_GIT",
+            "GIT_NO_LAZY_FETCH",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+        ])
+        let root = git_cache_temp_root("pkg-git-nolazy")?
+        defer {
+            bp_restore_env(saved)
+            pkg_git_remove_tree(root)
+        }
+        bp_unsetenv("BLOOD_GIT")
+        blood.drive_core.host_setenv("GIT_NO_LAZY_FETCH", "0")
+        blood.drive_core.host_setenv("GIT_CONFIG_NOSYSTEM", "1")
+        blood.drive_core.host_setenv("GIT_CONFIG_GLOBAL", "$root/no-such-gitconfig")
+
+        assert pkg_git_env_entry_blocked("GIT_NO_LAZY_FETCH=0", false)
+        assert pkg_git_env_entry_blocked("git_no_lazy_fetch=0", true)
+        assert !pkg_git_env_entry_blocked("git_no_lazy_fetch=0", false)
+
+        let is_win = blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows
+        let real_git = pkg_git_exe()?
+        for proto in [PkgGitProto.None, PkgGitProto.File, PkgGitProto.Https] {
+            let cmd = pkg_cache_git_command(real_git, ["clone"], proto, .None)?
+            let .Some(env) = cmd.env else {
+                assert false
+                return
+            }
+            let matches: u64 = 0
+            for entry in env {
+                let eq = std.text.find_byte_in(entry, 0, entry.len(), '=')
+                if eq < entry.len()
+                    && pkg_git_env_key_eq(entry[0..eq], "GIT_NO_LAZY_FETCH", is_win)
+                {
+                    matches += 1
+                }
+            }
+            assert matches == 1
+            assert env.contains("GIT_NO_LAZY_FETCH=1")
+        }
+    }
+}
+
+test "pkg_git locks and fetches shallow local repos without lazy fetches" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let saved = bp_save_env([
+            "BLOOD_GIT",
+            "BLOOD_PKG_CACHE",
+            "BLOOD_PKG_ALLOW_LOCAL",
+            "GIT_NO_LAZY_FETCH",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "PKG_GIT_TEST_CALLS",
+            "PKG_GIT_TEST_TRACE",
+            "PKG_GIT_TEST_REAL",
+        ])
+        let root = git_cache_temp_root("pkg-git-shallow")?
+        defer {
+            bp_restore_env(saved)
+            pkg_git_remove_tree(root)
+        }
+        bp_unsetenv("BLOOD_GIT")
+        bp_unsetenv("BLOOD_PKG_ALLOW_LOCAL")
+        blood.drive_core.host_setenv("GIT_NO_LAZY_FETCH", "0")
+        blood.drive_core.host_setenv("GIT_CONFIG_NOSYSTEM", "1")
+        blood.drive_core.host_setenv("GIT_CONFIG_GLOBAL", "$root/no-such-gitconfig")
+
+        let real_git = pkg_git_exe()?
+
+        // Build a 2-commit repo and two depth-1 shallow local clones (with and without filter).
+        let tiny = "$root/tiny"
+        git_cache_make_dir(tiny)?
+        git_cache_write_file("$tiny/package.blood", "Package { name: \"tiny\" }\n")?
+        git_cache_write_file("$tiny/lib.blood", "namespace tiny\n\npub fn one() -> i64 { 1 }\n")?
+        let _ = git_cache_git(["init", "-q", "-b", "main", "--", tiny.clone()])?
+        let _ = git_cache_git(["-C", tiny.clone(), "config", "user.name", "fixture"])?
+        let _ = git_cache_git(["-C", tiny.clone(), "config", "user.email", "fixture@example.test"])?
+        let _ = git_cache_git(["-C", tiny.clone(), "add", "--", "."])?
+        let _ = git_cache_git(["-C", tiny.clone(), "commit", "-q", "-m", "1"])?
+        git_cache_write_file("$tiny/n.txt", "2\n")?
+        let _ = git_cache_git(["-C", tiny.clone(), "add", "--", "n.txt"])?
+        let _ = git_cache_git(["-C", tiny.clone(), "commit", "-q", "-m", "2"])?
+        let sha2 = git_cache_git(["-C", tiny.clone(), "rev-parse", "HEAD"])?
+
+        let shallow = "$root/shallow"
+        let _ = git_cache_git(
+            ["clone", "-q", "--depth", "1", "--", "file://$tiny", shallow.clone()],
+        )?
+        assert git_cache_git(
+            ["-C", shallow.clone(), "rev-parse", "--is-shallow-repository"],
+        )? == "true"
+
+        let shallow_filter = "$root/shallow-filter"
+        let _ = git_cache_git(
+            ["clone", "-q", "--depth", "1", "--", "file://$tiny", shallow_filter.clone()],
+        )?
+        let _ = git_cache_git(
+            ["-C", shallow_filter.clone(), "config", "uploadpack.allowFilter", "true"],
+        )?
+        let _ = git_cache_git(
+            ["-C", shallow_filter.clone(), "config", "uploadpack.allowAnySHA1InWant", "true"],
+        )?
+
+        // Refuse before invoking real git if GIT_NO_LAZY_FETCH=1 is ever dropped, and cap
+        // Blood-initiated git calls (Git's own child processes bypass BLOOD_GIT and inherit
+        // GIT_NO_LAZY_FETCH=1 and GIT_TRACE). Paths pass via env to avoid shell-quoting issues.
+        let calls_log = "$root/calls.log"
+        let trace_path = "$root/git.trace"
+        let wrapper = "$root/guard-git"
+        let script = r#"#!/bin/sh
+if [ "${GIT_NO_LAZY_FETCH:-}" != "1" ]; then
+  echo "missing GIT_NO_LAZY_FETCH=1" >&2
+  exit 98
+fi
+printf 'x\n' >> "$PKG_GIT_TEST_CALLS"
+count=$(wc -l < "$PKG_GIT_TEST_CALLS")
+if [ "$count" -gt 60 ]; then
+  echo "git invocation limit exceeded" >&2
+  exit 99
+fi
+export GIT_TRACE="$PKG_GIT_TEST_TRACE"
+exec "$PKG_GIT_TEST_REAL" "$@"
+"#
+        git_cache_write_file(wrapper, script)?
+        git_cache_set_mode(wrapper, 493)?
+        blood.drive_core.host_setenv("PKG_GIT_TEST_CALLS", calls_log)
+        blood.drive_core.host_setenv("PKG_GIT_TEST_TRACE", trace_path)
+        blood.drive_core.host_setenv("PKG_GIT_TEST_REAL", real_git)
+
+        let cache = "$root/cache"
+        let app = "$root/app"
+        git_cache_make_dir(app)?
+        let manifest = "Package {\n    name: \"app\"\n"
+        manifest.push("    deps: [Dep { name: \"tiny\", source: .Git { ")
+        manifest.push("url: \"$shallow\", rev: \"$sha2\" } }]\n}\n")
+        git_cache_write_file("$app/package.blood", manifest)?
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
+
+        blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
+        let locked = exec_pkg_in(app, .Lock)
+        bp_unsetenv("BLOOD_GIT")
+        assert locked.code == 0
+        let lock = blood.drive_core.parse_package_lock(pkg_manifest_text("$app/package.lock")?)?
+        assert lock.deps.len() == 1
+        assert lock.deps[0].commit == sha2
+        assert git_cache_count_trace_fetches(trace_path)? == 0
+
+        // Advancing the shallow source and resolving its branch runs a single explicit fetch.
+        git_cache_write_file("$shallow/n.txt", "3\n")?
+        let _ = git_cache_git(["-C", shallow.clone(), "config", "user.name", "fixture"])?
+        let _ = git_cache_git(
+            ["-C", shallow.clone(), "config", "user.email", "fixture@example.test"],
+        )?
+        let _ = git_cache_git(["-C", shallow.clone(), "add", "--", "n.txt"])?
+        let _ = git_cache_git(["-C", shallow.clone(), "commit", "-q", "-m", "3"])?
+        let sha3 = git_cache_git(["-C", shallow.clone(), "rev-parse", "HEAD"])?
+        blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
+        let resolved = pkg_git_resolve_rev(cache, shallow, "main", false, .Allow)?
+        bp_unsetenv("BLOOD_GIT")
+        assert resolved == sha3
+        assert git_cache_count_trace_fetches(trace_path)? == 1
+
+        // Replacing the source with a fresh depth-1 clone introduces a new shallow root; fetching
+        // it into the existing mirror must terminate after one explicit fetch with no lazy chain.
+        git_cache_write_file("$tiny/n.txt", "4\n")?
+        let _ = git_cache_git(["-C", tiny.clone(), "add", "--", "n.txt"])?
+        let _ = git_cache_git(["-C", tiny.clone(), "commit", "-q", "-m", "4"])?
+        let sha4 = git_cache_git(["-C", tiny.clone(), "rev-parse", "HEAD"])?
+        pkg_git_remove_tree(shallow)
+        let _ = git_cache_git(
+            ["clone", "-q", "--depth", "1", "--", "file://$tiny", shallow.clone()],
+        )?
+        assert git_cache_read_file("$shallow/.git/shallow")?.trim() == sha4
+        blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
+        let new_root = try pkg_git_resolve_rev(cache, shallow, "main", false, .Allow)
+        bp_unsetenv("BLOOD_GIT")
+        assert git_cache_fault_contains(new_root, "moved or could not be fetched")
+        assert git_cache_count_trace_fetches(trace_path)? == 2
+
+        // A shallow source that enables uploadpack.allowFilter also clones and exports via one
+        // explicit batched blob prefetch with no recursive lazy fetches.
+        let sf_url = "file://$shallow_filter"
+        let sf_out = "$root/sf-out"
+        blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
+        let sf_mirror = pkg_git_ensure_mirror(cache, sf_url, false, .Allow)?
+        assert pkg_git_is_promisor(sf_mirror)?
+        pkg_git_export_tree_with(sf_mirror, sha2, "", sf_out, false, .Allow)?
+        bp_unsetenv("BLOOD_GIT")
+        assert git_cache_read_file("$sf_out/n.txt")? == "2\n"
+        assert git_cache_count_trace_fetches(trace_path)? == 3
     }
 }

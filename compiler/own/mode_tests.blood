@@ -792,3 +792,232 @@ test "mode_scan_demands propagates want_own across lowered joins, reads, edge ar
     mode_propagate_want_own(cg, mode_graph(cg), mut chain)
     assert chain.all { w => w }
 }
+
+/// Runs `compile_probe` and `check_body` on `src` and returns its verdict or tagged refusal.
+priv fn mt_probe_verdict(src: str, want: str) -> str {
+    let pb = try { compile_probe(src, want)? } catch {
+        blood.Rejected { diags } => return if diags.len() > 0 {
+            "rejected:${blood.code_name(diags[0].code)}"
+        } else {
+            "rejected"
+        }
+        blood.Unsupported { feature, rule, .. } => {
+            return "front_unsupported:${blood.feature_name(feature)}:${rule}"
+        }
+        std.Malformed { .. } => return "malformed"
+        NotFound {} => return "not_found"
+    }
+    if pb.cfg.blocks.rows.len() == 0 { return pb.verdict }
+    try {
+        let _ = check_body(pb.cfg, pb.env, pb.callees)?
+        "accepted"
+    } catch {
+        blood.Rejected { diags } => if diags.len() > 0 {
+            blood.code_name(diags[0].code)
+        } else {
+            "rejected"
+        }
+        blood.Unsupported { feature, rule, .. } => {
+            if feature is .Ownership && rule == MODE_CONFLICT_RULE {
+                "unsupported:mode_conflict"
+            } else {
+                "unsupported:${blood.feature_name(feature)}:${rule}"
+            }
+        }
+    }
+}
+
+
+test "mode_solve_fixpoint: loop reassigning borrowed read param payload terminates (#3790)" {
+    let walk_src = """
+namespace p
+enum E { Leaf, Let { body: E } }
+fn walk(e: E) {
+    let cur = e
+    while cur is .Let { body } {
+        cur = body
+    }
+}
+fn count(e: E) -> u32 {
+    let cur = e
+    let d: u32 = 0
+    while cur is .Let { body } {
+        d += 1
+        cur = body
+    }
+    d
+}
+fn walk_owned(move e: E) {
+    let cur = e
+    while cur is .Let { body } {
+        cur = body
+    }
+}
+fn walk_nested(e: E) -> u32 {
+    let outer = e
+    let n: u32 = 0
+    while outer is .Let { body } {
+        let inner = body
+        while inner is .Let { body: next } {
+            n += 1
+            inner = next
+        }
+        outer = body
+    }
+    n
+}
+"""
+    assert mt_probe_verdict(walk_src, ".walk") == "accepted"
+    assert mt_probe_verdict(walk_src, ".count") == "accepted"
+    assert mt_probe_verdict(walk_src, ".walk_owned") == "accepted"
+    assert mt_probe_verdict(walk_src, ".walk_nested") == "accepted"
+
+    let mutual_src = """
+namespace p
+enum B<T> { Stop, ToA { a: T } }
+enum A { Leaf, ToB { b: B<A> } }
+fn walk_mutual(a: A) -> u32 {
+    let cur = a
+    let n: u32 = 0
+    while cur is .ToB { b } {
+        if b is .ToA { a: next } {
+            n += 1
+            cur = next
+        } else {
+            break
+        }
+    }
+    n
+}
+fn walk_ping_pong(a: A) -> u32 {
+    let x = a
+    let y = a
+    let n: u32 = 0
+    while x is .ToB { b } {
+        if b is .ToA { a: next } {
+            n += 1
+            x = y
+            y = next
+        } else {
+            break
+        }
+    }
+    n
+}
+"""
+    assert mt_probe_verdict(mutual_src, ".walk_mutual") == "accepted"
+    assert mt_probe_verdict(mutual_src, ".walk_ping_pong") == "accepted"
+}
+
+test "mode_solve_fixpoint: loop self-borrow rejects unsound lender mutation and escape (#3790)" {
+    let bad_src = """
+namespace p
+enum E { Leaf, Let { body: E } }
+fn peek(e: E) -> u32 {
+    if e is .Let { .. } { 1 } else { 0 }
+}
+fn take_e(move e: E) {}
+fn mut_lender(mut e: E) -> u32 {
+    let cur = e
+    while cur is .Let { body } {
+        cur = body
+    }
+    e = .Leaf
+    peek(cur)
+}
+fn mut_lender_in_loop(mut e: E) -> u32 {
+    let cur = e
+    let n: u32 = 0
+    while cur is .Let { body } {
+        e = .Leaf
+        n += 1
+        cur = body
+    }
+    n
+}
+fn drop_local_lender(move root: E) -> u32 {
+    let cur = root
+    while cur is .Let { body } {
+        cur = body
+    }
+    take_e(move root)
+    peek(cur)
+}
+fn overwrite_local_lender(move root: E) -> u32 {
+    let cur = root
+    let n: u32 = peek(root)
+    while cur is .Let { body } {
+        root = .Leaf
+        n += 1
+        cur = body
+    }
+    n
+}
+fn return_borrowed(e: E) -> E {
+    let cur = e
+    while cur is .Let { body } {
+        cur = body
+    }
+    cur
+}
+fn mix_owned(e: E) {
+    let cur = e
+    while cur is .Let { body } {
+        cur = .Leaf
+    }
+}
+"""
+    assert mt_probe_verdict(bad_src, ".mut_lender") == "live_view"
+    assert mt_probe_verdict(bad_src, ".mut_lender_in_loop") == "live_view"
+    assert mt_probe_verdict(bad_src, ".drop_local_lender") == "live_view"
+    assert mt_probe_verdict(bad_src, ".overwrite_local_lender") == "live_view"
+    assert mt_probe_verdict(bad_src, ".return_borrowed") == "moved_read_param"
+    assert mt_probe_verdict(bad_src, ".mix_owned") == "unsupported:mode_conflict"
+}
+
+test "mode_solve_fixpoint: empty-literal loop join and static const bind settle cleanly (#3790)" {
+    let empty_src = """
+namespace p
+struct P { n: u32, s: Vec<u64> }
+fn loop_empty(rows: Vec<Vec<P>>, cond: bool, pick: bool) {
+    let cur = rows[0]
+    while cond {
+        cur = if pick { cur } else { [] }
+    }
+}
+fn both_empty(c: bool) -> Vec<P> {
+    if c { [] } else { [] }
+}
+fn retain_after_empty_init(xs: Vec<u64>, c: bool, cond: bool, pick: bool) -> Vec<u64> {
+    let cur: Vec<u64> = if c { [] } else { [] }
+    while cond {
+        cur = if pick { cur } else { xs }
+    }
+    cur
+}
+"""
+    assert mt_probe_verdict(empty_src, ".loop_empty") == "unsupported:mode_conflict"
+    assert mt_probe_verdict(empty_src, ".both_empty") == "accepted"
+    assert mt_probe_verdict(empty_src, ".retain_after_empty_init") == "accepted"
+
+    let const_src = """
+namespace p
+enum Opt { None, Some { s: str } }
+const C: Opt = .Some { s: "hello" }
+fn bind_const() -> str {
+    let c = C
+    match c {
+        .Some { s } => s
+        .None => ""
+    }
+}
+fn bind_const_mix(p: str, cond: bool) {
+    let c = C
+    if c is .Some { s } {
+        if cond { s = p }
+    }
+}
+"""
+    assert mt_probe_verdict(const_src, ".bind_const") == "accepted"
+    assert mt_probe_verdict(const_src, ".bind_const_mix") == "unsupported:mode_conflict"
+}

@@ -832,7 +832,8 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     if !fd_ready(s, fast.table) { return false }
     s.rules.schema_used = true
     if fast.int_shape is .Some(shape) && s.pager.pool.geometry.usable >= 131 {
-        match fast_append_ints(mut s, fast.table, s.pager.schema_epoch, shape, plan.policy, values)? {
+        let epoch = s.pager.schema_epoch
+        match fast_append_ints(mut s, fast.table, epoch, shape, plan.policy, values)? {
             .Done => return true,
             .Conflict => return false,
             .Fallback => (),

@@ -159,20 +159,17 @@ priv fn tr_stamp_private(mut p: Pager, id: PageId) -> Epoch fails { Error } {
     stamp
 }
 
+/// Cold slab-edit path when `at` cannot be patched directly in a claimed
+/// private slot; reuses `ticket` via `writable_known` when pinned.
 @cold
-priv fn tr_edit_slow(mut p: Pager, at: PageId, t: Ticket, op: SlabOp, data: [u8]) -> Ticket needs { std.sys.Fs } fails { Error } {
+priv fn tr_edit_slow(mut p: Pager, at: PageId, ticket: Option<Ticket>, op: SlabOp, data: [u8]) -> Ticket needs { std.sys.Fs } fails { Error } {
     tr_maybe_materialize(mut p)?
     let permit = permit_page(p, at, .Existing)?
-    let w = writable_known(mut p, move permit, t)?
+    let w = match ticket {
+        .Some(t) => writable_known(mut p, move permit, t)?,
+        .None => writable(mut p, move permit)?,
+    }
     edit_slab_page(mut p, move w, at, op, data)?
-}
-
-@cold
-priv fn tr_edit_unpinned_slow(mut p: Pager, page: PageId, op: SlabOp, payload: [u8]) -> Ticket needs { std.sys.Fs } fails { Error } {
-    tr_maybe_materialize(mut p)?
-    let permit = permit_page(p, page, .Existing)?
-    let w = writable(mut p, move permit)?
-    edit_slab_page(mut p, move w, page, op, payload)?
 }
 
 @overflow(wrap)
@@ -206,10 +203,10 @@ priv fn tr_append_now_in_place(mut p: Pager, mut edge: RightEdge, id: i64, paylo
                 slab_append_leaf_sized(mut p.pool.slabs[sidx], 0, 0, usable, at, gap, count_u64, id, payload, cell_len, nbyte)?
                 commit_private_slot(mut p, sidx, t, stamp)?
             } else {
-                tr_edit_slow(mut p, edge.page, t, .Append(at, gap, count_u64, id), payload)?
+                tr_edit_slow(mut p, edge.page, .Some(t), .Append(at, gap, count_u64, id), payload)?
             }
         } else {
-            tr_edit_unpinned_slow(mut p, edge.page, .Append(at, gap, count_u64, id), payload)?
+            tr_edit_slow(mut p, edge.page, .None, .Append(at, gap, count_u64, id), payload)?
         }
         let hdr = ((count_u64 << 16) | at).to_u32()
         let iv = image.slice_mut(0, ilen)
@@ -763,7 +760,7 @@ priv fn tr_remove_slab_next(mut p: Pager, at: PageId, t: Ticket, n: Node, slot: 
             return commit_private_slot(mut p, sidx, t, stamp)?
         }
     }
-    tr_edit_slow(mut p, at, t, .Remove(n, slot, fp), b"")?
+    tr_edit_slow(mut p, at, .Some(t), .Remove(n, slot, fp), b"")?
 }
 
 /// Apply a `.Fallback` defragmentation edit: full repack directly into `tmp.out.bytes`
@@ -917,7 +914,7 @@ priv fn tr_local_leaf_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, 
                     slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Leaf(rowid), payload)?
                     out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
                 } else {
-                    out_ticket = .Some(tr_edit_slow(mut p, at, t, .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Leaf(rowid)), payload)?)
+                    out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Leaf(rowid)), payload)?)
                 }
                 return true
             }
@@ -976,7 +973,7 @@ priv fn tr_local_index_add_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Tic
                 slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Index, payload)?
                 out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
             } else {
-                out_ticket = .Some(tr_edit_slow(mut p, at, t, .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Index), payload)?)
+                out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Index), payload)?)
             }
             return true
         }
@@ -1046,7 +1043,7 @@ priv fn tr_local_leaf_swap(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, 
             }
             out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
         } else {
-            out_ticket = .Some(tr_edit_slow(mut p, at, t, .Local(n, .Swap(slot), begin, same, fp, .Leaf(rowid)), payload)?)
+            out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .Local(n, .Swap(slot), begin, same, fp, .Leaf(rowid)), payload)?)
         }
         return true
     }

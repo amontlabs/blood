@@ -87,7 +87,7 @@ priv fn empty_versions() -> Versions {
 
 // ---- version records ------------------------------------------------------
 
-@inline
+@inline(always)
 priv fn clear_proven_changed(mut w: Workspace, v: VersionId) {
     if v.raw != 0 && v.raw <= w.limits.hot_versions.to_u64() && v.raw <= w.nodes.len() {
         if w.nodes[v.raw - 1] is .Live(node) && node.proven_changed {

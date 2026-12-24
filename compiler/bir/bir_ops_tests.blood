@@ -341,3 +341,37 @@ test "BufPushWithinCap appends after CpuHas with Sequence family, def/write/read
         _ => false
     }
 }
+
+test "RawSliceFromParts, RawSliceMutFromParts, ReadUnaligned, and WriteUnaligned append at tags 125..=128" {
+    assert WIRE_VERSION == 31
+    let place = BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 2, bounds: .Checked }] }
+    let rsf = BirOp.RawSliceFromParts { dst: 3, elem_ty: 0, place, data: 4, len: 5 }
+    let rsm = BirOp.RawSliceMutFromParts { dst: 3, elem_ty: 1, data: 4, len: 5 }
+    let ru = BirOp.ReadUnaligned { dst: 3, addr: 4 }
+    let wu = BirOp.WriteUnaligned { addr: 4, val: 5 }
+    assert bir_op_tag(rsf) == 125 && bir_op_tag(rsm) == 126 && bir_op_tag(ru) == 127 && bir_op_tag(wu) == 128
+    assert bir_op_family(rsf) is .Gap && bir_op_family(rsm) is .Gap && bir_op_family(ru) is .Gap && bir_op_family(wu) is .Gap
+    assert bir_op_name(rsf) == "RawSliceFromParts" && bir_op_name(rsm) == "RawSliceMutFromParts"
+    assert bir_op_name(ru) == "ReadUnaligned" && bir_op_name(wu) == "WriteUnaligned"
+    let rsf_ids = local_operands(rsf)
+    assert rsf_ids.defs == [3] && rsf_ids.reads == [1, 4, 5] && rsf_ids.writes.len() == 0 && rsf_ids.slots == [0]
+    let rsm_ids = local_operands(rsm)
+    assert rsm_ids.defs == [3] && rsm_ids.reads == [4, 5] && rsm_ids.slots.len() == 0
+    let ru_ids = local_operands(ru)
+    assert ru_ids.defs == [3] && ru_ids.reads == [4] && ru_ids.slots.len() == 0
+    let wu_ids = local_operands(wu)
+    assert wu_ids.defs.len() == 0 && wu_ids.reads == [4, 5] && wu_ids.slots.len() == 0
+    assert op_bounds_ok(rsf, 0, 3) && !op_bounds_ok(BirOp.RawSliceFromParts { dst: 3, elem_ty: 3, place: BirPlace { root: 0, projections: [] }, data: 4, len: 5 }, 0, 3)
+    assert op_bounds_ok(rsm, 0, 3) && !op_bounds_ok(BirOp.RawSliceMutFromParts { dst: 3, elem_ty: 3, data: 4, len: 5 }, 0, 3)
+    let maps = BirIdMap { regs: [10, 11, 12, 13, 14, 15], defs: [], slots: [30], types: [40, 41, 42] }
+    assert match map_ids(rsf, maps) {
+        .RawSliceFromParts { dst, elem_ty, place: mp, data, len } => dst == 13 && elem_ty == 40 && mp.root == 30 && data == 14 && len == 15
+        _ => false
+    }
+    assert match map_ids(rsm, maps) {
+        .RawSliceMutFromParts { dst, elem_ty, data, len } => dst == 13 && elem_ty == 41 && data == 14 && len == 15
+        _ => false
+    }
+    assert map_ids(ru, maps) is .ReadUnaligned { dst: 13, addr: 14 }
+    assert map_ids(wu, maps) is .WriteUnaligned { addr: 14, val: 15 }
+}

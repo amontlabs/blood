@@ -2818,3 +2818,28 @@ test "native backend masks bool ABI lanes to bit 0 without masking Option or wor
         }
     }
 }
+
+test "native raw_slice and unaligned ops lower cleanly on x86_64 and arm64" {
+    let syms: Vec<AsmSymbol> = [AsmSymbol { def: 0, symbol: "raw_unaligned_probe" }]
+    let m = xt_base()
+    let slice_u64 = m.types.len().to_u32(); m.types.push(.Slice { elem: 1 })
+    let t_bool = m.types.len().to_u32(); m.types.push(.Bool)
+    let code: Vec<BirInst> = [
+        xt_const(0, .U64, 0x1000),
+        xt_const(1, .U64, 0),
+        xt_store(0, 0),
+        xt_inst(.RawSliceFromParts { dst: 2, elem_ty: 1, place: jp(0), data: 0, len: 1 }),
+        xt_inst(.RawSliceMutFromParts { dst: 3, elem_ty: 1, data: 0, len: 1 }),
+        xt_inst(.ReadUnaligned { dst: 4, addr: 0 }),
+        xt_inst(.WriteUnaligned { addr: 0, val: 4 }),
+        xt_inst(.ReadUnaligned { dst: 5, addr: 0 }),
+        xt_inst(.ReadUnaligned { dst: 6, addr: 0 }),
+        xt_inst(.WriteUnaligned { addr: 0, val: 6 }),
+    ]
+    let f = xt_fn(0, .None, [], 1, [xt_slot(0, "p", 1, .Local)], [1, 1, slice_u64, slice_u64, 1, t_bool, 0], [xt_res(move code, 4)])
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    for on in [LlvmTarget.X86_64Linux, .Aarch64Linux] {
+        let img = native_image(m, [0], syms, on, .None)?
+        assert img.text.len() > 0
+    }
+}

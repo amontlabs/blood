@@ -609,8 +609,47 @@ fn NativeCode.instruction(mut c: NativeCode, b: NativeBody, op: BirOp) fails { N
         .BufSlice { dst, elem_ty, place, start, end, bounds, .. } =>
             native_buf_slice(mut c, b, dst, elem_ty, place, start, end, bounds)?
         .RtSlicePtr { dst, src } => { c.ld(.Acc, .Fp, b.reg(src)); c.put(b, dst, .Acc)? }
-        .RtSliceFromParts { dst, elem_ty, data, len, .. } => c.from_parts(b, dst, elem_ty, data, len, .None)?
-        .RtBufFromParts { dst, elem_ty, data, len, cap, .. } => c.from_parts(b, dst, elem_ty, data, len, .Some(cap))?
+        .RtSliceFromParts { dst, elem_ty, data, len, .. } => c.from_parts(b, dst, elem_ty, data, len, .TolerantSlice)?
+        .RawSliceFromParts { dst, elem_ty, data, len, .. } | .RawSliceMutFromParts { dst, elem_ty, data, len } =>
+            c.from_parts(b, dst, elem_ty, data, len, .RawSlice)?
+        .ReadUnaligned { dst, addr } => {
+            let ty = b.ty(dst)
+            let l = b.layout(mut c.memo, ty)?
+            c.get(b, .Ptr, addr)?
+            c.zero_flags(.Ptr)
+            c.branch(.Eq, c.trap)
+            if l.size > 0 {
+                if l.size > 0x7fff_ffff_ffff_ffff { fail NativeGap.Extent(l.size) }
+                c.imm(.Tmp, std.u64.MAX - l.size)
+                c.cmp(.Ptr, .Tmp)
+                c.branch(.Hi, c.trap)
+                if b.m.types[ty.to_u64()] is .Bool {
+                    c.read(.Acc, .Ptr, 0, 1)
+                    c.zero_flags(.Acc)
+                    c.set(.Acc, .Ne)
+                    c.put(b, dst, .Acc)?
+                } else {
+                    c.copy_from(b, dst, .Ptr, 0)?
+                }
+            } else if b.m.types[ty.to_u64()] is .Unit {
+                c.imm(.Acc, 0)
+                c.put(b, dst, .Acc)?
+            }
+        }
+        .WriteUnaligned { addr, val } => {
+            let l = b.layout(mut c.memo, b.ty(val))?
+            c.get(b, .Ptr, addr)?
+            c.zero_flags(.Ptr)
+            c.branch(.Eq, c.trap)
+            if l.size > 0 {
+                if l.size > 0x7fff_ffff_ffff_ffff { fail NativeGap.Extent(l.size) }
+                c.imm(.Tmp, std.u64.MAX - l.size)
+                c.cmp(.Ptr, .Tmp)
+                c.branch(.Hi, c.trap)
+                c.copy_to(b, .Ptr, 0, val)?
+            }
+        }
+        .RtBufFromParts { dst, elem_ty, data, len, cap, .. } => c.from_parts(b, dst, elem_ty, data, len, .Buf { cap })?
         .StrEq { dst, lhs, rhs } => c.text_eq(b, dst, lhs, rhs)?
         .StrSlice { dst, src, start, end, bounds } => c.str_slice(b, dst, src, start, end, bounds)?
         .BufStrView { dst, place, from, to, bounds } => c.str_view(b, dst, place, from, to, bounds)?

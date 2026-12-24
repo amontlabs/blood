@@ -4655,6 +4655,20 @@ test "parts, cell, park, utf8 and record ops refuse operands their emitters cann
     assert vt_ops_rule(m, [], [VT_FN, VT_U64], [vt_zero(1, compiler.BirScalar.U64), compiler.BirOp.CellLoad { dst: 0, addr: 1 }]) is Option.Some { value: compiler.VerifyRule.LoadType }
     assert vt_ops_rule(m, [], [VT_U64, VT_U64], [vt_zero(0, compiler.BirScalar.U64), vt_zero(1, compiler.BirScalar.U64), compiler.BirOp.CellStore { addr: 0, val: 1 }]) is Option.None
     assert vt_ops_rule(m, [], [VT_U64, VT_CLOSURE], [vt_zero(0, compiler.BirScalar.U64), make_fn.clone(), compiler.BirOp.CellStore { addr: 0, val: 1 }]) is Option.Some { value: compiler.VerifyRule.StoreType }
+    // `RawSliceFromParts` / `RawSliceMutFromParts` accept storable elements (including `str`) and reject references/mismatches.
+    let s_u64 = compiler.BirSlot { id: 0, name: "pin", ty: VT_U64, kind: .Local, ownership: .Ordinary }
+    let p_u64 = compiler.BirPlace { root: 0, projections: [] }
+    assert vt_ops_rule(m, [s_u64.clone()], [VT_BYTES, VT_U64], [vt_zero(1, .U64), .StorePlace { place: p_u64.clone(), src: 1 }, .RawSliceFromParts { dst: 0, elem_ty: VT_U8, place: p_u64.clone(), data: 1, len: 1 }]) is .None
+    assert vt_ops_rule(m, [s_u64], [VT_BYTES, VT_U64], [vt_zero(1, .U64), .StorePlace { place: p_u64.clone(), src: 1 }, .RawSliceFromParts { dst: 0, elem_ty: VT_U64, place: p_u64, data: 1, len: 1 }]) is .Some(.LoadType)
+    assert vt_ops_rule(m, [], [VT_BYTES, VT_U64], [vt_zero(1, .U64), .RawSliceMutFromParts { dst: 0, elem_ty: VT_U8, data: 1, len: 1 }]) is .None
+    assert vt_ops_rule(m, [], [VT_BYTES, VT_U32], [vt_zero(1, .U32), .RawSliceMutFromParts { dst: 0, elem_ty: VT_U8, data: 1, len: 1 }]) is .Some(.LoadType)
+    assert vt_ops_rule(m, [], [VT_U64, VT_U64], [vt_zero(1, .U64), .ReadUnaligned { dst: 0, addr: 1 }]) is .None
+    assert vt_ops_rule(m, [], [VT_UNIT, VT_U64], [vt_zero(1, .U64), .ReadUnaligned { dst: 0, addr: 1 }]) is .None
+    assert vt_ops_rule(m, [], [VT_STR, VT_U64], [vt_zero(1, .U64), .ReadUnaligned { dst: 0, addr: 1 }]) is .Some(.LoadType)
+    assert vt_ops_rule(m, [], [VT_BUF_U8, VT_U64], [vt_zero(1, .U64), .ReadUnaligned { dst: 0, addr: 1 }]) is .Some(.LoadType)
+    assert vt_ops_rule(m, [], [VT_BYTES, VT_U64], [vt_zero(1, .U64), .ReadUnaligned { dst: 0, addr: 1 }]) is .Some(.LoadType)
+    assert vt_ops_rule(m, [], [VT_U64, VT_U64], [vt_zero(0, .U64), vt_zero(1, .U64), .WriteUnaligned { addr: 0, val: 1 }]) is .None
+    assert vt_ops_rule(m, [], [VT_U64, VT_BUF_U8], [vt_zero(0, .U64), .BufNew { dst: 1, elem_ty: VT_U8 }, .WriteUnaligned { addr: 0, val: 1 }]) is .Some(.StoreType)
     // A wait parks on the `u32` it expects to change; a wake may omit it but not mis-type it.
     assert vt_ops_rule(m, [], [VT_U64], [vt_zero(0, compiler.BirScalar.U64), compiler.BirOp.Park { op: compiler.ParkOp.Wait, addr: 0, expected: Option.None }]) is Option.Some { value: compiler.VerifyRule.LoadType }
     assert vt_ops_rule(m, [], [VT_U64], [vt_zero(0, compiler.BirScalar.U64), compiler.BirOp.Park { op: compiler.ParkOp.WakeOne, addr: 0, expected: Option.None }]) is Option.None

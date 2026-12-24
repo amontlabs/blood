@@ -163,11 +163,11 @@ test "type_lendable: recursive nominals, cycles, generic reuse, and depth limit"
     let r_mc = blood.Sigs.push_instance(mut env, tl_hash(805), tl_sig([n0.clone(), n1.clone()], blood.SigNode.Struct { origin: blood.NominalOrigin { a: 72, b: 5 }, fields: [tl_field("d", 0), tl_field("bad", 1)], ownership: blood.DeclOwnership.Affine }), [])
     let r_md = blood.Sigs.push_instance(mut env, tl_hash(806), tl_sig([n0.clone()], blood.SigNode.Struct { origin: blood.NominalOrigin { a: 72, b: 6 }, fields: [tl_field("c", 0)], ownership: blood.DeclOwnership.Affine }), [Option.Some(r_mc)])
     env.edges[r_mc.to_u64()] = [Option.Some(r_md), Option.Some(r_lin)]
-    // Non-uniform mutual recursion: `NA<T> { b: NB<T> }`, `NB<U> { a: NA<Linear> }`.
+    // Non-uniform mutual recursion: `NA<T> { val: T, b: NB<T> }`, `NB<U> { a: NA<Linear> }`.
     let r_na = blood.Sigs.push_instance(mut env, tl_hash(807), blood.Sig {
         hash: tl_hash(0), generics: gen1.clone(),
-        types: blood.Types { nodes: [blood.TyNode.Param { index: 0 }, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(0)] }] },
-        node: blood.SigNode.Struct { origin: blood.NominalOrigin { a: 72, b: 7 }, fields: [tl_field("b", 1)], ownership: blood.DeclOwnership.Affine },
+        types: blood.Types { nodes: [.Param { index: 0 }, .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(0)] }] },
+        node: .Struct { origin: blood.NominalOrigin { a: 72, b: 7 }, fields: [tl_field("val", 0), tl_field("b", 1)], ownership: .Affine },
     }, [])
     let r_nb = blood.Sigs.push_instance(mut env, tl_hash(808), blood.Sig {
         hash: tl_hash(0), generics: gen1,
@@ -327,9 +327,9 @@ test "type_lendable: parity with sn_unique_placed and root Param rejection" {
     }
     let types = blood.Types { nodes }
     // Parity cases (no root Param in walked containers, or beyond depth 64 / out of range).
-    let same_true: Vec<u64> = [0, 3, 4, 7, 10, 11, s_i32_63, d_i32]
+    let same_true: Vec<u64> = [0, 3, 4, 7, 10, s_i32_63, d_i32]
     let same_false: Vec<u64> = [2, 5, 6, 8, 9, 12, s_i32, s_param, 9999]
-    let root_param_only: Vec<u64> = [1, 13, 14, 15, 16, 17, 18, s_param_63, d_param]
+    let root_param_only: Vec<u64> = [1, 11, 13, 14, 15, 16, 17, 18, s_param_63, d_param]
     for idx in same_true {
         let id: blood.TyId = blood.Ordinal.of(idx)
         assert blood.check.sn_unique_placed(env, types, id) && type_lendable(env, types, id)
@@ -342,4 +342,70 @@ test "type_lendable: parity with sn_unique_placed and root Param rejection" {
         let id: blood.TyId = blood.Ordinal.of(idx)
         assert blood.check.sn_unique_placed(env, types, id) && !type_lendable(env, types, id)
     }
+}
+
+test "root_ty_has_param rejects Param hidden inside phantom Fn, Closure, View, Mut, and Simd" {
+    let u64t = blood.TyNode.Int { signed: false, bits: 64 }
+    let env = blood.Sigs.empty()
+    let r_cfn = blood.Sigs.push_instance(mut env, tl_hash(960), blood.Sig {
+        hash: tl_hash(0), generics: [blood.SigGeneric { bounds: [] }],
+        types: blood.Types { nodes: [u64t.clone()] },
+        node: .Struct { origin: blood.NominalOrigin { a: 75, b: 0 }, fields: [tl_field("addr", 0)], ownership: .Copy },
+    }, [])
+    env.slot = [r_cfn]
+    let types = blood.Types { nodes: [
+        u64t,                                                                                                        // 0: u64
+        .Param { index: 0 },                                                                                         // 1: T
+        .Unit,                                                                                                       // 2: ()
+        .Fn { params: [blood.SigParam { ty: blood.Ordinal.of(1), binder: .View }], ret: blood.Ordinal.of(0) },       // 3: fn(T) -> u64
+        .Fn { params: [], ret: blood.Ordinal.of(1) },                                                                // 4: fn() -> T
+        .Closure { params: [blood.SigParam { ty: blood.Ordinal.of(1), binder: .View }], ret: blood.Ordinal.of(0), forwards_fails: false }, // 5: T -> u64
+        .View { elem: blood.Ordinal.of(1) },                                                                         // 6: view T
+        .Mut { elem: blood.Ordinal.of(1) },                                                                          // 7: mut T
+        .Simd { lane: blood.Ordinal.of(1), width: 4 },                                                               // 8: simd<T, 4>
+        .Fn { params: [], ret: blood.Ordinal.of(2) },                                                                // 9: fn() -> ()
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(3)] },                                 // 10
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(4)] },                                 // 11
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(5)] },                                 // 12
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(6)] },                                 // 13
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(7)] },                                 // 14
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(8)] },                                 // 15
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(9)] },                                 // 16: CFn<fn()>
+    ] }
+    for idx in 10..16 {
+        let id: blood.TyId = blood.Ordinal.of(idx)
+        assert blood.check.sn_unique_placed(env, types, id) && !type_lendable(env, types, id) && !type_storable_elem(env, types, id) && !type_copy_storable(env, types, id)
+    }
+    let concrete: blood.TyId = blood.Ordinal.of(16)
+    assert type_lendable(env, types, concrete) && type_storable_elem(env, types, concrete) && type_copy_storable(env, types, concrete)
+}
+
+test "type_arg_facts keys concrete raw_slice and unaligned ops on CFG temp/arg types and isolates lendable" {
+    let env = blood.Sigs.empty()
+    let types = blood.Types { nodes: [
+        .Int { signed: false, bits: 64 },             // 0: u64
+        .Slice { elem: blood.Ordinal.of(0) },         // 1: [u64]
+        .Str,                                         // 2: str
+        .Slice { elem: blood.Ordinal.of(2) },         // 3: [str]
+        .Slice { elem: blood.Ordinal.of(1) },         // 4: [[u64]]
+        .Unit,                                        // 5: ()
+    ] }
+    let g = Cfg { entry: blood.Ordinal.of(0), types }
+    let t_u64: TempId = blood.push_id(mut g.temps, blood.Ordinal.of(0))
+    let t_su64: TempId = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+    let t_str: TempId = blood.push_id(mut g.temps, blood.Ordinal.of(2))
+    let t_sstr: TempId = blood.push_id(mut g.temps, blood.Ordinal.of(3))
+    let t_ss: TempId = blood.push_id(mut g.temps, blood.Ordinal.of(4))
+    let t_unit: TempId = blood.push_id(mut g.temps, blood.Ordinal.of(5))
+    // RtSliceMutAt marks [u64] (idx 1) in lendable, while RawSliceMutFromParts must reject [[u64]] from storable_elem.
+    let _ = g.ops.append(Op.Intrinsic { dst: t_ss, row: .RtSliceMutAt, args: [Arg.Temp { temp: t_u64 }], type_args: [blood.Ordinal.of(1)] })
+    let _ = g.ops.append(Op.Intrinsic { dst: t_ss, row: .RawSliceMutFromParts, args: [Arg.Temp { temp: t_u64 }, Arg.Temp { temp: t_u64 }], type_args: [] })
+    let _ = g.ops.append(Op.Intrinsic { dst: t_sstr, row: .RawSliceMutFromParts, args: [Arg.Temp { temp: t_u64 }, Arg.Temp { temp: t_u64 }], type_args: [] })
+    let _ = g.ops.append(Op.Intrinsic { dst: t_u64, row: .ReadUnalignedAt, args: [Arg.Temp { temp: t_u64 }], type_args: [] })
+    let _ = g.ops.append(Op.Intrinsic { dst: t_str, row: .ReadUnalignedAt, args: [Arg.Temp { temp: t_u64 }], type_args: [] })
+    let _ = g.ops.append(Op.Intrinsic { dst: t_unit, row: .WriteUnalignedAt, args: [Arg.Temp { temp: t_u64 }, Arg.Temp { temp: t_su64 }], type_args: [] })
+    let _ = g.ops.append(Op.Intrinsic { dst: t_unit, row: .WriteUnalignedAt, args: [Arg.Temp { temp: t_u64 }, Arg.Temp { temp: t_u64 }], type_args: [] })
+    let facts = type_arg_facts(g, env)
+    assert facts.lendable.contains(1) && !facts.storable_elem.contains(1) && facts.storable_elem.contains(2)
+    assert facts.copy_storable.contains(0) && !facts.copy_storable.contains(1) && !facts.copy_storable.contains(2)
 }

@@ -366,7 +366,9 @@ pub fn check_means(c: Case, m: kmeans.Model) -> Option<Failure> {
             let at = q * d + j
             let mean = sums[at].value() / cnt
             let sum_tol = 4.0 * (c.n.to_f64() + 4.0) * std.f64.EPSILON * mags[at] / cnt
-            let tol = sum_tol + 2.0 * eps(c) * mean.abs() + 1e-300
+            // Final f32 narrowing can round a subnormal mean by up to 2^-150.
+            let subnormal = if c.f32 { 0.5 * std.f32.from_bits(1).to_f64() } else { 0.0 }
+            let tol = sum_tol + 2.0 * eps(c) * mean.abs() + subnormal + 1e-300
             if !m.centroids[at].is_finite() || !mean.is_finite() || !tol.is_finite() || !((m.centroids[at] - mean).abs() <= tol) {
                 return broke(c, "centroid $q feature $j is ${m.centroids[at]}, mean $mean")
             }

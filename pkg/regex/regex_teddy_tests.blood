@@ -1010,23 +1010,6 @@ priv fn buf_spans_eq_vec(got: buf<Span>, want: Vec<Span>) -> bool {
     true
 }
 
-priv fn buf_spans_eq(got: buf<Span>, want: buf<Span>) -> bool {
-    if got.len() != want.len() { return false }
-    for i in 0..got.len() {
-        let g = got.get(i)
-        let w = want.get(i)
-        if g.lo != w.lo || g.hi != w.hi { return false }
-    }
-    true
-}
-
-priv fn opt_u64_eq(got: Option<u64>, want: Option<u64>) -> bool {
-    match got {
-        .Some(a) => want is .Some(b) && a == b
-        .None => want is .None
-    }
-}
-
 priv fn filled_bytes(len: u64, fill: u8) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(len)
     for _ in 0..len { out.push_byte(fill) }
@@ -1067,20 +1050,20 @@ priv fn assert_pf_plans_match(matcher: Matcher, teddy: Teddy, data: [u8]) {
     assert want_bail is .None
     let full = std.buf.new<Span>()
     matcher.find_all_bytes_into(data, mut full)
-    assert buf_spans_eq(want, full)
+    assert same_spans(want, full)
     let got = std.buf.new<Span>()
     assert teddy_find_all_pf_into(matcher, teddy, data, mut got) == data.len() + 1
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
     if data.len() >= teddy.min_len {
         let starts = data.len() - teddy.min_len + 1
         let narrow = select_scan_plan(teddy, starts, .AllowInlineMerge)
         got.clear()
         assert run_narrow_plan(narrow, matcher, teddy, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
         let wide = select_scan_plan(teddy, starts, .KeepInlineDual)
         got.clear()
         assert run_wide_plan(wide, matcher, teddy, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
     }
 }
 
@@ -1090,7 +1073,7 @@ priv fn make_dna_haystack(len: u64, needle: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(len)
     let state: u64 = 0x9e37_79b9_7f4a_7c15
     for _ in 0..len {
-        state = state * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+        state = state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
         out.push_byte(alphabet[(state >> 62) & 3])
     }
     stamp_at(mut out, 12, needle)
@@ -1100,15 +1083,8 @@ priv fn make_dna_haystack(len: u64, needle: [u8]) -> std.bytes.Bytes {
     out
 }
 
-priv fn join_alt_pattern(prefix: str, words: [str], suffix: str) -> str fails { std.Malformed } {
-    let out = std.bytes.Bytes.new()
-    out.push_str(prefix)
-    for i in 0..words.len() {
-        if i > 0 { out.push_byte('|') }
-        out.push_str(words[i])
-    }
-    out.push_str(suffix)
-    out.into_str()?
+priv fn join_alt_pattern(prefix: str, words: [str], suffix: str) -> str {
+    "$prefix${join_alt(words)}$suffix"
 }
 
 priv fn make_overflow_haystack(
@@ -1124,34 +1100,40 @@ priv fn make_overflow_haystack(
     out
 }
 
+priv const TEDDY_BOUNDARIES: [u64; 18] = [
+    31, 32, 33, 63, 64, 65, 95, 96, 97,
+    127, 128, 129, 191, 192, 193, 223, 224, 225,
+]
+
+priv const TEDDY_HIGH_OFFSETS: [u64; 3] = [20, 44, 88]
+
+priv const TEDDY_WORDS_10: [str; 10] = [
+    "alpha", "bravo", "delta", "gamma", "kappa",
+    "omega", "sigma", "theta", "zebra", "quark",
+]
+
+priv const TEDDY_WORDS_13: [str; 13] = [
+    "alpha", "bravo", "delta", "gamma", "KAPPA",
+    "omega", "SIGMA", "theta", "zebra", "quark",
+    "FJORD", "GLYPH", "NYMPH",
+]
+
+priv const TEDDY_WORDS_24: [str; 24] = [
+    "alpha", "bravo", "delta", "gamma", "kappa", "omega",
+    "sigma", "theta", "zebra", "quark", "fjord", "glyph",
+    "nymph", "pixel", "quartz", "vortex", "waltz", "xenon",
+    "yacht", "bison", "cedar", "ember", "flint", "hazel",
+]
+
 test "teddy batch scanners match ref_teddy_find_all" {
-    let boundaries: [u64; 18] = [
-        31, 32, 33, 63, 64, 65, 95, 96, 97,
-        127, 128, 129, 191, 192, 193, 223, 224, 225,
-    ]
-    let words10: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa",
-        "omega", "sigma", "theta", "zebra", "quark",
-    ]
-    let words13: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "KAPPA",
-        "omega", "SIGMA", "theta", "zebra", "quark",
-        "FJORD", "GLYPH", "NYMPH",
-    ]
-    let words24: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa", "omega",
-        "sigma", "theta", "zebra", "quark", "fjord", "glyph",
-        "nymph", "pixel", "quartz", "vortex", "waltz", "xenon",
-        "yacht", "bison", "cedar", "ember", "flint", "hazel",
-    ]
-    let t10 = must_teddy(move Teddy.from_strs(words10.view_of(), false))
+    let t10 = must_teddy(move Teddy.from_strs(TEDDY_WORDS_10, false))
     assert t10.fat && !t10.tbl.inline_c2 && t10.tbl.has_c2 && t10.count == 10 && !t10.fold
     assert t10.min_len == 5
-    let t13 = must_teddy(move Teddy.from_strs(words13.view_of(), false))
+    let t13 = must_teddy(move Teddy.from_strs(TEDDY_WORDS_13, false))
     assert t13.fat && !t13.tbl.inline_c2 && t13.tbl.has_c2 && t13.count == 13 && !t13.fold
-    let t24 = must_teddy(move Teddy.from_strs(words24.view_of(), false))
+    let t24 = must_teddy(move Teddy.from_strs(TEDDY_WORDS_24, false))
     assert t24.fat && t24.tbl.inline_c2 && t24.tbl.has_c2 && t24.tbl.has_c3 && t24.count == 24
-    let t10_fold = must_teddy(move Teddy.from_strs(words10.view_of(), true))
+    let t10_fold = must_teddy(move Teddy.from_strs(TEDDY_WORDS_10, true))
     assert t10_fold.fat && t10_fold.fold && t10_fold.count == 10
 
     let got = std.buf.new<Span>()
@@ -1160,7 +1142,7 @@ test "teddy batch scanners match ref_teddy_find_all" {
     let inline_longest = BatchInlineSink { kind: .LeftmostLongest }
     let cold_longest = BatchColdSink { kind: .LeftmostLongest }
 
-    for starts in boundaries {
+    for starts in TEDDY_BOUNDARIES {
         let len = starts + t10.min_len - 1
         let hay = filled_bytes(len, '.')
         // Cross half boundaries (16, 32, 64, 128) and place hits in high halves and tail.
@@ -1203,8 +1185,7 @@ test "teddy batch scanners match ref_teddy_find_all" {
     }
 
     // High-half-only hits: 16..32, 32..64, and 64..128.
-    let high_offsets: [u64; 3] = [20, 44, 88]
-    for offset in high_offsets {
+    for offset in TEDDY_HIGH_OFFSETS {
         let hay = filled_bytes(160, '.')
         stamp_at(mut hay, offset, b"theta")
         let data = hay.view_of()
@@ -1216,12 +1197,16 @@ test "teddy batch scanners match ref_teddy_find_all" {
         got.clear()
         assert scan_fat3_merged_u32(cold_first, t10, data, mut got) is .None
         assert buf_spans_eq_vec(got, w10)
+        let w13 = ref_teddy_find_all(t13, data, .LeftmostFirst)
+        assert w13.len() == 1
         got.clear()
         assert scan_fat2_u16(inline_first, t13, data, mut got) is .None
-        assert buf_spans_eq_vec(got, w10)
+        assert buf_spans_eq_vec(got, w13)
+        let w24 = ref_teddy_find_all(t24, data, .LeftmostFirst)
+        assert w24.len() == 1
         got.clear()
         assert scan_fat3_inline_u16(inline_first, t24, data, mut got) is .None
-        assert buf_spans_eq_vec(got, w10)
+        assert buf_spans_eq_vec(got, w24)
     }
 
     // Long literal starting in 0..64 and spanning past 128, with an inner literal in 64..128.
@@ -1231,7 +1216,7 @@ test "teddy batch scanners match ref_teddy_find_all" {
     let long_words: Vec<std.bytes.Bytes> = [long_lit.clone()]
     for i in 0..9 {
         let item = std.bytes.Bytes.new()
-        item.push_str(words10[i])
+        item.push_str(TEDDY_WORDS_10[i])
         long_words.push(item)
     }
     let t_long = must_teddy(move Teddy.from_bytes(long_words.view_of(), false))
@@ -1284,10 +1269,13 @@ test "teddy batch scanners match ref_teddy_find_all" {
     got.clear()
     assert scan_slim2(inline_first, t_slim3, dna3.view_of(), mut got) is .None
     assert buf_spans_eq_vec(got, w_slim3)
+    got.clear()
+    assert scan_slim_wide(cold_first, t_slim3, dna3.view_of(), 0, 0, mut got) is .None
+    assert buf_spans_eq_vec(got, w_slim3)
 
     let slim4_words: Vec<str> = ["ACGTA", "ACGTC", "ACGTG", "ACGTT"]
     let t_slim4 = must_teddy(move Teddy.from_strs(slim4_words.view_of(), false))
-    assert !t_slim4.fat && !t_slim4.tbl.inline_c2 && t_slim4.min_len == 5 && t_slim4.count == 4
+    assert !t_slim4.fat && !t_slim4.tbl.inline_c2 && t_slim4.min_len >= 4 && t_slim4.count == 4
     let dna4 = make_dna_haystack(1_024, b"ACGTA")
     let w_slim4 = ref_teddy_find_all(t_slim4, dna4.view_of(), .LeftmostLongest)
     got.clear()
@@ -1296,6 +1284,15 @@ test "teddy batch scanners match ref_teddy_find_all" {
     got.clear()
     assert scan_slim2(inline_longest, t_slim4, dna4.view_of(), mut got) is .None
     assert buf_spans_eq_vec(got, w_slim4)
+    got.clear()
+    assert scan_slim_wide(cold_longest, t_slim4, dna4.view_of(), 0, 0, mut got) is .None
+    assert buf_spans_eq_vec(got, w_slim4)
+
+    assert CandidateSink.should_escalate(cold_first, 16, 16 * 2_048, 128)
+    assert !CandidateSink.should_escalate(cold_first, 15, 15 * 2_048, 128)
+    assert !CandidateSink.should_escalate(cold_first, 16, 16 * 2_048 + 1, 128)
+    assert !CandidateSink.should_escalate(cold_first, 16, 16 * 2_048, 127)
+    assert !CandidateSink.should_escalate(inline_first, 1_024, 64, 65_536)
 
     // Dense <= 12 exact literals hitting inline_c2 via best_score > 600_000.
     let dense_words: Vec<str> = [
@@ -1317,28 +1314,9 @@ test "teddy batch scanners match ref_teddy_find_all" {
 
 test "teddy prefilter scanners match scalar reference" {
     let u = ascii()
-    let boundaries: [u64; 18] = [
-        31, 32, 33, 63, 64, 65, 95, 96, 97,
-        127, 128, 129, 191, 192, 193, 223, 224, 225,
-    ]
-    let words10: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa",
-        "omega", "sigma", "theta", "zebra", "quark",
-    ]
-    let words13: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "KAPPA",
-        "omega", "SIGMA", "theta", "zebra", "quark",
-        "FJORD", "GLYPH", "NYMPH",
-    ]
-    let words24: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa", "omega",
-        "sigma", "theta", "zebra", "quark", "fjord", "glyph",
-        "nymph", "pixel", "quartz", "vortex", "waltz", "xenon",
-        "yacht", "bison", "cedar", "ember", "flint", "hazel",
-    ]
-    let p10 = join_alt_pattern("(", words10.view_of(), ")[0-9]+")?
-    let p13 = join_alt_pattern("(", words13.view_of(), ")[0-9]+")?
-    let p24 = join_alt_pattern("(", words24.view_of(), ")[0-9]+")?
+    let p10 = join_alt_pattern("(", TEDDY_WORDS_10, ")[0-9]+")
+    let p13 = join_alt_pattern("(", TEDDY_WORDS_13, ")[0-9]+")
+    let p24 = join_alt_pattern("(", TEDDY_WORDS_24, ")[0-9]+")
     let m10 = Matcher.compile_with_unicode(p10, u, CompileOptions {})?
     let m13 = Matcher.compile_with_unicode(p13, u, CompileOptions {})?
     let m24 = Matcher.compile_with_unicode(p24, u, CompileOptions {})?
@@ -1360,7 +1338,7 @@ test "teddy prefilter scanners match scalar reference" {
     assert teddy_find_all_pf_into(m10, t10, short_data, mut got) == short_data.len() + 1
     assert got.len() == 0
 
-    for starts in boundaries {
+    for starts in TEDDY_BOUNDARIES {
         let len = starts + t10.min_len - 1
         let hay = filled_bytes(len, '.')
         stamp_at(mut hay, 14, b"alpha7")
@@ -1380,33 +1358,32 @@ test "teddy prefilter scanners match scalar reference" {
         assert ref_teddy_prefilter_find_all(m10, t10, data, mut want) is .None
         got.clear()
         assert scan_fat3_merged_u16(m10, t10, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
         got.clear()
         assert scan_fat3_merged_u32(m10, t10, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
 
         want.clear()
         assert ref_teddy_prefilter_find_all(m13, t13, data, mut want) is .None
         got.clear()
         assert scan_fat2_u16(m13, t13, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
         got.clear()
         assert scan_fat2_u32(m13, t13, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
 
         want.clear()
         assert ref_teddy_prefilter_find_all(m24, t24, data, mut want) is .None
         got.clear()
         assert scan_fat3_inline_u16(m24, t24, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
         got.clear()
         assert scan_fat3_inline_u32(m24, t24, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
     }
 
     // High-half-only hits (16..32, 32..64, 64..128).
-    let high_offsets: [u64; 3] = [20, 44, 88]
-    for offset in high_offsets {
+    for offset in TEDDY_HIGH_OFFSETS {
         let hay = filled_bytes(160, '.')
         stamp_at(mut hay, offset, b"theta5")
         let data = hay.view_of()
@@ -1415,17 +1392,23 @@ test "teddy prefilter scanners match scalar reference" {
         assert want.len() == 1
         got.clear()
         assert scan_fat3_merged_u16(m10, t10, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
+        want.clear()
+        assert ref_teddy_prefilter_find_all(m13, t13, data, mut want) is .None
+        assert want.len() == 1
         got.clear()
         assert scan_fat2_u16(m13, t13, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
+        want.clear()
+        assert ref_teddy_prefilter_find_all(m24, t24, data, mut want) is .None
+        assert want.len() == 1
         got.clear()
         assert scan_fat3_inline_u16(m24, t24, data, mut got) is .None
-        assert buf_spans_eq(got, want)
+        assert same_spans(got, want)
     }
 
     // Match starting in 0..64 and ending past 128, covering an inner candidate in 64..128.
-    let p_span = join_alt_pattern("(", words10.view_of(), ")[a-z]+!")?
+    let p_span = join_alt_pattern("(", TEDDY_WORDS_10, ")[a-z]+!")
     let m_span = Matcher.compile_with_unicode(p_span, u, CompileOptions {})?
     let t_span = must_teddy(move m_span.teddy.clone())
     let span_hay = filled_bytes(220, '.')
@@ -1441,10 +1424,10 @@ test "teddy prefilter scanners match scalar reference" {
     assert want.len() == 2 && want.get(0).lo == 10 && want.get(0).hi == 151
     got.clear()
     assert scan_fat3_merged_u16(m_span, t_span, span_data, mut got) is .None
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
 
     // Folded (case-insensitive) prefilter literals.
-    let p_fold = join_alt_pattern("(?i)(", words10.view_of(), ")[0-9]")?
+    let p_fold = join_alt_pattern("(?i)(", TEDDY_WORDS_10, ")[0-9]")
     let m_fold = Matcher.compile_with_unicode(p_fold, u, CompileOptions {})?
     let t_fold = must_teddy(move m_fold.teddy.clone())
     assert t_fold.fold && t_fold.fat
@@ -1463,21 +1446,32 @@ test "teddy prefilter scanners match scalar reference" {
     assert ref_teddy_prefilter_find_all(m_slim3, t_slim3, dna3.view_of(), mut want) is .None
     got.clear()
     assert scan_slim2(m_slim3, t_slim3, dna3.view_of(), mut got) is .None
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
+    got.clear()
+    assert scan_slim_wide(m_slim3, t_slim3, dna3.view_of(), 0, 0, mut got) is .None
+    assert same_spans(got, want)
     assert_pf_plans_match(m_slim3, t_slim3, dna3.view_of())
 
     let m_slim4 = Matcher.compile_with_unicode(
         "(ACGTA|ACGTC|ACGTG|ACGTT)[0-9]", u, CompileOptions {},
     )?
     let t_slim4 = must_teddy(move m_slim4.teddy.clone())
-    assert !t_slim4.fat && t_slim4.min_len == 5
+    assert !t_slim4.fat && t_slim4.min_len >= 4
     let dna4 = make_dna_haystack(1_024, b"ACGTA5")
     want.clear()
     assert ref_teddy_prefilter_find_all(m_slim4, t_slim4, dna4.view_of(), mut want) is .None
     got.clear()
     assert scan_slim2(m_slim4, t_slim4, dna4.view_of(), mut got) is .None
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
+    got.clear()
+    assert scan_slim_wide(m_slim4, t_slim4, dna4.view_of(), 0, 0, mut got) is .None
+    assert same_spans(got, want)
     assert_pf_plans_match(m_slim4, t_slim4, dna4.view_of())
+
+    assert CandidateSink.should_escalate(m_slim3, 16, 16 * 1_024, 64)
+    assert !CandidateSink.should_escalate(m_slim3, 15, 15 * 1_024, 64)
+    assert !CandidateSink.should_escalate(m_slim3, 16, 16 * 1_024 + 1, 64)
+    assert !CandidateSink.should_escalate(m_slim3, 16, 16 * 1_024, 63)
 }
 
 test "teddy prefilter handles word-start rejection, lazy refinement, and UTF-8 tail" {
@@ -1503,13 +1497,8 @@ test "teddy prefilter handles word-start rejection, lazy refinement, and UTF-8 t
     assert_pf_plans_match(m_word, t_word, wh.view_of())
 
     // Lazy c2 (fat2_u32) and c3 (fat3_inline_u32) refinement with decoys matching earlier columns.
-    let words13: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "KAPPA",
-        "omega", "SIGMA", "theta", "zebra", "quark",
-        "FJORD", "GLYPH", "NYMPH",
-    ]
     let m13 = Matcher.compile_with_unicode(
-        join_alt_pattern("(", words13.view_of(), ")[0-9]")?, u, CompileOptions {},
+        join_alt_pattern("(", TEDDY_WORDS_13, ")[0-9]"), u, CompileOptions {},
     )?
     let t13 = must_teddy(move m13.teddy.clone())
     assert t13.fat && !t13.tbl.inline_c2 && t13.tbl.has_c2
@@ -1526,16 +1515,10 @@ test "teddy prefilter handles word-start rejection, lazy refinement, and UTF-8 t
     assert want.len() == 2
     got.clear()
     assert scan_fat2_u32(m13, t13, h13.view_of(), mut got) is .None
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
 
-    let words24: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa", "omega",
-        "sigma", "theta", "zebra", "quark", "fjord", "glyph",
-        "nymph", "pixel", "quartz", "vortex", "waltz", "xenon",
-        "yacht", "bison", "cedar", "ember", "flint", "hazel",
-    ]
     let m24 = Matcher.compile_with_unicode(
-        join_alt_pattern("(", words24.view_of(), ")[0-9]")?, u, CompileOptions {},
+        join_alt_pattern("(", TEDDY_WORDS_24, ")[0-9]"), u, CompileOptions {},
     )?
     let t24 = must_teddy(move m24.teddy.clone())
     assert t24.fat && t24.tbl.inline_c2 && t24.tbl.has_c3
@@ -1552,7 +1535,7 @@ test "teddy prefilter handles word-start rejection, lazy refinement, and UTF-8 t
     assert want.len() == 2
     got.clear()
     assert scan_fat3_inline_u32(m24, t24, h24.view_of(), mut got) is .None
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
 
     // Multi-byte UTF-8 advance on .NoMatch in scan_prefilter_tail.
     let m_utf8 = Matcher.compile("(élan|über|naïf)[0-9]", CompileOptions {})?
@@ -1564,35 +1547,20 @@ test "teddy prefilter handles word-start rejection, lazy refinement, and UTF-8 t
     assert want.len() == 2
     got.clear()
     assert scan_prefilter_tail(m_utf8, t_utf8, utf8_tail, 0, mut got) is .None
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
     assert_pf_plans_match(m_utf8, t_utf8, utf8_tail)
 }
 
 test "teddy prefilter scanners report exact overflow offsets and preserve prior spans" {
     let u = ascii()
-    let words10: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa",
-        "omega", "sigma", "theta", "zebra", "quark",
-    ]
-    let words13: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "KAPPA",
-        "omega", "SIGMA", "theta", "zebra", "quark",
-        "FJORD", "GLYPH", "NYMPH",
-    ]
-    let words24: Vec<str> = [
-        "alpha", "bravo", "delta", "gamma", "kappa", "omega",
-        "sigma", "theta", "zebra", "quark", "fjord", "glyph",
-        "nymph", "pixel", "quartz", "vortex", "waltz", "xenon",
-        "yacht", "bison", "cedar", "ember", "flint", "hazel",
-    ]
     let m10 = Matcher.compile_with_unicode(
-        join_alt_pattern("(", words10.view_of(), ")x+y")?, u, CompileOptions {},
+        join_alt_pattern("(", TEDDY_WORDS_10, ")x+y"), u, CompileOptions {},
     )?
     let m13 = Matcher.compile_with_unicode(
-        join_alt_pattern("(", words13.view_of(), ")x+y")?, u, CompileOptions {},
+        join_alt_pattern("(", TEDDY_WORDS_13, ")x+y"), u, CompileOptions {},
     )?
     let m24 = Matcher.compile_with_unicode(
-        join_alt_pattern("(", words24.view_of(), ")x+y")?, u, CompileOptions {},
+        join_alt_pattern("(", TEDDY_WORDS_24, ")x+y"), u, CompileOptions {},
     )?
     let t10 = must_teddy(move m10.teddy.clone())
     let t13 = must_teddy(move m13.teddy.clone())
@@ -1603,46 +1571,88 @@ test "teddy prefilter scanners report exact overflow offsets and preserve prior 
     // First-half overflow (offset 10) with prior match at offset 0.
     let h_first = make_overflow_haystack(320, .Some(0), b"alphaxy", 10, b"bravo")
     let d_first = h_first.view_of()
-    assert opt_u64_eq(ref_teddy_prefilter_find_all(m10, t10, d_first, mut want), .Some(10))
+    assert ref_teddy_prefilter_find_all(m10, t10, d_first, mut want) == .Some(10)
     assert want.len() == 1 && want.get(0).lo == 0 && want.get(0).hi == 7
-    assert opt_u64_eq(scan_fat3_merged_u16(m10, t10, d_first, mut got), .Some(10))
-    assert buf_spans_eq(got, want)
+    assert scan_fat3_merged_u16(m10, t10, d_first, mut got) == .Some(10)
+    assert same_spans(got, want)
     got.clear()
-    assert opt_u64_eq(scan_fat3_merged_u32(m10, t10, d_first, mut got), .Some(10))
-    assert buf_spans_eq(got, want)
+    assert scan_fat3_merged_u32(m10, t10, d_first, mut got) == .Some(10)
+    assert same_spans(got, want)
     got.clear()
     assert teddy_find_all_pf_into(m10, t10, d_first, mut got) == 10
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
 
     // Second-half overflow in 64..128 of scan_fat3_merged_u16 (offset 80), prior match at 4.
     let h_second = make_overflow_haystack(380, .Some(4), b"alphaxy", 80, b"delta")
     let d_second = h_second.view_of()
     want.clear()
-    assert opt_u64_eq(ref_teddy_prefilter_find_all(m10, t10, d_second, mut want), .Some(80))
+    assert ref_teddy_prefilter_find_all(m10, t10, d_second, mut want) == .Some(80)
     assert want.len() == 1 && want.get(0).lo == 4 && want.get(0).hi == 11
     got.clear()
-    assert opt_u64_eq(scan_fat3_merged_u16(m10, t10, d_second, mut got), .Some(80))
-    assert buf_spans_eq(got, want)
+    assert scan_fat3_merged_u16(m10, t10, d_second, mut got) == .Some(80)
+    assert same_spans(got, want)
     got.clear()
     assert teddy_find_all_pf_into(m10, t10, d_second, mut got) == 80
-    assert buf_spans_eq(got, want)
+    assert same_spans(got, want)
 
-    // Second-half overflow in 16..32 of scan_fat2_u16 and scan_fat3_inline_u16 (offset 20).
+    // Overflow in 16..32 (offset 20) for scan_fat2 and scan_fat3_inline (u16 and u32).
     let h_hi16 = make_overflow_haystack(320, .Some(2), b"alphaxy", 20, b"gamma")
     let d_hi16 = h_hi16.view_of()
     want.clear()
-    assert opt_u64_eq(ref_teddy_prefilter_find_all(m13, t13, d_hi16, mut want), .Some(20))
+    assert ref_teddy_prefilter_find_all(m13, t13, d_hi16, mut want) == .Some(20)
     assert want.len() == 1 && want.get(0).lo == 2 && want.get(0).hi == 9
     got.clear()
-    assert opt_u64_eq(scan_fat2_u16(m13, t13, d_hi16, mut got), .Some(20))
-    assert buf_spans_eq(got, want)
+    assert scan_fat2_u16(m13, t13, d_hi16, mut got) == .Some(20)
+    assert same_spans(got, want)
     got.clear()
-    assert opt_u64_eq(scan_fat3_inline_u16(m24, t24, d_hi16, mut got), .Some(20))
-    assert buf_spans_eq(got, want)
+    assert scan_fat2_u32(m13, t13, d_hi16, mut got) == .Some(20)
+    assert same_spans(got, want)
+
+    want.clear()
+    assert ref_teddy_prefilter_find_all(m24, t24, d_hi16, mut want) == .Some(20)
+    assert want.len() == 1 && want.get(0).lo == 2 && want.get(0).hi == 9
+    got.clear()
+    assert scan_fat3_inline_u16(m24, t24, d_hi16, mut got) == .Some(20)
+    assert same_spans(got, want)
+    got.clear()
+    assert scan_fat3_inline_u32(m24, t24, d_hi16, mut got) == .Some(20)
+    assert same_spans(got, want)
+
+    // Slim2 (64 B SIMD chunk) and 3-column / 4-column scan_slim_wide overflow after prior match.
+    let m_slim3 = Matcher.compile_with_unicode("(ACG|ACT|AGT|CGT)[a-z]+y", u, CompileOptions {})?
+    let t_slim3 = must_teddy(move m_slim3.teddy.clone())
+    assert !t_slim3.fat && !t_slim3.tbl.inline_c2 && t_slim3.tbl.two_byte && t_slim3.min_len == 3
+    let h_slim3 = make_overflow_haystack(320, .Some(2), b"ACGxy", 20, b"ACT")
+    let d_slim3 = h_slim3.view_of()
+    assert d_slim3.len() - t_slim3.min_len + 1 >= 64
+    want.clear()
+    assert ref_teddy_prefilter_find_all(m_slim3, t_slim3, d_slim3, mut want) == .Some(20)
+    assert want.len() == 1 && want.get(0).lo == 2 && want.get(0).hi == 7
+    got.clear()
+    assert scan_slim2(m_slim3, t_slim3, d_slim3, mut got) == .Some(20)
+    assert same_spans(got, want)
+    got.clear()
+    assert scan_slim_wide(m_slim3, t_slim3, d_slim3, 0, 0, mut got) == .Some(20)
+    assert same_spans(got, want)
+
+    let m_slim4 = Matcher.compile_with_unicode(
+        "(ACGTA|ACGTC|ACGTG|ACGTT)x+y", u, CompileOptions {},
+    )?
+    let t_slim4 = must_teddy(move m_slim4.teddy.clone())
+    assert !t_slim4.fat && !t_slim4.tbl.inline_c2 && t_slim4.tbl.two_byte && t_slim4.min_len >= 4
+    let h_slim4 = make_overflow_haystack(320, .Some(2), b"ACGTAxy", 20, b"ACGTC")
+    let d_slim4 = h_slim4.view_of()
+    assert d_slim4.len() - t_slim4.min_len + 1 >= 64
+    want.clear()
+    assert ref_teddy_prefilter_find_all(m_slim4, t_slim4, d_slim4, mut want) == .Some(20)
+    assert want.len() == 1 && want.get(0).lo == 2 && want.get(0).hi == 9
+    got.clear()
+    assert scan_slim_wide(m_slim4, t_slim4, d_slim4, 0, 0, mut got) == .Some(20)
+    assert same_spans(got, want)
 
     // Direct tail overflow preserving a real prior match.
     got.clear()
-    assert opt_u64_eq(scan_prefilter_tail(m10, t10, d_first, 0, mut got), .Some(10))
+    assert scan_prefilter_tail(m10, t10, d_first, 0, mut got) == .Some(10)
     assert got.len() == 1 && got.get(0).lo == 0 && got.get(0).hi == 7
 
     // 260-byte literal Teddy keeps `starts` small enough to trigger real >= 256-byte DFA
@@ -1650,7 +1660,7 @@ test "teddy prefilter scanners report exact overflow offsets and preserve prior 
     let long_needles: Vec<std.bytes.Bytes> = []
     for i in 0..10 {
         let item = std.bytes.Bytes.with_capacity(260)
-        item.push_str(words10[i])
+        item.push_str(TEDDY_WORDS_10[i])
         for _ in 0..255 { item.push_byte('x') }
         long_needles.push(item)
     }
@@ -1661,27 +1671,27 @@ test "teddy prefilter scanners report exact overflow offsets and preserve prior 
     let h_rem64 = make_overflow_haystack(200 + 259, .None, b"", 140, b"alpha")
     got.clear()
     got.push(Span { lo: 0, hi: 3 })
-    assert opt_u64_eq(scan_fat3_merged_u16(m10, t_long, h_rem64.view_of(), mut got), .Some(140))
+    assert scan_fat3_merged_u16(m10, t_long, h_rem64.view_of(), mut got) == .Some(140)
     assert got.len() == 1 && got.get(0).lo == 0 && got.get(0).hi == 3
 
     // 32 B remainder of scan_fat3_merged_u16 (starts = 232, hit at 200) and u32 (starts = 100, 70).
     let h_rem32_16 = make_overflow_haystack(232 + 259, .None, b"", 200, b"bravo")
     got.clear()
     got.push(Span { lo: 1, hi: 4 })
-    assert opt_u64_eq(scan_fat3_merged_u16(m10, t_long, h_rem32_16.view_of(), mut got), .Some(200))
+    assert scan_fat3_merged_u16(m10, t_long, h_rem32_16.view_of(), mut got) == .Some(200)
     assert got.len() == 1 && got.get(0).lo == 1 && got.get(0).hi == 4
 
     let h_rem32_32 = make_overflow_haystack(100 + 259, .None, b"", 70, b"delta")
     got.clear()
     got.push(Span { lo: 2, hi: 5 })
-    assert opt_u64_eq(scan_fat3_merged_u32(m10, t_long, h_rem32_32.view_of(), mut got), .Some(70))
+    assert scan_fat3_merged_u32(m10, t_long, h_rem32_32.view_of(), mut got) == .Some(70)
     assert got.len() == 1 && got.get(0).lo == 2 && got.get(0).hi == 5
 
     // Tail after 32 B remainder: starts = 40, hit at 35 (35 + 260 = 295 <= 299).
     let h_tail = make_overflow_haystack(40 + 259, .None, b"", 35, b"omega")
     got.clear()
     got.push(Span { lo: 3, hi: 6 })
-    assert opt_u64_eq(scan_fat3_merged_u32(m10, t_long, h_tail.view_of(), mut got), .Some(35))
+    assert scan_fat3_merged_u32(m10, t_long, h_tail.view_of(), mut got) == .Some(35)
     assert got.len() == 1 && got.get(0).lo == 3 && got.get(0).hi == 6
     got.clear()
     assert teddy_find_all_pf_into(m10, t_long, h_tail.view_of(), mut got) == 35

@@ -4,8 +4,9 @@
 /// Fused `Matcher` prefilter `find_all` verification for `pkg/regex/teddy.blood`.
 ///
 /// Implements the private `CandidateSink` trait directly for `Matcher` (borrowed in place, zero
-/// clone, since Blood structs cannot hold borrowed references to owned structs) so every SIMD scan
-/// loop is shared with `batch.blood`.
+/// clone, since Blood structs cannot hold borrowed references to owned structs) so every batch and
+/// fused-prefilter SIMD scan loop is shared with `batch.blood` (single-match SIMD loops remain in
+/// `teddy/scan.blood`).
 namespace regex
 
 priv impl CandidateSink for Matcher {
@@ -120,7 +121,8 @@ priv fn teddy_find_all_pf_into(m: Matcher, t: Teddy, data: [u8], mut out: buf<Sp
         return 0
     }
     let starts = data.len() - t.min_len + 1
-    // Branch directly on `std.os.target()` so `prune_target_blocks` drops the unused width.
+    // Branch directly on `std.os.target()` so `prune_target_blocks` drops the unused `FatTeddy`
+    // width (macOS selects `u8x16`; non-macOS selects `u8x32`).
     let bail = if std.os.target() is .MacOs {
         run_narrow_scan(m, t, data, starts, mut out)
     } else {

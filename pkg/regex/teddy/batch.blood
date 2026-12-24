@@ -3,9 +3,10 @@
 // Test: pkg/regex/regex_teddy_tests.blood#teddy batch scanners match ref_teddy_find_all
 /// Batch `find_all` SIMD scanning for `pkg/regex/teddy.blood`.
 ///
-/// Every SIMD scan loop lives here once and is statically monomorphized over `CandidateSink` for
-/// full-match batch scanning (cold drain on x86-64, inline drain on ARM64) and fused `Matcher`
-/// prefilter scanning in `prefilter.blood`, with zero indirect calls.
+/// Every batch and fused-prefilter SIMD scan loop lives here once (single-match SIMD loops remain
+/// in `teddy/scan.blood`) and is statically monomorphized over `CandidateSink` for full-match
+/// batch scanning (cold drain on non-macOS, inline drain on macOS) and fused `Matcher` prefilter
+/// scanning in `prefilter.blood`, with zero indirect calls.
 namespace regex
 
 /// Borrowed views of `Teddy`'s flat literal slab and first-byte CSR verification arrays.
@@ -45,13 +46,14 @@ priv trait CandidateSink {
     fn should_escalate(sink: Self, false_positives: u64, next_at: u64, remaining: u64) -> bool
 }
 
-/// Full-match batch sink using an out-of-line `@cold` drain so caller-saved x86-64 YMM lookup
-/// tables remain in hardware registers across non-matching chunks.
+/// Full-match batch sink used on non-macOS targets, using an out-of-line `@cold` drain so
+/// caller-saved YMM lookup tables stay in hardware registers across non-matching chunks on x86-64.
 @derive(Copy)
 priv struct BatchColdSink { priv kind: MatchKind }
 
-/// Full-match batch sink keeping candidate verification inline for ARM64/NEON, where 32 128-bit
-/// vector registers avoid caller-saved YMM reloads on frequent-hit haystacks.
+/// Full-match batch sink used on macOS (and the `u8x16` arms of `teddy_find_all_spans_into_pure`),
+/// keeping candidate verification inline where 32 128-bit NEON registers avoid caller-saved YMM
+/// reloads on frequent-hit haystacks.
 @derive(Copy)
 priv struct BatchInlineSink { priv kind: MatchKind }
 
@@ -98,8 +100,8 @@ priv impl CandidateSink for BatchInlineSink {
         .None
     }
 
-    // ARM64/macOS stays on 2-column SlimTeddy with inline drain rather than escalating into the
-    // wider 32-byte-vector continuation, which doubles 128-bit NEON register pressure.
+    // macOS stays on 2-column SlimTeddy with inline drain rather than escalating into the wider
+    // 32-byte-vector continuation, which doubles 128-bit NEON register pressure.
     @inline(always)
     fn should_escalate(_sink: Self, _false_positives: u64, _next_at: u64, _remaining: u64) -> bool {
         false
@@ -165,8 +167,9 @@ priv fn drain_batch_inline(
     next_min
 }
 
-/// Out-of-line cold drain for x86-64: accepts caller-hoisted `literals` so SIMD loops keep their
-/// caller-saved YMM lookup tables pinned across non-matching chunks without re-slicing `teddy`.
+/// Out-of-line cold drain for non-macOS targets: accepts caller-hoisted `literals` so SIMD loops
+/// keep caller-saved YMM lookup tables pinned across non-matching chunks on x86-64 without
+/// re-slicing `teddy`.
 @cold
 @overflow(wrap)
 priv fn drain_batch_cold(
@@ -1064,9 +1067,9 @@ priv fn scan_fat3_inline_u16<S: CandidateSink>(
 /// Whether `inline_c2` sets with `<= 12` exact literals may widen into merged 3-column banks.
 @derive(Copy)
 priv enum MergePolicy {
-    /// Merge `inline_c2` banks when eligible (ARM64/macOS `u8x16` path).
+    /// Merge `inline_c2` banks when eligible (macOS `u8x16` path).
     AllowInlineMerge,
-    /// Keep `inline_c2` dual-bank (x86-64 `u8x32` and `TestTier.Pure` paths).
+    /// Keep `inline_c2` dual-bank (non-macOS `u8x32` and `TestTier.Pure` paths).
     KeepInlineDual,
 }
 
@@ -1090,10 +1093,11 @@ priv fn select_scan_plan(teddy: Teddy, starts: u64, policy: MergePolicy) -> Scan
     if can_merge { .Fat3Merged } else { .Fat2 }
 }
 
-/// Dispatches `plan` onto the 128-bit `u8x16` fat scanners. Host-aware entry points select either
-/// `run_narrow_plan` or `run_wide_plan` so each target only executes one vector width, while
-/// `teddy_find_all_spans_into_pure` deliberately mixes `u8x16` (`Fat2`, `Fat3Merged`) and `u8x32`
-/// (`Slim2`, `Fat3Inline`).
+/// Dispatches `plan` onto the 128-bit `u8x16` `FatTeddy` scanners (narrow `.Slim2` still calls the
+/// `u8x32` `scan_slim2`). Host-aware entry points select one `FatTeddy` vector width via
+/// `std.os.target() is .MacOs` (`u8x16` on macOS, `u8x32` on non-macOS, including Linux ARM64),
+/// while `teddy_find_all_spans_into_pure` deliberately mixes `u8x16` (`Fat2`, `Fat3Merged`) and
+/// `u8x32` (`Slim2`, `Fat3Inline`).
 @inline(always)
 priv fn run_narrow_plan<S: CandidateSink>(
     plan: ScanPlan, sink: S, teddy: Teddy, data: [u8], mut out: buf<Span>,
@@ -1141,7 +1145,8 @@ priv fn teddy_find_all_spans_into(t: Teddy, data: [u8], longest: bool, mut out: 
     if data.len() < t.min_len { return }
     let kind = if longest { MatchKind.LeftmostLongest } else { MatchKind.LeftmostFirst }
     let starts = data.len() - t.min_len + 1
-    // Branch directly on `std.os.target()` so `prune_target_blocks` drops the unused width.
+    // Branch directly on `std.os.target()` so `prune_target_blocks` drops the unused `FatTeddy`
+    // width (macOS selects `u8x16`; non-macOS selects `u8x32`).
     let _ = if std.os.target() is .MacOs {
         run_narrow_scan(BatchInlineSink { kind }, t, data, starts, mut out)
     } else {
@@ -1155,7 +1160,7 @@ priv fn teddy_find_all_spans_into_pure(t: Teddy, data: [u8], longest: bool, mut 
     let kind = if longest { MatchKind.LeftmostLongest } else { MatchKind.LeftmostFirst }
     let plan = select_scan_plan(t, data.len() - t.min_len + 1, .KeepInlineDual)
     let _ = match plan {
-        // Call the two u8x16 scanners directly so unused narrow arms are not emitted on Linux.
+        // Call the two u8x16 scanners directly so unused narrow arms are not emitted on non-macOS.
         .Fat2 => scan_fat2_u16(BatchInlineSink { kind }, t, data, mut out)
         .Fat3Merged => scan_fat3_merged_u16(BatchInlineSink { kind }, t, data, mut out)
         .Slim2 | .Fat3Inline | .Tail => {

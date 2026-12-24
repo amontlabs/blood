@@ -1567,6 +1567,72 @@ test "Runner diff_window_props set_theme and multi-window poll_and_begin_route" 
     }
 }
 
+/// A list of 500 rows of 28 pt whose `draw` realizes the ones its window shows.
+priv fn list_app_draw(s: TThemeApp, mut v: ui.View<TMsg>) {
+    let _ = s
+    let heights: Vec<i64> = [ui.engine.units(28.0) for _r in 0..500]
+    let heads: Vec<bool> = [false for _r in 0..500]
+    let at = ui.VList.from(500u64, 0u64, heights, heads, v.vp().h, 28.0).shown()
+    v.list("rows", ui.Box { h: .Fill }, at, |mut v| {
+        for r in at.first..at.end { v.row_ix(r, ui.Box { h: .Fixed { pt: 28.0 } }, |mut _v| {}) }
+    })
+}
+
+test "Runner rebuilds a virtual list once after a live resize, with one window or several" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let app = TThemeApp {}
+        for windows in [1u64, 2u64] {
+            let r = ui.app.Runner.open_headless<TWin, TMsg>()
+            r.set_quit_policy(.Explicit)
+            r.set_idle_wait_ms(0u64)
+            for i in 0u64..windows {
+                let sh = ui.Window.open(400.0, 300.0, "list", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+                assert sh.is_open()
+                let seq = r.next_win_seq
+                r.next_win_seq += 1u64
+                r.live.push(ui.app.WindowSlot<TWin, TMsg> {
+                    id: if i == 0u64 { .Main } else { .Aux }
+                    seq
+                    sh: move sh
+                    session: ui.Session.open_in<TMsg>(seq, 64u64, 400.0, 300.0)
+                    spec: ui.app.WindowSpec.standard(400.0, 300.0)
+                    pending_reveal: false
+                    host_vis: .Visible
+                    opened_this_turn: false
+                })
+                let _ = r.live[i].session.scene.step_with(app, mut r.live[i].sh, ui.OutlineText {}, list_app_draw)
+                r.live[i].session.dirty = false
+            }
+            let last = windows - 1u64
+            let opened = r.live[last].session.scene.slab.v.decl.len()
+            assert r.live[last].sh.post_event(ui.engine.EV_RESIZE, 0u32, 400 * 16, 900 * 16)
+            assert r.poll_and_begin_route() is .Done
+            // The live relayout took the event, so no `Input.Resize` reached the scene.
+            assert r.ev_n == 0u64 && r.live[last].session.scene.slab.v.vh == 900.0
+
+            let drawn: Option<u64> = match r.begin_step() {
+                .Draw { slot } => .Some(slot)
+                _ => .None
+            }
+            assert drawn == .Some(last)
+            list_app_draw(app, mut r.live[last].session.scene.draft)
+            assert r.after_step_draw() is .Done
+            let rows = r.live[last].session.scene.slab.v.decl.len()
+            let bottom = r.live[last].session.scene.slab.laid.target[rows - 1u64]
+            assert rows > opened && bottom.y + bottom.h >= 900.0
+
+            assert r.poll_and_begin_route() is .Done
+            assert r.begin_step() is .Done
+
+            // A programmatic resize, which posts no event, realizes its rows the same way.
+            apply_scene_viewport(mut r.live[last].session, 400.0, 600.0)
+            assert r.live[last].session.scene.pending == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+            r.close()
+        }
+    }
+}
+
 test "Shell on_close, on_quit, and windowless Cmds dispatch" {
     provide { ui.WindowHost } {
         // 1. on_close keeps the window open and delivers its message on that slot.

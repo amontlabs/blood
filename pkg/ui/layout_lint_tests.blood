@@ -175,7 +175,7 @@ test "ViewportRead fires on View.width and View.height when enabled and stays si
         assert false
         return
     }
-    assert fw.detail == "View.width()/height()/list() disables synchronous live resize"
+    assert fw.detail == "View.width()/height() disables synchronous live resize"
     assert fw.rule.slug() == "viewport_read"
 
     let w_height = step_probe(.ReadsHeight)

@@ -226,6 +226,12 @@ pub fn View.height<Msg>(mut v: ui.View<Msg>) -> f32 {
     v.vh
 }
 
+/// Whether a new viewport size needs `draw` to run again: it read the size, or it declared a virtual
+/// list, whose `ListAt` named the rows the old size showed.
+pub fn View.resize_rebuilds<Msg>(v: ui.View<Msg>) -> bool {
+    v.reads_viewport || v.decl.lists.len() > 0u64
+}
+
 /// The control `Id` currently under the pointer (`ui.Id.none()` when none); marks the frame
 /// hover-dependent so hover changes rebuild `draw` instead of taking the paint-only fast path.
 /// Tracks enabled interactive controls from the last published frame, not plain containers.
@@ -714,10 +720,10 @@ pub fn View.open_grid<Msg>(mut v: ui.View<Msg>, key: str, b: ui.Box, cols: [ui.G
 
 /// Opens a window of a virtual list: declare rows `at.first..at.end` inside it, then, when
 /// `at.sticky` is set, its header row last, which stays pinned at the top. `Box.gap` is ignored
-/// because `VList` / `ListAt` tracks contiguous row heights without inter-row gaps. A list reads
-/// the viewport, so a resize rebuilds. Close with `View.end`.
+/// because `VList` / `ListAt` tracks contiguous row heights without inter-row gaps. A resize
+/// rebuilds, so `at` can name the rows the new size shows; during an OS live resize the rows already
+/// declared relayout instead, and one rebuild follows it. Close with `View.end`.
 pub fn View.open_list<Msg>(mut v: ui.View<Msg>, key: str, b: ui.Box, at: ui.ListAt) -> ui.Group {
-    v.reads_viewport = true
     let top = if std.f32.is_finite(at.top) { at.top } else { 0.0 }
     let sticky: Option<ui.Sticky> = match at.sticky {
         .Some(s) => .Some(ui.Sticky { row: s.row, y: if std.f32.is_finite(s.y) { s.y } else { 0.0 } })

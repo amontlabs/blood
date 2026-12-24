@@ -604,6 +604,92 @@ priv fn pool_resize_ev(w: i32, h: i32, t_ns: u64) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: w * 16, b: h * 16, t_ns }
 }
 
+/// A list of 500 rows of 28 pt whose `draw` realizes the ones its window shows.
+@derive(Copy)
+priv struct ListPoolApp {}
+
+priv fn list_pool_draw(s: ListPoolApp, mut v: ui.View<u64>) {
+    let _ = s
+    let heights: Vec<i64> = [ui.engine.units(28.0) for _r in 0..500]
+    let heads: Vec<bool> = [false for _r in 0..500]
+    let at = ui.VList.from(500u64, 0u64, heights, heads, v.vp().h, 28.0).shown()
+    v.list("rows", ui.Box { h: .Fill }, at, |mut v| {
+        for r in at.first..at.end { v.row_ix(r, ui.Box { h: .Fixed { pt: 28.0 } }, |mut _v| {}) }
+    })
+}
+
+/// How many rows `list_pool_draw` last declared, and the bottom of the last one.
+priv fn list_pool_rows(w: ui.Scene<u64>) -> (u64, f32) {
+    let list = (w.slab.v.decl.find(ui.key("rows")) ?? 0u32).to_u64()
+    let end = w.slab.v.decl.end[list].to_u64()
+    let last = w.slab.laid.target[end - 1u64]
+    (end - list - 1u64, last.y + last.h)
+}
+
+test "a virtual list relayouts through an OS live resize, then one rebuild fills the window with rows" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        sh.core.handle = 101u64
+        let app = ListPoolApp {}
+        let w = ui.Scene.open<u64>(64u64, 400.0, 300.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_pool_draw)
+        let (opened, _) = list_pool_rows(w)
+        let f0 = w.frames
+        let pool = ui.LiveRelayoutPool.empty()
+        assert pool.park(mut sh, mut w, false)
+        for i: i32 in 1..31 {
+            assert ui.live_relayout_dispatch(101u64, pool_resize_ev(400 + i * 10, 300 + i * 20, 1000u64 + i.to_u64()), pool.box_id()) == 1u64
+        }
+        pool.unpark_last(mut sh, mut w)
+        // Every drag frame relaid out the rows declared before the drag; `draw` never ran.
+        assert w.frames == f0 + 30u64 && w.slab.v.vw == 700.0 && w.slab.v.vh == 900.0
+        assert w.slab.laid.target[(w.slab.v.decl.find(ui.key("rows")) ?? 0u32).to_u64()].w == 700.0
+        assert list_pool_rows(w).0 == opened
+
+        let kind = w.step_with(app, mut sh, ui.OutlineText {}, list_pool_draw)
+        let (rows, bottom) = list_pool_rows(w)
+        assert bottom >= 900.0
+        assert rows > opened && rows < 500u64
+        assert kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+        assert w.step_with(app, mut sh, ui.OutlineText {}, list_pool_draw) is .Idle
+
+        // A poll that resizes nothing asks for no frame.
+        assert pool.park(mut sh, mut w, false)
+        pool.unpark_last(mut sh, mut w)
+        assert w.pending is .Idle && !w.wants_frame()
+        pool.close()
+        sh.core.handle = 0u64
+        sh.close()
+    }
+}
+
+test "Window.poll_window rebuilds a virtual list once after a live resize" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(400.0, 300.0, "list-live-resize", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        let app = ListPoolApp {}
+        let w = ui.Scene.open<u64>(64u64, 400.0, 300.0)
+        let _ = w.step_host_with(app, mut sh, list_pool_draw)
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(1u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        assert sh.post_event(ui.engine.EV_RESIZE, 0u32, 400 * 16, 900 * 16)
+        let n = {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+            sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert n == 0u64 && w.slab.v.vh == 900.0
+        let kind = w.step_host_with(app, mut sh, list_pool_draw)
+        assert list_pool_rows(w).1 >= 900.0
+        assert kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+        let idle = {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+            sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert idle == 0u64 && w.pending is .Idle
+        sh.close()
+    }
+}
+
 test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked target host" {
     provide { ui.WindowHost } {
         let app = PoolTestApp {}

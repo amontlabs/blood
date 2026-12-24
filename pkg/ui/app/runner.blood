@@ -222,7 +222,7 @@ priv fn apply_scene_viewport<Msg>(mut s: ui.Session<Msg>, w_pt: f32, h_pt: f32) 
     if s.scene.slab.v.vw == nw && s.scene.slab.v.vh == nh { return }
     s.scene.slab.v.vw = nw
     s.scene.slab.v.vh = nh
-    if s.scene.slab.v.reads_viewport {
+    if s.scene.slab.v.resize_rebuilds() {
         s.scene.staged = false
         s.scene.pending = s.scene.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
     } else {

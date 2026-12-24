@@ -198,6 +198,19 @@ pub fn commit_staged_pack(
     if expected.nlink != 0 && landed.nlink != 1 { fail DiskFault.Superseded }
 }
 
+/// Whether a `set_file_mode` `IoError` represents a permissive-mount `chmod`
+/// refusal (`EPERM`/`EACCES` -> `IoKind.Denied`, or `ENOTSUP`/`EOPNOTSUPP`/
+/// `ENOSYS` -> `IoKind.Other { code }`), as opposed to real I/O or descriptor
+/// failures (`EIO`, `EROFS`, `EBADF`, `EINVAL`, `NotFound`).
+priv fn is_chmod_mount_refusal(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Denied => true
+        .Other { code } => code == std.os.ENOTSUP || code == std.os.ENOSYS ||
+            (std.os.target() is .MacOs && code == std.rt.TH_EOPNOTSUPP)
+        _ => false
+    }
+}
+
 /// Ensures data-pack POSIX mode (`(source_mode & 0o044) | 0o600`, stripping
 /// group/other write and execute bits while adding owner-write on read-only
 /// sources such as `0o400` or `0o444`) on a staged copy without widening
@@ -216,8 +229,15 @@ priv fn ensure_staged_owner_writable(
             if std.sys.Fs.native_fd(fd) is .Some(_) {
                 if (fd_st.mode & 0o600) == 0o600 {
                     // Already owner read+write (e.g. stripping extra bits on a permissive
-                    // mount that refuses `chmod`): normalize best-effort without blocking.
-                    std.sys.set_file_mode(fd, want_mode) ?? ()
+                    // mount that refuses `chmod`): tolerate only expected mount-refusal
+                    // errors and propagate unexpected failures (`EIO`/`EROFS`/`EBADF`).
+                    let _normalized: bool = try {
+                        std.sys.set_file_mode(fd, want_mode)?
+                        true
+                    } catch {
+                        std.sys.IoError { kind, .. } if is_chmod_mount_refusal(kind) => false
+                        err => fail err
+                    }
                 } else {
                     std.sys.set_file_mode(fd, want_mode)?
                 }

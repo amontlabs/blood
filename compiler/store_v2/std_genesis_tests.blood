@@ -2692,3 +2692,105 @@ test "pin_genesis fallback succeeds for 0644 and 0600 sources when copy_file_wit
         }
     }
 }
+
+priv shareable service BadChmodTmpPath {
+    fn set(path: str);
+    fn get() -> str;
+}
+
+priv layer BadChmodTmpPathStore(): BadChmodTmpPath {
+    let path: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn set(p: str) {
+        std.sync.Shared.with_mutex<str, ()>(path) { mut cur: str => cur = p.clone() }
+    }
+    fn get() -> str {
+        std.sync.Shared.with_mutex<str, str>(path) { mut cur: str => cur.clone() }
+    }
+}
+
+/// Hands `ensure_staged_owner_writable`'s `.ReadNonBlockNoFollow` open a sentinel
+/// `-1` descriptor whose `stat_fd` reflects the real staged temp (`0o755`), so
+/// `std.sys.set_file_mode` fails with a non-permissive `EBADF` while `close`
+/// cleanly consumes the sentinel without touching any real OS descriptor.
+priv layer BadChmodFdFs: std.sys.Fs needs { std.sys.Fs, BadChmodTmpPath } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadNonBlockNoFollow && path.contains(".dst.pack.blood-tmp-") {
+            BadChmodTmpPath.set(path)
+            return std.os.from_raw(-1)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() < 0 {
+            return std.sys.Fs.lstat(BadChmodTmpPath.get())?
+        }
+        std.sys.Fs.stat_fd(fd)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() < 0 {
+            let _ = std.os.into_raw(move fd)
+            return
+        }
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+test "stage_private_pack_copy strips 0755 bits and propagates non-permissive set_file_mode errors" {
+    assert is_chmod_mount_refusal(.Denied)
+    assert is_chmod_mount_refusal(std.sys.io_of(std.os.ENOTSUP, "").kind)
+    assert is_chmod_mount_refusal(std.sys.io_of(std.os.ENOSYS, "").kind)
+    assert is_chmod_mount_refusal(std.sys.io_of(std.rt.TH_EOPNOTSUPP, "").kind) == (std.os.target() is .Linux | .MacOs)
+    assert !is_chmod_mount_refusal(std.sys.io_of(std.os.EIO, "").kind)
+    assert !is_chmod_mount_refusal(std.sys.io_of(std.os.EROFS, "").kind)
+    assert !is_chmod_mount_refusal(std.sys.io_of(std.os.EBADF, "").kind)
+    assert !is_chmod_mount_refusal(.Invalid)
+    assert !is_chmod_mount_refusal(.NotFound)
+
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, BadChmodTmpPathStore } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "k2-norm-chmod")?
+        defer { std.os.remove_all(dir) ?? () }
+        let src = "${dir}/src.pack"
+        let dst = "${dir}/dst.pack"
+        let payload = std.bytes.of_str("strip-0755-pack-bytes")
+        std.sys.Fs.write_atomic(src, payload.view_of())?
+        {
+            let sfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move sfd)
+            std.os.fchmod(sfd.borrow().raw_fd(), 0o755)?
+        }
+        let src_st = std.sys.Fs.lstat(src)?
+        assert (src_st.mode & 0o777) == 0o755
+
+        // 1. Under real SystemFs, staging a `0755` source strips execute/write bits to `0644`.
+        let (tmp, copy_st) = stage_private_pack_copy(src, dst, src_st, .Stable, .RequireDistinct)?
+        let renamed = false
+        commit_staged_pack(tmp, dst, copy_st, mut renamed)?
+        assert renamed
+        let landed = std.sys.Fs.lstat(dst)?
+        assert landed.nlink == 1
+        assert (landed.mode & 0o133) == 0
+        assert (landed.mode & 0o600) == 0o600
+        assert std.sys.Fs.read(dst)? == payload
+
+        // 2. When `set_file_mode` fails with a non-permissive error (`EBADF`) despite
+        //    `(fd_st.mode & 0o600) == 0o600`, `stage_private_pack_copy` propagates it
+        //    instead of swallowing it and removes the staged temp file.
+        let want_ebadf = std.sys.io_of(std.os.EBADF, "").kind
+        let got_ebadf: bool = provide { BadChmodFdFs } {
+            try {
+                let (t2, _) = stage_private_pack_copy(src, dst, src_st, .Stable, .RequireDistinct)?
+                std.sys.Fs.remove(t2) ?? ()
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == want_ebadf
+                err => fail err
+            }
+        }
+        assert got_ebadf
+        for entry in std.sys.Fs.list(dir)? {
+            assert !entry.name.starts_with(".dst.pack.blood-tmp-")
+        }
+    }
+}

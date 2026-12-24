@@ -1016,7 +1016,7 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
         }
         let edits = blood.drive.import_query_edits(
             mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1,
-            names.clone(), mut registry, mut sites,
+            names, mut registry, mut sites,
         )?
         let _ = ingest_k2(mut owner, move edits)?
         let main_id = for entry in owner.admit_catalog()? {
@@ -1030,10 +1030,10 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
         req.durable = ["std"]
         let target = CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: true }
         req.parameters.insert(close_target_key(), blood_core.packed(target))
-        req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg.clone()))
-        req.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg.clone()))
+        req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+        req.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg))
 
-        let cold = QuerySession.check(move owner, req.clone())?
+        let cold = QuerySession.check(move owner, req)?
         assert cold.is_clean()
         assert cold.selected_link(member_product(main_id, .Link))?.units.len() >= 4
         cold.close()
@@ -1064,19 +1064,19 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
             }
             let next_edits = blood.drive.import_query_edits(
                 mut writer, blood.drive.QueryStd {}, edit_delta, .WhenClean, [], 1,
-                names.clone(), mut edit_reg, mut edit_sites,
+                names, mut edit_reg, mut edit_sites,
             )?
             let _ = ingest_k2(mut writer, move next_edits)?
             let cuts = blood.store_v2.Cuts {}
             writer.publish(mut cuts)?
 
             let fresh_owner = blood.store_v2.recover_tip("/store")?
-            let warm = QuerySession.check(move fresh_owner, req.clone())?
+            let warm = QuerySession.check(move fresh_owner, req)?
             assert warm.is_clean()
             assert warm.result.stats.rebuilds == 0
             assert warm.result.stats.passes[link_code] == 1
             assert warm.result.stats.rerun[link_code] == 0
-            let oracle = cold_at_tip(req.clone())?
+            let oracle = cold_at_tip(req)?
             assert warm.replay_evidence()?.0 == oracle.replay_evidence()?.0
             warm.close()
             oracle.close()
@@ -1111,7 +1111,7 @@ test "link pre-admission: durable std c_fn stays pre-admitted across repeated Se
         let std_cuts = blood.store_v2.Cuts {}
         std_writer.publish(mut std_cuts)?
 
-        let rebuilt = QuerySession.check(blood.store_v2.recover_tip("/store")?, req.clone())?
+        let rebuilt = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
         assert rebuilt.is_clean() && rebuilt.result.stats.rebuilds == 1
         let std_oracle = cold_at_tip(req)?
         assert rebuilt.replay_evidence()?.0 == std_oracle.replay_evidence()?.0

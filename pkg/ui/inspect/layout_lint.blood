@@ -48,7 +48,7 @@ pub struct LayoutFinding {
 pub const MIN_TEXT_PT: f32 = 6.0
 
 /// Diagnostic detail emitted by `LayoutRule.ViewportRead`.
-pub const VIEWPORT_READ_DETAIL: str = "View.width()/height()/list() disables synchronous live resize"
+pub const VIEWPORT_READ_DETAIL: str = "View.width()/height() disables synchronous live resize"
 
 /// Flag for `LayoutLintConfig.flags`: disable `LayoutRule.SquircleClip` (on by default when 0).
 pub const LINT_NO_SQUIRCLE_CLIP: u8 = 1u8
@@ -370,8 +370,8 @@ priv fn viewport_read_finding(vp: ui.Rect) -> ui.LayoutFinding {
     }
 }
 
-/// Returns `true` iff `w`'s latest declared frame read the viewport (`View.width`, `View.height`,
-/// or `View.list`), which forces resizes to rebuild instead of running synchronous relayout.
+/// Returns `true` iff `w`'s latest declared frame read the viewport (`View.width` or `View.height`),
+/// which makes an OS live resize rebuild instead of running synchronous relayout.
 pub fn Scene.reads_viewport<Msg>(w: ui.Scene<Msg>) -> bool {
     w.slab.v.reads_viewport
 }

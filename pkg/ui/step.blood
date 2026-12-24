@@ -808,7 +808,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
                     let stale = (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open })
                         || (w.pending is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
                         || (pv.reads_hover && pv.hovered != w.eph.hover)
-                        || (pv.reads_viewport && (pv.vw != w.slab.v.vw || pv.vh != w.slab.v.vh))
+                        || (pv.resize_rebuilds() && (pv.vw != w.slab.v.vw || pv.vh != w.slab.v.vh))
                     if !stale {
                         w.draft.seed_probe(pv.decl, target, include_self)
                     }
@@ -4296,7 +4296,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
         ui.Input.Resize { width, height } => {
             w.slab.v.vw = ui.nonneg_f32(width)
             w.slab.v.vh = ui.nonneg_f32(height)
-            (if w.slab.v.reads_viewport { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport } } else { ui.engine.FrameKind.Relayout }, .Done)
+            (if w.slab.v.resize_rebuilds() { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport } } else { ui.engine.FrameKind.Relayout }, .Done)
         }
         ui.Input.Tick { now_ns } => {
             w.now_ns = now_ns
@@ -4341,9 +4341,9 @@ fn input_finish<Msg>(mut w: Scene<Msg>, need: ui.engine.FrameKind) {
 }
 
 /// Routes one input from an ordered source using `draw` and `on`: `Ephemera` moves ask for a
-/// `Paint`, a resize for a `Relayout` (or a `Rebuild` when `draw` read the viewport), a message
-/// for a `Rebuild`, and a tick for a `Rebuild` for a moving `View.spring`, a `Relayout` for a live
-/// size spring or `Paint` for other motion.
+/// `Paint`, a resize for a `Relayout` (or a `Rebuild` when `draw` read the viewport or declared a
+/// virtual list), a message for a `Rebuild`, and a tick for a `Rebuild` for a moving `View.spring`,
+/// a `Relayout` for a live size spring or `Paint` for other motion.
 @inline
 pub fn Scene.input_with<A, Msg: std.Clone + std.Storable>(
     mut w: ui.Scene<Msg>,
@@ -4374,8 +4374,9 @@ pub fn Scene.input_with<A, Msg: std.Clone + std.Storable>(
 }
 
 /// Routes one input from an ordered source: `Ephemera` moves ask for a `Paint`, a resize for a
-/// `Relayout` (or a `Rebuild` when `draw` read the viewport), a message for a `Rebuild`, and a tick for a
-/// `Rebuild` for a moving `View.spring`, a `Relayout` for a live size spring or `Paint` for other motion.
+/// `Relayout` (or a `Rebuild` when `draw` read the viewport or declared a virtual list), a message for a
+/// `Rebuild`, and a tick for a `Rebuild` for a moving `View.spring`, a `Relayout` for a live size spring
+/// or `Paint` for other motion.
 pub fn Scene.input<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.Input) {
     w.input_serial(mut app, ev, 0)
 }

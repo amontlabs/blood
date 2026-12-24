@@ -475,10 +475,23 @@ priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
         && w.input_pending_leave is .None
 }
 
+/// Gives `w` the viewport size its live relayouts ended at. They placed only the rows `draw` had
+/// declared, so when the size changed under a virtual list this asks for the one `Rebuild` that
+/// realizes the rows it now shows.
+priv fn end_live_relayout<Msg>(mut w: ui.Scene<Msg>, vw: f32, vh: f32) {
+    let resized = w.slab.v.vw != vw || w.slab.v.vh != vh
+    w.slab.v.vw = vw
+    w.slab.v.vh = vh
+    if resized && w.slab.v.resize_rebuilds() {
+        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+    }
+}
+
 /// Polls pending `HostEvent`s for `sh` into `ev` while synchronously running phases 2–4
 /// (`place` -> `commit` -> `project` -> `flush`) on modal `EV_RESIZE` and `EV_TICK` callbacks
 /// during OS live resize (`presentsWithTransaction = YES`) whenever `w` has an initial frame
-/// and `draw` did not depend on viewport dimensions or host any `View.surface` slots.
+/// and `draw` did not depend on viewport dimensions or host any `View.surface` slots. When such a
+/// resize changed the size of a scene holding a virtual list, leaves one `Rebuild` pending in `w`.
 /// Callers that manage `Cmds.after` through the poll timeout (such as `ui.app.Runner`) pass
 /// `wake_timers = false` so live resize does not re-arm the display link for future timers.
 /// For `SurfaceMode.Headless`, the `live_box` is allocated for the duration of the call and destroyed before returning so the window stays free of thread-pinned state when idle.
@@ -604,8 +617,7 @@ pub fn Window.poll_window<Msg>(
         w.routing = move routing
         w.slab.v.fields = move fields
         w.slab.v.field_stops = move stops
-        w.slab.v.vw = out_vw
-        w.slab.v.vh = out_vh
+        end_live_relayout(mut w, out_vw, out_vh)
         w.now_ns = out_now
         w.shown_ns = out_shown_ns
         w.frames = out_frames
@@ -807,7 +819,8 @@ pub fn LiveRelayoutPool.park<Msg>(
 }
 
 /// Restores the most recently parked window back into `sh` and `w` (must be called in LIFO
-/// order matching `park`).
+/// order matching `park`), leaving one `Rebuild` pending when a live resize changed the size of a
+/// scene holding a virtual list.
 pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.Window, mut w: ui.Scene<Msg>) {
     if p.box_id == 0u64 { return }
     let boxes: Vec<LiveRelayoutBox> = std.hot.box_take<Vec<LiveRelayoutBox>>(p.box_id)
@@ -884,8 +897,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
         w.routing = move routing
         w.slab.v.fields = move fields
         w.slab.v.field_stops = move stops
-        w.slab.v.vw = out_vw
-        w.slab.v.vh = out_vh
+        end_live_relayout(mut w, out_vw, out_vh)
         w.now_ns = out_now
         w.shown_ns = out_shown_ns
         w.frames = out_frames

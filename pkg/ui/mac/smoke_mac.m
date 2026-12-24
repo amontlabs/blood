@@ -2986,6 +2986,7 @@ static bool verify_a11y_headless(void) {
         bool ok = ui_mac_a11y_update(ax, init_nodes, 3u, NULL, 0u, tb, tl, 0x9000uLL, true);
         NSArray<NSAccessibilityElement *> *roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
         ok = ok && roots.count == 3
+            && [[roots[0] accessibilityIdentifier] isEqualToString:@"0000000000009000"]
             && [[roots[0] accessibilityTitle] isEqualToString:@"Flag"]
             && [roots[0] accessibilityLabel] == nil
             && [roots[0] accessibilityValue] == nil
@@ -3044,15 +3045,18 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(ax, NULL, 0u, &rem_focus, 1u, NULL, 0u, 0uLL, false);
         ok = ok && ui_mac_a11y_focused_element(ax) == NULL;
 
-        // 6. List row count skips leading Heading (set_size == 0).
-        UiA11yNode list_nodes[3] = {
+        // 6. List row count skips leading Heading (set_size == 0) and 64-bit hex IDs format lowercase.
+        UiA11yNode list_nodes[4] = {
             make_ax_node(0xA000uLL, 0uLL, UI_A11Y_ROLE_LIST, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
             make_ax_node(0xA001uLL, 0xA000uLL, UI_A11Y_ROLE_HEADING, 0u, 9u, 5u, 0u, 0u, 0u, 0u),
             make_ax_node(0xA002uLL, 0xA000uLL, UI_A11Y_ROLE_LIST_ITEM, 0u, 30u, 3u, 0u, 0u, 3u, 19u),
+            make_ax_node(0xFEDCBA9876543210uLL, 0uLL, UI_A11Y_ROLE_BUTTON, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
         };
-        ok = ok && ui_mac_a11y_update(ax, list_nodes, 3u, NULL, 0u, tb, tl, 0uLL, false);
+        ok = ok && ui_mac_a11y_update(ax, list_nodes, 4u, NULL, 0u, tb, tl, 0uLL, false);
         roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
-        ok = ok && roots.count > 0 && [roots.lastObject accessibilityRowCount] == 19;
+        ok = ok && roots.count >= 2
+            && [roots[roots.count - 2] accessibilityRowCount] == 19
+            && [[roots.lastObject accessibilityIdentifier] isEqualToString:@"fedcba9876543210"];
 
         ui_mac_a11y_destroy(ax);
 

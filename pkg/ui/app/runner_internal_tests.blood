@@ -2929,3 +2929,21 @@ test "Runner clears applied_origin on rejection, height change, or removal so su
         assert r.live[0u64].applied_origin is .None
     }
 }
+
+test "two idle live windows sleep the full idle wait where the host wakes for any of them" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        let _ = add_headless(mut r, .Aux, "A", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        for i in 0u64..2u64 {
+            r.live[i].session.dirty = false
+            r.live[i].session.scene.pending = .Idle
+            r.live[i].session.scene.staged = false
+        }
+        let want = if std.os.target_os() == OS_MACOS { ui.app.DEFAULT_IDLE_WAIT_MS } else { ui.app.ACTIVE_WAIT_MS }
+        assert compute_wait_ms(r) == want
+        r.live[1u64].session.scene.pending = .Paint
+        assert compute_wait_ms(r) == 0u64
+    }
+}

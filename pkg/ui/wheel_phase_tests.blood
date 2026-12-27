@@ -1,0 +1,302 @@
+/// End-to-end tests for trackpad wheel `phase` and `momentum_phase` delivery through
+/// `HostEvent` (`EV_SCROLL`) -> `Scene` -> `View.on_input` (`ui.InputKind.Wheel`).
+namespace ui.wheel_phase_tests
+
+@derive(Copy, Eq, Show)
+priv struct WheelRecord {
+    dx: f32
+    dy: f32
+    precise: bool
+    phase: ui.ScrollPhase
+    momentum_phase: ui.ScrollPhase
+    mods: ui.Mods
+    time_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum Msg {
+    Saw { rec: WheelRecord }
+}
+
+priv struct WheelApp {
+    pass_wheel: bool = false
+    records: Vec<WheelRecord> = []
+}
+
+priv fn app_draw(s: WheelApp, mut v: ui.View<Msg>) {
+    let pass = s.pass_wheel
+    v.col("root", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 120.0 } }, |mut v| {
+        v.scroll("sc", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 100.0 } }, |mut v| {
+            v.col("content", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 400.0 } }, |mut v| {
+                v.spacer("fill", .Fill, .Fill)
+            })
+            v.on_input(|move e| match e.kind {
+                .Wheel { dx, dy, precise, phase, momentum_phase } => {
+                    if pass {
+                        .Pass
+                    } else {
+                        .Send(Msg.Saw {
+                            rec: WheelRecord {
+                                dx, dy, precise, phase, momentum_phase,
+                                mods: e.mods, time_ns: e.time_ns,
+                            }
+                        })
+                    }
+                }
+                _ => .Pass
+            })
+        })
+    })
+}
+
+priv fn app_on(mut s: WheelApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.Saw { rec } => s.records.push(rec)
+    }
+    cmds
+}
+
+priv fn send_scroll(
+    mut w: ui.Scene<Msg>,
+    mut app: WheelApp,
+    dx_16: i32,
+    dy_16: i32,
+    mods: u32,
+    t_ns: u64,
+) {
+    let mv = ui.engine.HostEvent {
+        kind: ui.engine.EV_MOVE
+        mods: 0u32
+        a: 40 * 16
+        b: 40 * 16
+        t_ns
+    }
+    let _ = ui.engine.dispatch_host_event_with(mv, mut w, mut app, app_draw, app_on)
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_SCROLL
+        mods
+        a: dx_16
+        b: dy_16
+        t_ns
+    }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, app_draw, app_on)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_wheel_phase_decode_zero_alloc() -> bool {
+    let phases: [ui.ScrollPhase; 7] = [
+        .None, .MayBegin, .Began, .Changed, .Stationary, .Ended, .Cancelled,
+    ]
+    let m = ui.Mods { cmd: true, opt: true }
+    let ok = true
+    for i in 0u64..7u64 {
+        let p = phases[i]
+        let mp = phases[(6u64 - i)]
+        let packed = ui.engine.pack_wheel_mods(m, p, mp, true)
+        let ev = ui.engine.HostEvent {
+            kind: ui.engine.EV_SCROLL
+            mods: packed
+            a: -16
+            b: -32
+            t_ns: 100u64 + i
+        }
+        ok = ok && ui.engine.wheel_phase(packed) == p
+            && ui.engine.wheel_momentum_phase(packed) == mp
+            && ui.engine.wheel_precise(packed)
+            && ui.engine.mac_mods(packed) == m
+        let decoded_ok = match ev.input(10.0, 20.0) {
+            .Some(ui.Input.Wheel { dx, dy, phase, momentum_phase, precise, .. }) => {
+                dx == 1.0 && dy == 2.0 && phase == p && momentum_phase == mp && precise
+            }
+            _ => false
+        }
+        ok = ok && decoded_ok
+    }
+    ok
+}
+
+test "InputKind.Wheel delivers every direct and momentum phase from EV_SCROLL through View.on_input" {
+    assert check_wheel_phase_decode_zero_alloc()
+
+    let app = WheelApp {}
+    let w = ui.Scene.open<Msg>(64u64, 220.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, app_draw)
+
+    let steps: [(i32, i32, ui.Mods, ui.ScrollPhase, ui.ScrollPhase, bool); 9] = [
+        (0, 0, ui.Mods {}, .MayBegin, .None, true),
+        (-8, -16, ui.Mods { shift: true }, .Began, .None, true),
+        (-16, -48, ui.Mods { shift: true }, .Changed, .None, true),
+        (0, 0, ui.Mods {}, .Stationary, .None, true),
+        (0, 0, ui.Mods {}, .Ended, .None, true),
+        (0, -32, ui.Mods { cmd: true }, .None, .Began, true),
+        (0, -16, ui.Mods { cmd: true }, .None, .Changed, true),
+        (0, 0, ui.Mods {}, .None, .Ended, true),
+        (0, 0, ui.Mods { ctrl: true }, .Cancelled, .None, true),
+    ]
+
+    for i in 0u64..9u64 {
+        let (dx16, dy16, held, phase, mom, precise) = steps[i]
+        let packed = ui.engine.pack_wheel_mods(held, phase, mom, precise)
+        send_scroll(mut w, mut app, dx16, dy16, packed, (i + 1u64) * 16_000_000u64)
+    }
+
+    assert app.records.len() == 9u64
+    for i in 0u64..9u64 {
+        let (dx16, dy16, held, phase, mom, precise) = steps[i]
+        let r = app.records[i]
+        assert r.dx == 0.0 - dx16.to_f32() / 16.0
+        assert r.dy == 0.0 - dy16.to_f32() / 16.0
+        assert r.precise == precise
+        assert r.phase == phase
+        assert r.momentum_phase == mom
+        assert r.mods == held
+        assert r.time_ns == (i + 1u64) * 16_000_000u64
+    }
+}
+
+test "non-macOS EV_SCROLL mods == 0 decodes phase and momentum_phase to None on InputKind.Wheel" {
+    let app = WheelApp {}
+    let w = ui.Scene.open<Msg>(64u64, 220.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, app_draw)
+
+    send_scroll(mut w, mut app, 0, -640, 0u32, 5_000_000u64)
+    assert app.records.len() == 1u64
+    let r = app.records[0u64]
+    assert r.dx == 0.0 && r.dy == 40.0
+    assert !r.precise
+    assert r.phase == ui.ScrollPhase.None
+    assert r.momentum_phase == ui.ScrollPhase.None
+    assert r.mods == ui.Mods {}
+
+    // InputKind.Wheel literals omitting phase/momentum_phase default both to None.
+    let def_kind = ui.InputKind.Wheel { dx: 1.5, dy: -2.5, precise: false }
+    let ok_def = match def_kind {
+        ui.InputKind.Wheel { dx, dy, precise, phase, momentum_phase } => {
+            dx == 1.5 && dy == -2.5 && !precise
+                && phase == ui.ScrollPhase.None
+                && momentum_phase == ui.ScrollPhase.None
+        }
+        _ => false
+    }
+    assert ok_def
+
+    // Input.Pan still reaches on_input with precise == true and phase == momentum_phase == None.
+    w.input_with(mut app, ui.Input.Pan { x: 40.0, y: 40.0, dy: 12.0 }, app_draw, app_on)
+    assert app.records.len() == 2u64
+    let pan_r = app.records[1u64]
+    assert pan_r.dx == 0.0 && pan_r.dy == 12.0 && pan_r.precise
+    assert pan_r.phase == ui.ScrollPhase.None && pan_r.momentum_phase == ui.ScrollPhase.None
+}
+
+test "InputKind.Wheel Pass on zero-delta Ended/Cancelled leaves enclosing Scroll idle while nonzero Changed scrolls" {
+    let app = WheelApp { pass_wheel: true }
+    let w = ui.Scene.open<Msg>(64u64, 220.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, app_draw)
+    let sc_id = ui.key("root").child("sc")
+
+    let ch_mods = ui.engine.pack_wheel_mods(ui.Mods {}, .Changed, .None, true)
+    send_scroll(mut w, mut app, 0, -24 * 16, ch_mods, 10_000_000u64)
+    assert w.scroll_of(sc_id) == 24.0
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, app_draw)
+
+    let end_mods = ui.engine.pack_wheel_mods(ui.Mods {}, .Ended, .None, true)
+    send_scroll(mut w, mut app, 0, 0, end_mods, 20_000_000u64)
+    assert w.scroll_of(sc_id) == 24.0
+    assert w.pending is ui.engine.FrameKind.Idle
+
+    let cancel_mods = ui.engine.pack_wheel_mods(ui.Mods {}, .Cancelled, .None, true)
+    send_scroll(mut w, mut app, 0, 0, cancel_mods, 30_000_000u64)
+    assert w.scroll_of(sc_id) == 24.0
+    assert w.pending is ui.engine.FrameKind.Idle
+}
+
+priv struct StackedWheelApp {
+    top_pass: bool = true
+    mid_pass: bool = false
+    top_hits: u64 = 0u64
+    mid_records: Vec<WheelRecord> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum StackMsg {
+    Top
+    Mid { rec: WheelRecord }
+}
+
+priv fn stacked_draw(s: StackedWheelApp, mut v: ui.View<StackMsg>) {
+    let top_pass = s.top_pass
+    let mid_pass = s.mid_pass
+    v.stack("root", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 120.0 } }, |mut v| {
+        v.scroll("sc", ui.Box.fill(), |mut v| {
+            v.col("pane", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 400.0 } }, |mut v| {
+                v.spacer("body", .Fill, .Fill)
+            })
+            v.on_input(|move e| match e.kind {
+                .Wheel { dx, dy, precise, phase, momentum_phase } => {
+                    if mid_pass {
+                        .Pass
+                    } else {
+                        .Send(StackMsg.Mid {
+                            rec: WheelRecord {
+                                dx, dy, precise, phase, momentum_phase,
+                                mods: e.mods, time_ns: e.time_ns,
+                            }
+                        })
+                    }
+                }
+                _ => .Pass
+            })
+        })
+        v.row("gutter_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+            v.col("gutter", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fill }, |mut _v| {})
+            v.on_input(|move e| match e.kind {
+                .Wheel { .. } => if top_pass { .Pass } else { .Send(StackMsg.Top) }
+                _ => .Pass
+            })
+        })
+    })
+}
+
+priv fn stacked_on(mut s: StackedWheelApp, move msg: StackMsg, move cmds: ui.Cmds<StackMsg>) -> ui.Cmds<StackMsg> {
+    match msg {
+        StackMsg.Top => s.top_hits += 1u64
+        StackMsg.Mid { rec } => s.mid_records.push(rec)
+    }
+    cmds
+}
+
+test "InputKind.Wheel Pass bubbles from upper on_input gutter to lower on_input pane and then built-in Scroll" {
+    let app = StackedWheelApp { top_pass: true, mid_pass: false }
+    let w = ui.Scene.open<StackMsg>(64u64, 220.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, stacked_draw)
+
+    // Pointer inside right-edge 14 pt gutter (x = 212 in [206, 220]).
+    let mv = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 212 * 16, b: 40 * 16, t_ns: 100u64 }
+    let _ = ui.engine.dispatch_host_event_with(mv, mut w, mut app, stacked_draw, stacked_on)
+
+    let mods = ui.engine.pack_wheel_mods(ui.Mods { shift: true }, .Changed, .None, true)
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: -8, b: -32 * 16, t_ns: 200u64 }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, stacked_draw, stacked_on)
+    assert app.top_hits == 0u64 && app.mid_records.len() == 1u64
+    let r = app.mid_records[0u64]
+    assert r.dx == 0.5 && r.dy == 32.0 && r.precise
+    assert r.phase == ui.ScrollPhase.Changed && r.momentum_phase == ui.ScrollPhase.None
+    assert r.mods == ui.Mods { shift: true } && r.time_ns == 200u64
+    assert w.scroll_of(ui.key("root").child("sc")) == 0.0
+
+    // When both upper and lower on_input return Pass, wheel falls through to built-in Scroll.
+    app.mid_pass = true
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, stacked_draw)
+    let ev2 = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b: -24 * 16, t_ns: 300u64 }
+    let _ = ui.engine.dispatch_host_event_with(ev2, mut w, mut app, stacked_draw, stacked_on)
+    assert app.mid_records.len() == 1u64
+    assert w.scroll_of(ui.key("root").child("sc")) == 24.0
+}

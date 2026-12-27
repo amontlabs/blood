@@ -193,12 +193,20 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             prev->t_ns = ev.t_ns;
             return true;
         }
+        if (ev.kind == UI_INBOX_EV_SCROLL && ui_inbox_coalesce_scroll_terminal(prev, ev)) {
+            return true;
+        }
     }
     uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (next == head) {
         if (ev.kind == EV_QUIT) return false;
-        if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(ring, INBOX_CAP, head, tail)) return false;
+        bool evicted = false;
+        if (ui_inbox_is_never_drop(ev.kind)) {
+            evicted = ui_inbox_evict_one(ring, INBOX_CAP, head, tail);
+        } else if (ui_inbox_is_scroll_terminal(ev)) {
+            evicted = ui_inbox_evict_one_up_to(ring, INBOX_CAP, head, tail, UI_INBOX_PRIO_SCROLL_BEGAN);
+        }
+        if (!evicted) return false;
         next = (*tail + 1u) % INBOX_CAP;
     }
     ring[*tail] = ev;

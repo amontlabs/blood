@@ -473,13 +473,24 @@ static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
                 pthread_cond_signal(&s->cv);
                 return true;
             }
+        } else if (ev.kind == UI_INBOX_EV_SCROLL) {
+            uint32_t last = (s->inbox_tail + INBOX_CAP - 1u) % INBOX_CAP;
+            if (ui_inbox_coalesce_scroll_terminal(&s->inbox[last], ev)) {
+                pthread_cond_signal(&s->cv);
+                return true;
+            }
         }
     }
     uint32_t next = (s->inbox_tail + 1u) % INBOX_CAP;
     if (next == s->inbox_head) {
         if (ev.kind == UI_INBOX_EV_QUIT) return false;
-        if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) return false;
+        bool evicted = false;
+        if (ui_inbox_is_never_drop(ev.kind)) {
+            evicted = ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail);
+        } else if (ui_inbox_is_scroll_terminal(ev)) {
+            evicted = ui_inbox_evict_one_up_to(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail, UI_INBOX_PRIO_SCROLL_BEGAN);
+        }
+        if (!evicted) return false;
         next = (s->inbox_tail + 1u) % INBOX_CAP;
     }
     if (is_frame_ev) s->last_tick_ns = ev.t_ns;
@@ -7737,6 +7748,7 @@ void ui_shell_test_reopen(bool has_visible);
 bool ui_shell_test_async_wakes(void);
 bool ui_shell_test_icon_ready_wake(void);
 bool ui_shell_test_ime_repeat(void);
+bool ui_shell_test_wheel_phase(void);
 bool ui_shell_test_modal_present_no_glyph_budget(void);
 uint32_t ui_shell_test_hotkey_sig(uint64_t host);
 bool ui_shell_test_frame_intersects_screens(NSRect want, const NSRect *visible_frames, size_t count);
@@ -11011,6 +11023,215 @@ bool ui_shell_test_secondary_click(void) {
         blood_ui_close(h);
         return ok;
     }
+}
+
+bool ui_shell_test_wheel_phase(void) {
+    // (a) Exhaustive NSEventPhase / momentumPhase / precise / modifier packing parity.
+    const NSEventPhase ns_phases[7] = {
+        NSEventPhaseNone, NSEventPhaseMayBegin, NSEventPhaseBegan, NSEventPhaseChanged,
+        NSEventPhaseStationary, NSEventPhaseEnded, NSEventPhaseCancelled,
+    };
+    const uint32_t wire_phases[7] = {
+        UI_WHEEL_PHASE_NONE, UI_WHEEL_PHASE_MAY_BEGIN, UI_WHEEL_PHASE_BEGAN, UI_WHEEL_PHASE_CHANGED,
+        UI_WHEEL_PHASE_STATIONARY, UI_WHEEL_PHASE_ENDED, UI_WHEEL_PHASE_CANCELLED,
+    };
+    for (int p_idx = 0; p_idx < 7; p_idx++) {
+        for (int m_idx = 0; m_idx < 7; m_idx++) {
+            uint32_t packed = pack_wheel_mods(NSEventModifierFlagShift, ns_phases[p_idx], ns_phases[m_idx], true);
+            uint32_t want = UI_MOD_SHIFT
+                | (wire_phases[p_idx] << UI_WHEEL_PHASE_SHIFT)
+                | (wire_phases[m_idx] << UI_WHEEL_MOMENTUM_SHIFT)
+                | UI_WHEEL_PRECISE;
+            if (packed != want) {
+                fprintf(stderr, "wheel_phase failed: pack mismatch p=%d m=%d got=0x%x want=0x%x\n",
+                        p_idx, m_idx, packed, want);
+                return false;
+            }
+        }
+    }
+
+    // (b) Phase transitions (MayBegin -> Began -> Changed -> Changed -> Ended -> momentum -> Cancelled)
+    // are never coalesced away or dropped on zero deltas.
+    static const char title[] = "WheelPhase";
+    uint64_t h = blood_ui_open(64u, 64u, (const uint8_t *)title, sizeof(title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    if (!h) return false;
+    const uint32_t seq_mods[9] = {
+        (UI_WHEEL_PHASE_MAY_BEGIN << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_BEGAN << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_CHANGED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_CHANGED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_BEGAN << UI_WHEEL_MOMENTUM_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_CHANGED << UI_WHEEL_MOMENTUM_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_ENDED << UI_WHEEL_MOMENTUM_SHIFT) | UI_WHEEL_PRECISE,
+        (UI_WHEEL_PHASE_CANCELLED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE,
+    };
+    const int32_t seq_dy[9] = { 0, -16, -32, -48, 0, -24, -12, 0, 0 };
+    bool ok = true;
+    for (int i = 0; i < 9 && ok; i++) {
+        ok = ok && blood_ui_post_event(h, 6u, seq_mods[i], 0, seq_dy[i]) == 1uLL;
+    }
+    HostEvent ev[16] = { 0 };
+    uint64_t n = blood_ui_poll(h, 0, ev, 16);
+    if (!ok || n != 9uLL) {
+        fprintf(stderr, "wheel_phase failed: non-coalesced seq n=%llu\n", (unsigned long long)n);
+        blood_ui_close(h);
+        return false;
+    }
+    for (int i = 0; i < 9; i++) {
+        if (ev[i].kind != 6u || ev[i].mods != seq_mods[i] || ev[i].b != seq_dy[i]) {
+            fprintf(stderr, "wheel_phase failed: seq[%d] kind=%u mods=0x%x b=%d\n",
+                    i, ev[i].kind, ev[i].mods, ev[i].b);
+            blood_ui_close(h);
+            return false;
+        }
+    }
+
+    // (c) Saturated 256-slot inbox filled with Changed scroll events must NEVER drop terminal
+    // Ended/Cancelled phases (direct or momentum) and must preserve Began over Changed on eviction.
+    const uint32_t m_began = (UI_WHEEL_PHASE_BEGAN << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE;
+    const uint32_t m_changed = (UI_WHEEL_PHASE_CHANGED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE;
+    const uint32_t m_ended = (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE;
+    const uint32_t m_cancelled = (UI_WHEEL_PHASE_CANCELLED << UI_WHEEL_PHASE_SHIFT) | UI_WHEEL_PRECISE;
+    const uint32_t m_mom_ended = (UI_WHEEL_PHASE_ENDED << UI_WHEEL_MOMENTUM_SHIFT) | UI_WHEEL_PRECISE;
+    const uint32_t m_mom_cancel = (UI_WHEEL_PHASE_CANCELLED << UI_WHEEL_MOMENTUM_SHIFT) | UI_WHEEL_PRECISE;
+
+    ok = ok && blood_ui_post_event(h, 6u, m_began, 0, -16) == 1uLL;
+    for (int i = 1; i < 255 && ok; i++) {
+        ok = ok && blood_ui_post_event(h, 6u, m_changed, i, -16) == 1uLL;
+    }
+    // Ordinary Changed scroll while saturated is still droppable; terminal phases MUST succeed.
+    if (ok && blood_ui_post_event(h, 6u, m_changed, 999, -16) != 0uLL) {
+        fprintf(stderr, "wheel_phase failed: saturated Changed unexpectedly succeeded\n");
+        ok = false;
+    }
+    if (ok && blood_ui_post_event(h, 6u, m_ended, 1001, 0) != 1uLL) {
+        fprintf(stderr, "wheel_phase failed: saturated Ended was dropped\n");
+        ok = false;
+    }
+    if (ok && blood_ui_post_event(h, 6u, m_cancelled, 1002, 0) != 1uLL) {
+        fprintf(stderr, "wheel_phase failed: saturated Cancelled was dropped\n");
+        ok = false;
+    }
+    if (ok && blood_ui_post_event(h, 6u, m_mom_ended, 1003, 0) != 1uLL) {
+        fprintf(stderr, "wheel_phase failed: saturated momentum Ended was dropped\n");
+        ok = false;
+    }
+    if (ok && blood_ui_post_event(h, 6u, m_mom_cancel, 1004, 0) != 1uLL) {
+        fprintf(stderr, "wheel_phase failed: saturated momentum Cancelled was dropped\n");
+        ok = false;
+    }
+    HostEvent full_ev[260] = { 0 };
+    uint64_t fn = blood_ui_poll(h, 0, full_ev, 260);
+    if (ok) {
+        if (fn != 255uLL
+            || full_ev[0].kind != 6u || full_ev[0].mods != m_began
+            || full_ev[1].kind != 6u || full_ev[1].mods != m_changed || full_ev[1].a != 5
+            || full_ev[251].mods != m_ended || full_ev[251].a != 1001
+            || full_ev[252].mods != m_cancelled || full_ev[252].a != 1002
+            || full_ev[253].mods != m_mom_ended || full_ev[253].a != 1003
+            || full_ev[254].mods != m_mom_cancel || full_ev[254].a != 1004) {
+            fprintf(stderr, "wheel_phase failed: saturated drain mismatch fn=%llu ev0=0x%x ev1.a=%d tail=0x%x\n",
+                    (unsigned long long)fn, full_ev[0].mods, full_ev[1].a,
+                    fn > 0uLL ? full_ev[fn - 1uLL].mods : 0u);
+            ok = false;
+        }
+    }
+
+    // (d) 255 EV_KEY / EV_MENU events must NEVER be evicted by incoming terminal EV_SCROLL.
+    if (ok) {
+        for (int i = 0; i < 255 && ok; i++) {
+            uint64_t k = (i % 2 == 0) ? 7uLL : 9uLL;
+            ok = ok && blood_ui_post_event(h, k, 0u, 3000 + i, i) == 1uLL;
+        }
+        if (ok && blood_ui_post_event(h, 6u, m_ended, 4001, 0) != 0uLL) {
+            fprintf(stderr, "wheel_phase failed: terminal EV_SCROLL evicted EV_KEY/EV_MENU\n");
+            ok = false;
+        }
+        if (ok && blood_ui_post_event(h, 6u, m_cancelled, 4002, 0) != 0uLL) {
+            fprintf(stderr, "wheel_phase failed: Cancelled EV_SCROLL evicted EV_KEY/EV_MENU\n");
+            ok = false;
+        }
+        uint64_t kn = blood_ui_poll(h, 0, full_ev, 260);
+        if (ok && (kn != 255uLL || full_ev[0].kind != 7u || full_ev[0].a != 3000 || full_ev[254].a != 3254)) {
+            fprintf(stderr, "wheel_phase failed: EV_KEY/EV_MENU drain altered kn=%llu\n", (unsigned long long)kn);
+            ok = false;
+        }
+    }
+
+    // (e) 255 distinct terminal EV_SCROLL events must NEVER starve EV_UP, UI_EV_KEY_UP,
+    // UI_EV_COMMIT, or EV_QUIT (terminal scrolls are NOT Rank 0).
+    if (ok) {
+        const uint32_t term_cycle[4] = { m_ended, m_cancelled, m_mom_ended, m_mom_cancel };
+        for (int i = 0; i < 255 && ok; i++) {
+            ok = ok && blood_ui_post_event(h, 6u, term_cycle[i % 4], 5000 + i, 0) == 1uLL;
+        }
+        if (ok && blood_ui_post_event(h, 5u, 0u, 6001, 1) != 1uLL) {
+            fprintf(stderr, "wheel_phase failed: 255 terminal scrolls starved EV_UP\n");
+            ok = false;
+        }
+        if (ok && blood_ui_post_event(h, UI_EV_KEY_UP, 0u, 6002, 1) != 1uLL) {
+            fprintf(stderr, "wheel_phase failed: 255 terminal scrolls starved UI_EV_KEY_UP\n");
+            ok = false;
+        }
+        if (ok && blood_ui_post_event(h, UI_EV_COMMIT, 0u, 1, 65) != 1uLL) {
+            fprintf(stderr, "wheel_phase failed: 255 terminal scrolls starved UI_EV_COMMIT\n");
+            ok = false;
+        }
+        if (ok && blood_ui_post_event(h, 10u, 0u, 0, 0) != 1uLL) {
+            fprintf(stderr, "wheel_phase failed: 255 terminal scrolls starved EV_QUIT\n");
+            ok = false;
+        }
+        uint64_t tn = blood_ui_poll(h, 0, full_ev, 260);
+        if (ok && (tn != 256uLL
+            || full_ev[0].kind != 6u || full_ev[0].a != 5003
+            || full_ev[252].kind != 5u || full_ev[252].a != 6001
+            || full_ev[253].kind != UI_EV_KEY_UP || full_ev[253].a != 6002
+            || full_ev[254].kind != UI_EV_COMMIT || full_ev[254].b != 65
+            || full_ev[255].kind != 10u)) {
+            fprintf(stderr, "wheel_phase failed: terminal-scroll eviction drain mismatch tn=%llu\n", (unsigned long long)tn);
+            ok = false;
+        }
+    }
+
+    // (f) EV_SCROLL(Began) is evicted strictly before EV_KEY when a never-drop event arrives.
+    if (ok) {
+        ok = ok && blood_ui_post_event(h, 7u, 0u, 7000, 0) == 1uLL;
+        ok = ok && blood_ui_post_event(h, 6u, m_began, 7001, -16) == 1uLL;
+        for (int i = 2; i < 255 && ok; i++) {
+            ok = ok && blood_ui_post_event(h, 7u, 0u, 7000 + i, 0) == 1uLL;
+        }
+        if (ok && blood_ui_post_event(h, 5u, 0u, 7999, 1) != 1uLL) {
+            fprintf(stderr, "wheel_phase failed: EV_UP failed over Began+Keys\n");
+            ok = false;
+        }
+        uint64_t bn = blood_ui_poll(h, 0, full_ev, 260);
+        if (ok && (bn != 255uLL
+            || full_ev[0].kind != 7u || full_ev[0].a != 7000
+            || full_ev[1].kind != 7u || full_ev[1].a != 7002
+            || full_ev[254].kind != 5u || full_ev[254].a != 7999)) {
+            fprintf(stderr, "wheel_phase failed: EV_KEY evicted before EV_SCROLL(Began) bn=%llu ev0.a=%d ev1.a=%d\n",
+                    (unsigned long long)bn, full_ev[0].a, full_ev[1].a);
+            ok = false;
+        }
+    }
+
+    // (g) Consecutive identical terminal EV_SCROLL events merge cleanly at the tail.
+    if (ok) {
+        ok = ok && blood_ui_post_event(h, 6u, m_ended, -4, -8) == 1uLL;
+        ok = ok && blood_ui_post_event(h, 6u, m_ended, -6, -12) == 1uLL;
+        uint64_t mn = blood_ui_poll(h, 0, full_ev, 8);
+        if (ok && (mn != 1uLL || full_ev[0].kind != 6u || full_ev[0].mods != m_ended
+            || full_ev[0].a != -10 || full_ev[0].b != -20)) {
+            fprintf(stderr, "wheel_phase failed: tail terminal scroll merge failed mn=%llu a=%d b=%d\n",
+                    (unsigned long long)mn, full_ev[0].a, full_ev[0].b);
+            ok = false;
+        }
+    }
+
+    blood_ui_close(h);
+    return ok;
 }
 #endif
 

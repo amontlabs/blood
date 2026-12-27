@@ -1682,8 +1682,16 @@ pub enum InputKind {
     Cancel
     /// Pointer left this subtree while uncaptured, or was released outside it after capture.
     Leave
-    /// Wheel or trackpad scroll (`+dx` right, `+dy` down; `precise` is true for point-precise devices).
-    Wheel { dx: f32, dy: f32, precise: bool }
+    /// Wheel or trackpad scroll (`+dx` right, `+dy` down; `precise` is true for point-precise
+    /// devices; `phase` reports the direct-touch gesture lifecycle and `momentum_phase` reports
+    /// post-release coasting).
+    Wheel {
+        dx: f32
+        dy: f32
+        precise: bool
+        phase: ui.ScrollPhase = ui.ScrollPhase.None
+        momentum_phase: ui.ScrollPhase = ui.ScrollPhase.None
+    }
     /// Key pressed while this node holds keyboard focus (`repeat` is true on OS auto-repeat).
     /// Named keys (including `Space`, `Tab`, `Enter`, and `Backspace`) and shortcut chords arrive here rather than as `Text`.
     Key { key: ui.KeyIn, repeat: bool }

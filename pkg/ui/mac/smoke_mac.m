@@ -18,10 +18,18 @@
 #endif
 #import <Foundation/Foundation.h>
 #import <AppKit/NSAccessibilityElement.h>
+#import <AppKit/NSApplication.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
+#import <AppKit/NSMenu.h>
+#import <AppKit/NSMenuItem.h>
+#import <AppKit/NSTextInputClient.h>
+#import <AppKit/NSTextView.h>
+#import <AppKit/NSUserInterfaceValidation.h>
 #import <AppKit/NSView.h>
 #import <AppKit/NSWindow.h>
+#import <Carbon/Carbon.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -4478,6 +4486,538 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     blood_ui_close(h);
     return ok;
 }
+
+static uint32_t smoke_drain_ev_keys(uint64_t h, HostEvent *first_out) {
+    uint32_t count = 0u;
+    HostEvent evs[16];
+    for (int pass = 0; pass < 8; pass++) {
+        uint64_t n = blood_ui_poll(h, 0, evs, 16);
+        for (uint64_t i = 0; i < n; i++) {
+            if (evs[i].kind == 7u) {
+                if (count == 0u && first_out) *first_out = evs[i];
+                count++;
+            }
+        }
+        if (n == 0u) break;
+    }
+    return count;
+}
+
+static void smoke_drain_all_events(uint64_t h) {
+    HostEvent evs[16];
+    for (int pass = 0; pass < 16; pass++) {
+        if (blood_ui_poll(h, 0, evs, 16) == 0u) break;
+    }
+}
+
+static bool smoke_check_edit_validation(
+    NSView *mv,
+    NSArray<NSMenuItem *> *items,
+    const bool *want,
+    const char *label
+) {
+    id<NSMenuItemValidation> menu_val = (id<NSMenuItemValidation>)mv;
+    id<NSUserInterfaceValidations> ui_val = (id<NSUserInterfaceValidations>)mv;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSMenuItem *it = items[i];
+        BOOL got_menu = [menu_val validateMenuItem:it];
+        BOOL got_ui = [ui_val validateUserInterfaceItem:it];
+        BOOL exp = want[i] ? YES : NO;
+        if (got_menu != exp || got_ui != exp) {
+            fprintf(stderr, "edit_responder failed (%s): item=%s want=%d menu=%d ui=%d\n",
+                    label, it.title.UTF8String, exp ? 1 : 0, got_menu ? 1 : 0, got_ui ? 1 : 0);
+            return false;
+        }
+    }
+    return true;
+}
+
+static unsigned short smoke_keycode_for_char(NSWindow *win, unichar target, unsigned short fallback_kc, bool *matched_out) {
+    if (matched_out) *matched_out = false;
+    for (unsigned short kc = 0; kc < 128; kc++) {
+        NSEvent *probe = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                          location:NSZeroPoint
+                                     modifierFlags:0
+                                         timestamp:0.0
+                                      windowNumber:win.windowNumber
+                                           context:nil
+                                        characters:@""
+                       charactersIgnoringModifiers:@""
+                                         isARepeat:NO
+                                           keyCode:kc];
+        if (!probe) continue;
+        NSString *base = [probe charactersByApplyingModifiers:0];
+        if (base.length == 1) {
+            unichar c = [base characterAtIndex:0];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c == target) {
+                if (matched_out) *matched_out = true;
+                return kc;
+            }
+        }
+    }
+    return fallback_kc;
+}
+
+static bool smoke_post_cmd_key(
+    NSWindow *win, NSEventModifierFlags mods, NSString *chars, unsigned short kc, BOOL is_repeat
+) {
+    NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                  location:NSZeroPoint
+                             modifierFlags:mods
+                                 timestamp:0.0
+                              windowNumber:win.windowNumber
+                                   context:nil
+                                characters:chars
+               charactersIgnoringModifiers:chars
+                                 isARepeat:is_repeat
+                                   keyCode:kc];
+    if (!e) return false;
+    [NSApp postEvent:e atStart:NO];
+    return true;
+}
+
+static bool verify_edit_responder(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "edit_responder failed: not on main thread\n");
+        return false;
+    }
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (!NSApp) {
+            fprintf(stderr, "edit_responder failed: no NSApp\n");
+            return false;
+        }
+        const char title[] = "edit-responder";
+        uint64_t h = blood_ui_open(240, 120, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) {
+            fprintf(stderr, "edit_responder failed: open\n");
+            return false;
+        }
+        NSWindow *win = (__bridge NSWindow *)blood_mac_nswindow(h);
+        Class mvCls = NSClassFromString(@"UiMetalView");
+        NSView *mv = nil;
+        if (win && mvCls) {
+            for (NSView *sub in win.contentView.subviews) {
+                if ([sub isKindOfClass:mvCls]) {
+                    mv = sub;
+                    break;
+                }
+            }
+        }
+        if (!win || !mv) {
+            fprintf(stderr, "edit_responder failed: missing window or UiMetalView\n");
+            blood_ui_close(h);
+            return false;
+        }
+        smoke_drain_all_events(h);
+
+        typedef struct {
+            const char *name;
+            SEL sel;
+            uint32_t mods;
+            int32_t key;
+            int32_t hw_kc;
+        } EditActionCase;
+
+        const EditActionCase actions[7] = {
+            { "Undo",       @selector(undo:),      UI_MOD_CMD,                'z',              0                 },
+            { "Redo",       @selector(redo:),      UI_MOD_CMD | UI_MOD_SHIFT, 'z',              0                 },
+            { "Cut",        @selector(cut:),       UI_MOD_CMD,                'x',              0                 },
+            { "Copy",       @selector(copy:),      UI_MOD_CMD,                'c',              0                 },
+            { "Paste",      @selector(paste:),     UI_MOD_CMD,                'v',              0                 },
+            { "Select All", @selector(selectAll:), UI_MOD_CMD,                'a',              0                 },
+            { "Delete",     @selector(delete:),    0u,                        UI_KEY_BACKSPACE, (int32_t)kVK_Delete },
+        };
+
+        // 1. Selector response and validation protocol conformance.
+        for (size_t i = 0; i < 7; i++) {
+            if (![mv respondsToSelector:actions[i].sel]) {
+                fprintf(stderr, "edit_responder failed: UiMetalView does not respond to %s\n", actions[i].name);
+                blood_ui_close(h);
+                return false;
+            }
+        }
+        if (![mv respondsToSelector:@selector(validateMenuItem:)] ||
+            ![mv respondsToSelector:@selector(validateUserInterfaceItem:)] ||
+            ![mv conformsToProtocol:@protocol(NSMenuItemValidation)] ||
+            ![mv conformsToProtocol:@protocol(NSUserInterfaceValidations)]) {
+            fprintf(stderr, "edit_responder failed: missing validation methods or protocol conformance\n");
+            blood_ui_close(h);
+            return false;
+        }
+
+        // Locate real Edit submenu built by build_native_menus.
+        NSMenu *editMenu = nil;
+        for (NSMenuItem *top in [NSApp mainMenu].itemArray) {
+            if (top.submenu && [top.submenu.title isEqualToString:@"Edit"]) {
+                editMenu = top.submenu;
+                break;
+            }
+        }
+        if (!editMenu) {
+            fprintf(stderr, "edit_responder failed: missing Edit menu in mainMenu\n");
+            blood_ui_close(h);
+            return false;
+        }
+        NSMutableArray<NSMenuItem *> *testItems = [NSMutableArray arrayWithCapacity:7];
+        for (size_t i = 0; i < 7; i++) {
+            NSMenuItem *found = nil;
+            for (NSMenuItem *it in editMenu.itemArray) {
+                if (it.action == actions[i].sel) {
+                    found = it;
+                    break;
+                }
+            }
+            if (i < 6 && !found) {
+                fprintf(stderr, "edit_responder failed: Edit menu missing %s\n", actions[i].name);
+                blood_ui_close(h);
+                return false;
+            }
+            if (!found) {
+                found = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:actions[i].name]
+                                                   action:actions[i].sel
+                                            keyEquivalent:@""];
+            }
+            [testItems addObject:found];
+        }
+
+        const bool want_none[7]          = { false, false, false, false, false, false, false };
+        const bool want_unfocused[7]     = { false, false, false, true,  false, false, false };
+        const bool want_caret_only[7]    = { true,  true,  true,  true,  true,  true,  false };
+        const bool want_selected[7]      = { true,  true,  true,  true,  true,  true,  true  };
+
+        UiImeCursor on_cur  = { .x = 12.0f, .y = 14.0f, .w = 2.0f, .h = 16.0f, .sel_start = 2u, .sel_end = 2u, .active = 1u };
+        UiImeCursor sel_cur = { .x = 12.0f, .y = 14.0f, .w = 2.0f, .h = 16.0f, .sel_start = 1u, .sel_end = 4u, .active = 1u };
+        UiImeCursor off_cur = { .x = 0.0f,  .y = 0.0f,  .w = 0.0f, .h = 0.0f,  .sel_start = 0u, .sel_end = 0u, .active = 0u };
+
+        bool ok = true;
+        // 1a. Not first responder: all Edit items disabled (even copy: and even with active selected IME cursor).
+        (void)[win makeFirstResponder:nil];
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_none, "not_fr_unfocused");
+        ok = ok && blood_ui_set_ime_cursor(h, &sel_cur, 1u) == 1u;
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_none, "not_fr_focused");
+        ok = ok && blood_ui_set_ime_cursor(h, &off_cur, 1u) == 1u;
+
+        // 1b. First responder, no field focused: copy: YES, others NO.
+        ok = ok && [win makeFirstResponder:mv];
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_unfocused, "fr_unfocused");
+        id<NSMenuItemValidation> mv_mval = (id<NSMenuItemValidation>)mv;
+        id<NSUserInterfaceValidations> mv_uval = (id<NSUserInterfaceValidations>)mv;
+        NSMenuItem *unknownItem = [[NSMenuItem alloc] initWithTitle:@"Unknown"
+                                                             action:NSSelectorFromString(@"bloodUnknownEditAction:")
+                                                      keyEquivalent:@""];
+        NSMenuItem *nullActionItem = [[NSMenuItem alloc] initWithTitle:@"Null" action:NULL keyEquivalent:@""];
+        id nil_item = nil;
+        if ([mv_mval validateMenuItem:unknownItem] || [mv_uval validateUserInterfaceItem:unknownItem] ||
+            [mv_mval validateMenuItem:nullActionItem] || [mv_uval validateUserInterfaceItem:nullActionItem] ||
+            [mv_uval validateUserInterfaceItem:nil_item]) {
+            fprintf(stderr, "edit_responder failed: unknown/null/nil item unexpectedly validated YES\n");
+            ok = false;
+        }
+
+        // 1c. Delete state (a): focused field with caret only (sel_start == sel_end) ->
+        //     Undo..Select All YES, Delete NO, and direct/tryToPerform delete: pushes 0 events.
+        ok = ok && blood_ui_set_ime_cursor(h, &on_cur, 1u) == 1u;
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_caret_only, "fr_caret_only");
+        if (ok) {
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), testItems[6]);
+            (void)[win.firstResponder tryToPerform:@selector(delete:) with:testItems[6]];
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "edit_responder failed: caret-only delete: unexpectedly pushed EV_KEY\n");
+                ok = false;
+            }
+        }
+        if ([mv_mval validateMenuItem:unknownItem]) {
+            fprintf(stderr, "edit_responder failed: unknown item validated YES while focused\n");
+            ok = false;
+        }
+
+        // 1d. Delete state (b): IME composing (ime_preedit_len > 0) even with non-empty selection ->
+        //     Delete NO, and direct/tryToPerform delete: pushes 0 events.
+        ok = ok && blood_ui_set_ime_cursor(h, &sel_cur, 1u) == 1u;
+        if (ok) {
+            id<NSTextInputClient> ime_client = (id<NSTextInputClient>)mv;
+            [ime_client setMarkedText:@"ka"
+                        selectedRange:NSMakeRange(2, 0)
+                     replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            ok = ok && smoke_check_edit_validation(mv, testItems, want_caret_only, "fr_ime_composing");
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), testItems[6]);
+            (void)[win.firstResponder tryToPerform:@selector(delete:) with:testItems[6]];
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "edit_responder failed: composing delete: unexpectedly pushed EV_KEY\n");
+                ok = false;
+            }
+            [ime_client unmarkText];
+            smoke_drain_all_events(h);
+        }
+
+        // 1e. Delete state (c): non-empty selection (sel_start != sel_end) and not composing ->
+        //     all 7 Edit items YES (including Delete).
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_selected, "fr_selected");
+
+        // 2. Calling each responder action directly AND via win.firstResponder tryToPerform:with:
+        //    pushes exactly 1 expected EV_KEY chord (with sel_cur active so Delete is enabled).
+        for (size_t i = 0; i < 7 && ok; i++) {
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, actions[i].sel, testItems[i]);
+            HostEvent ev = { 0 };
+            uint32_t cnt = smoke_drain_ev_keys(h, &ev);
+            if (cnt != 1u || ev.mods != actions[i].mods || ev.a != actions[i].key ||
+                ev.b != actions[i].hw_kc || ev.t_ns == 0uLL) {
+                fprintf(stderr, "edit_responder failed: direct %s cnt=%u mods=%u a=%d b=%d\n",
+                        actions[i].name, cnt, ev.mods, ev.a, ev.b);
+                ok = false;
+                break;
+            }
+            if (i == 6) {
+                // Rapid second delete: before next cursor update must not push a second Backspace.
+                if ([mv_mval validateMenuItem:testItems[6]]) {
+                    fprintf(stderr, "edit_responder failed: rapid second delete: still validated YES\n");
+                    ok = false;
+                    break;
+                }
+                ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), testItems[6]);
+                if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                    fprintf(stderr, "edit_responder failed: rapid second delete: pushed second Backspace\n");
+                    ok = false;
+                    break;
+                }
+                if (blood_ui_set_ime_cursor(h, &sel_cur, 1u) != 1u) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (win.firstResponder != mv || ![win.firstResponder tryToPerform:actions[i].sel with:testItems[i]]) {
+                fprintf(stderr, "edit_responder failed: firstResponder tryToPerform %s returned NO\n", actions[i].name);
+                ok = false;
+                break;
+            }
+            ev = (HostEvent){ 0 };
+            cnt = smoke_drain_ev_keys(h, &ev);
+            if (cnt != 1u || ev.mods != actions[i].mods || ev.a != actions[i].key ||
+                ev.b != actions[i].hw_kc || ev.t_ns == 0uLL) {
+                fprintf(stderr, "edit_responder failed: tryToPerform %s cnt=%u mods=%u a=%d b=%d\n",
+                        actions[i].name, cnt, ev.mods, ev.a, ev.b);
+                ok = false;
+                break;
+            }
+        }
+
+        // 2b. Hosted native sibling (NSTextView) as first responder: UiMetalView validates NO for
+        //     all Edit items and responder-chain actions run on NSTextView (never touching the real
+        //     system pasteboard and never leaking into Blood's inbox).
+        if (ok) {
+            ok = ok && blood_ui_set_ime_cursor(h, &sel_cur, 1u) == 1u;
+            NSTextView *nativeText = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 120, 40)];
+            nativeText.string = @"native";
+            [nativeText setSelectedRange:NSMakeRange(0, 6)];
+            [win.contentView addSubview:nativeText];
+            ok = ok && [win makeFirstResponder:nativeText];
+            ok = ok && smoke_check_edit_validation(mv, testItems, want_none, "hosted_sibling_fr");
+            smoke_drain_all_events(h);
+            SEL sib_sels[3] = { @selector(selectAll:), @selector(delete:), @selector(undo:) };
+            for (size_t i = 0; i < 3 && ok; i++) {
+                (void)[win.firstResponder tryToPerform:sib_sels[i] with:nil];
+                if (i == 1 && [nativeText.string length] != 0u) {
+                    fprintf(stderr, "edit_responder failed: hosted sibling delete: did not clear NSTextView (len=%lu)\n",
+                            (unsigned long)[nativeText.string length]);
+                    ok = false;
+                }
+            }
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "edit_responder failed: hosted sibling edit action leaked into Blood inbox\n");
+                ok = false;
+            }
+            [nativeText removeFromSuperview];
+            ok = ok && [win makeFirstResponder:mv];
+        }
+
+        // 2c. Deactivating field (even with non-empty stale sel_start != sel_end) returns to
+        //     copy:-only and direct delete: pushes 0 events.
+        UiImeCursor off_sel_cur = { .x = 0.0f, .y = 0.0f, .w = 0.0f, .h = 0.0f, .sel_start = 1u, .sel_end = 4u, .active = 0u };
+        ok = ok && blood_ui_set_ime_cursor(h, &off_sel_cur, 1u) == 1u;
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_unfocused, "fr_inactive_with_sel");
+        if (ok) {
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), testItems[6]);
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "edit_responder failed: inactive-with-sel delete: unexpectedly pushed EV_KEY\n");
+                ok = false;
+            }
+        }
+        ok = ok && blood_ui_set_ime_cursor(h, &off_cur, 1u) == 1u;
+        ok = ok && smoke_check_edit_validation(mv, testItems, want_unfocused, "fr_unfocused_again");
+
+        // 3. Real keyboard key equivalents must NOT double-fire (unfocused and field-focused).
+        typedef struct {
+            const char *name;
+            NSEventModifierFlags ns_mods;
+            NSString *chars;
+            unsigned short fallback_kc;
+            uint32_t want_mods;
+            int32_t want_a;
+        } ChordCase;
+
+        const ChordCase chords[6] = {
+            { "Cmd+C",       NSEventModifierFlagCommand,                           @"c", kVK_ANSI_C, UI_MOD_CMD,                'c' },
+            { "Cmd+V",       NSEventModifierFlagCommand,                           @"v", kVK_ANSI_V, UI_MOD_CMD,                'v' },
+            { "Cmd+X",       NSEventModifierFlagCommand,                           @"x", kVK_ANSI_X, UI_MOD_CMD,                'x' },
+            { "Cmd+Z",       NSEventModifierFlagCommand,                           @"z", kVK_ANSI_Z, UI_MOD_CMD,                'z' },
+            { "Shift+Cmd+Z", NSEventModifierFlagCommand | NSEventModifierFlagShift, @"Z", kVK_ANSI_Z, UI_MOD_CMD | UI_MOD_SHIFT, 'z' },
+            { "Cmd+A",       NSEventModifierFlagCommand,                           @"a", kVK_ANSI_A, UI_MOD_CMD,                'a' },
+        };
+        unsigned short chord_kcs[6];
+        bool chord_exact[6];
+        for (size_t i = 0; i < 6; i++) {
+            chord_kcs[i] = smoke_keycode_for_char(win, (unichar)chords[i].want_a, chords[i].fallback_kc, &chord_exact[i]);
+        }
+
+        for (int focused = 0; focused < 2 && ok; focused++) {
+            UiImeCursor c = focused ? on_cur : off_cur;
+            ok = ok && blood_ui_set_ime_cursor(h, &c, 1u) == 1u;
+            for (size_t i = 0; i < 6 && ok; i++) {
+                smoke_drain_all_events(h);
+                if (!smoke_post_cmd_key(win, chords[i].ns_mods, chords[i].chars, chord_kcs[i], NO)) {
+                    ok = false;
+                    break;
+                }
+                HostEvent ev = { 0 };
+                uint32_t cnt = smoke_drain_ev_keys(h, &ev);
+                if (cnt != 1u || ev.mods != chords[i].want_mods ||
+                    (chord_exact[i] && ev.a != chords[i].want_a) ||
+                    ev.b != (int32_t)chord_kcs[i]) {
+                    fprintf(stderr, "edit_responder failed: key %s focused=%d cnt=%u mods=%u a=%d b=%d\n",
+                            chords[i].name, focused, cnt, ev.mods, ev.a, ev.b);
+                    ok = false;
+                }
+            }
+        }
+
+        // 3b. Repeated Cmd+V while field-focused still delivers exactly 1 EV_KEY with UI_MOD_REPEAT.
+        if (ok) {
+            smoke_drain_all_events(h);
+            if (!smoke_post_cmd_key(win, NSEventModifierFlagCommand, @"v", chord_kcs[1], YES)) {
+                ok = false;
+            } else {
+                HostEvent ev = { 0 };
+                uint32_t cnt = smoke_drain_ev_keys(h, &ev);
+                if (cnt != 1u || ev.mods != (UI_MOD_CMD | UI_MOD_REPEAT) ||
+                    (chord_exact[1] && ev.a != 'v') ||
+                    ev.b != (int32_t)chord_kcs[1]) {
+                    fprintf(stderr, "edit_responder failed: repeat Cmd+V cnt=%u mods=%u a=%d b=%d\n",
+                            cnt, ev.mods, ev.a, ev.b);
+                    ok = false;
+                }
+            }
+        }
+
+        // 3c. Direct [win performKeyEquivalent:] for Cmd+C does not double-fire or push a stray event.
+        if (ok) {
+            smoke_drain_all_events(h);
+            NSEvent *cmdC = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                             location:NSZeroPoint
+                                        modifierFlags:NSEventModifierFlagCommand
+                                            timestamp:0.0
+                                         windowNumber:win.windowNumber
+                                              context:nil
+                                           characters:@"c"
+                          charactersIgnoringModifiers:@"c"
+                                            isARepeat:NO
+                                              keyCode:chord_kcs[0]];
+            if (!cmdC || [win performKeyEquivalent:cmdC] || smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "edit_responder failed: win performKeyEquivalent: Cmd+C unexpectedly fired\n");
+                ok = false;
+            }
+        }
+
+        // 3d. Even if an app installs a custom submenu (not g_edit_menu) binding Cmd+C / Cmd+V to mv,
+        //     menu_bar_perform_key + blood_ui_poll still emit exactly 1 EV_KEY (never 2).
+        if (ok) {
+            NSMenu *bar = [NSApp mainMenu];
+            NSMenuItem *customTop = [[NSMenuItem alloc] initWithTitle:@"CustomEditTest" action:NULL keyEquivalent:@""];
+            NSMenu *customSub = [[NSMenu alloc] initWithTitle:@"CustomEditTest"];
+            NSMenuItem *cCopy = [customSub addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+            cCopy.target = mv;
+            NSMenuItem *cPaste = [customSub addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+            cPaste.target = mv;
+            customTop.submenu = customSub;
+            [bar addItem:customTop];
+
+            // Unfocused: Copy validates YES and fires once via custom menu (1 EV_KEY, no double-fire);
+            // Paste validates NO so AppKit's performKeyEquivalent: swallows the disabled item (0 EV_KEY).
+            ok = ok && blood_ui_set_ime_cursor(h, &off_cur, 1u) == 1u;
+            smoke_drain_all_events(h);
+            if (ok) {
+                if (!smoke_post_cmd_key(win, NSEventModifierFlagCommand, @"c", chord_kcs[0], NO)) {
+                    ok = false;
+                } else {
+                    HostEvent ev = { 0 };
+                    uint32_t cnt = smoke_drain_ev_keys(h, &ev);
+                    if (cnt != 1u || ev.mods != UI_MOD_CMD || ev.a != 'c') {
+                        fprintf(stderr, "edit_responder failed: custom menu Cmd+C cnt=%u mods=%u a=%d\n", cnt, ev.mods, ev.a);
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                if (!smoke_post_cmd_key(win, NSEventModifierFlagCommand, @"v", chord_kcs[1], NO)) {
+                    ok = false;
+                } else {
+                    HostEvent ev = { 0 };
+                    uint32_t cnt = smoke_drain_ev_keys(h, &ev);
+                    if (cnt != 0u) {
+                        fprintf(stderr, "edit_responder failed: custom menu unfocused Cmd+V cnt=%u mods=%u a=%d\n", cnt, ev.mods, ev.a);
+                        ok = false;
+                    }
+                }
+            }
+            // Focused: Paste handled by custom menu (1 EV_KEY, no double-fire).
+            ok = ok && blood_ui_set_ime_cursor(h, &on_cur, 1u) == 1u;
+            if (ok) {
+                if (!smoke_post_cmd_key(win, NSEventModifierFlagCommand, @"v", chord_kcs[1], NO)) {
+                    ok = false;
+                } else {
+                    HostEvent ev = { 0 };
+                    uint32_t cnt = smoke_drain_ev_keys(h, &ev);
+                    if (cnt != 1u || ev.mods != UI_MOD_CMD || ev.a != 'v') {
+                        fprintf(stderr, "edit_responder failed: custom menu focused Cmd+V cnt=%u mods=%u a=%d\n", cnt, ev.mods, ev.a);
+                        ok = false;
+                    }
+                }
+            }
+            [bar removeItem:customTop];
+        }
+
+        // 4. Headless windowless UiMetalView and detached shellHandle == 0 safety.
+        if (ok) {
+            uint64_t hd = blood_ui_open(120, 80, (const uint8_t *)title, sizeof(title) - 1,
+                UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+            if (!hd) {
+                ok = false;
+            } else {
+                NSView *hv = [[mvCls alloc] initWithFrame:NSMakeRect(0, 0, 120, 80)];
+                hv.shellHandle = hd;
+                ok = ok && smoke_check_edit_validation(hv, testItems, want_unfocused, "headless_unfocused");
+                ok = ok && blood_ui_set_ime_cursor(hd, &on_cur, 1u) == 1u;
+                ok = ok && smoke_check_edit_validation(hv, testItems, want_caret_only, "headless_caret_only");
+                ok = ok && blood_ui_set_ime_cursor(hd, &sel_cur, 1u) == 1u;
+                ok = ok && smoke_check_edit_validation(hv, testItems, want_selected, "headless_selected");
+                hv.shellHandle = 0uLL;
+                ok = ok && smoke_check_edit_validation(hv, testItems, want_none, "headless_detached");
+                ((void (*)(id, SEL, id))objc_msgSend)(hv, @selector(copy:), nil);
+                ok = ok && smoke_drain_ev_keys(hd, NULL) == 0u;
+                blood_ui_close(hd);
+            }
+        }
+
+        blood_ui_close(h);
+        return ok;
+    }
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -4504,9 +5044,10 @@ int main(int argc, char **argv) {
             bool icon_wake = ui_shell_test_icon_ready_wake();
             bool ime_repeat = ui_shell_test_ime_repeat();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
+            bool edit_responder = verify_edit_responder();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s edit_responder=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
@@ -4514,8 +5055,9 @@ int main(int argc, char **argv) {
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
+                   edit_responder ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && edit_responder && color_emoji ? 0 : 1;
         }
     }
 #endif

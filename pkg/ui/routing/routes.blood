@@ -144,6 +144,9 @@ pub struct FrameData {
     scrolls: Vec<ScrollRange>
     editors: Vec<EditorTarget>
     fields: Vec<DisplayedField>
+    selectables: Vec<DisplayedSelectable> = []
+    select_lines: Vec<SelectableLine> = []
+    select_stops: Vec<SelectableStop> = []
     drags: Vec<DisplayedRect>
     inputs: Vec<DisplayedRect> = []
     first_clicks: Vec<FirstClickTarget> = []
@@ -157,6 +160,9 @@ fn FrameData.new(cap: u64) -> FrameData {
         scrolls: Vec.with_capacity(cap)
         editors: Vec.with_capacity(cap)
         fields: Vec.with_capacity(cap)
+        selectables: Vec.new<DisplayedSelectable>()
+        select_lines: Vec.new<SelectableLine>()
+        select_stops: Vec.new<SelectableStop>()
         drags: Vec.with_capacity(cap)
         inputs: Vec.with_capacity(cap)
         first_clicks: Vec.with_capacity(cap)
@@ -236,6 +242,9 @@ pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     r.pointer_frame.block = r.displayed.block
     copy_vec(mut r.pointer_frame.scrolls, r.displayed.scrolls)
     copy_vec(mut r.pointer_frame.fields, r.displayed.fields)
+    copy_vec(mut r.pointer_frame.selectables, r.displayed.selectables)
+    copy_vec(mut r.pointer_frame.select_lines, r.displayed.select_lines)
+    copy_vec(mut r.pointer_frame.select_stops, r.displayed.select_stops)
     copy_vec(mut r.pointer_frame.drags, r.displayed.drags)
     copy_vec(mut r.pointer_frame.inputs, r.displayed.inputs)
     copy_vec(mut r.pointer_frame.first_clicks, r.displayed.first_clicks)
@@ -355,7 +364,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
     if h.kind is .Button {
-        if !is_decorative_input_node(decl, h.node.to_u64()) {
+        if target.action != Action.Selectable.to_u32() && !is_decorative_input_node(decl, h.node.to_u64()) {
             r.staged.tabs.push(TabStop { target, kind: tab_stop_kind_of(decl, h.node.to_u64(), target) })
         }
         if decl.has_first_click {
@@ -368,6 +377,8 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
     } else if target.action == Action.Field.to_u32() {
         push_field(mut r, target, decl, laid, shown, fields, stops, mut slide)
+    } else if target.action == Action.Selectable.to_u32() {
+        push_selectable_route(mut r, target, shown)
     } else if is_draggable_node(decl, h.node.to_u64()) {
         let i = h.node.to_u64()
         let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
@@ -485,7 +496,7 @@ priv fn collect_modal_backdrops(d: Decl, s: Shown, vw: f32, vh: f32, mut out: Ve
 
 @budget(max_heap_allocs: 0)
 priv fn is_occlusion_target(d: Decl, i: u64, focus: ui.Id) -> bool {
-    d.kind[i] is .Button || d.msg[i] is .Some(_) || is_draggable_node(d, i) || is_input_handler_node(d, i) || (!focus.is_none() && d.id[i] == focus)
+    d.kind[i] is .Button || d.msg[i] is .Some(_) || is_draggable_node(d, i) || is_input_handler_node(d, i) || is_selectable_text_node(d, i) || (!focus.is_none() && d.id[i] == focus)
 }
 
 @budget(max_heap_allocs: 0)
@@ -516,6 +527,9 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.staged.scrolls.clear()
     r.staged.editors.clear()
     r.staged.fields.clear()
+    r.staged.selectables.clear()
+    r.staged.select_lines.clear()
+    r.staged.select_stops.clear()
     r.staged.drags.clear()
     r.staged.inputs.clear()
     r.staged.first_clicks.clear()
@@ -604,6 +618,9 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
         r.staged.top_modal = .None
         r.staged.keys.clear()
         r.staged.occluded.clear()
+        r.staged.selectables.clear()
+        r.staged.select_lines.clear()
+        r.staged.select_stops.clear()
         r.prepared = .None
         return .None
     }
@@ -623,6 +640,9 @@ pub fn Routing.submit(mut r: Routing, mut latch: ui.authority.DisplayedLatch, re
     r.staged.top_modal = .None
     r.staged.keys.clear()
     r.staged.occluded.clear()
+    r.staged.selectables.clear()
+    r.staged.select_lines.clear()
+    r.staged.select_stops.clear()
     r.prepared = .None
     true
 }
@@ -643,6 +663,9 @@ pub fn Routing.confirm(mut r: Routing, mut latch: ui.authority.DisplayedLatch,
     r.submitted.top_modal = .None
     r.submitted.keys.clear()
     r.submitted.occluded.clear()
+    r.submitted.selectables.clear()
+    r.submitted.select_lines.clear()
+    r.submitted.select_stops.clear()
     true
 }
 

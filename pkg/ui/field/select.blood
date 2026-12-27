@@ -1,0 +1,1997 @@
+/// Engine-owned, read-only GPU selectable text (`View.selectable_text`):
+/// single-selection-per-window state, single-line and wrapped multi-line line layout,
+/// exact measured `(byte, x)` cluster stops for proportional fonts and `Style.text_cut`,
+/// pointer hit-testing (drag, double-click word, triple-click line/paragraph, Shift+click),
+/// keyboard selection (`Shift+Left/Right/Up/Down`, `Opt+Shift+Left/Right`, `Cmd+Shift+Left/Right`,
+/// `Cmd+A`, `Cmd+C`, `Escape`), offscreen selection survival, relayout survival, automatic clear
+/// on text change, I-beam hover cursor, and highlight quad emission into `Shown.field_paints`
+/// (behind text glyphs in the same draw band).
+namespace ui
+
+/// Read-only snapshot of the window's active `View.selectable_text` selection in UTF-8 byte
+/// offsets relative to the node's full text (always snapped to extended grapheme-cluster
+/// boundaries).
+@derive(Eq, Show, Copy)
+pub struct TextSelectionSpan {
+    pub id: ui.Id
+    pub anchor: u32
+    pub focus: u32
+    pub lo: u32
+    pub hi: u32
+}
+
+namespace ui.engine
+
+/// Compact line span emitted by `HostTextOps.wrap_lines` relative to a node's `text_at` (`16` bytes).
+@derive(Eq, Copy)
+pub struct WrappedSpan {
+    byte_lo: u32
+    trim_hi: u32
+    byte_hi: u32
+    width: f32
+}
+
+/// One measured cluster stop on a visible `View.selectable_text` line (`8` bytes):
+/// `byte` is a UTF-8 byte offset relative to the node's `text_at` and `x` is its advance in
+/// points relative to `SelectableLine.x`.
+@derive(Eq, Copy)
+pub struct SelectableStop {
+    byte: u32
+    x: f32
+}
+
+/// One laid-out visual line of a visible `View.selectable_text` node in window logical points (`36` bytes).
+@derive(Eq, Copy)
+pub struct SelectableLine {
+    byte_lo: u32
+    trim_hi: u32
+    byte_hi: u32
+    first_stop: u32
+    stop_count: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+/// Confirmed identity, content fingerprint, and line-table slice of one visible
+/// `View.selectable_text` node (`40` bytes, `<= 64` byte Copy limit).
+@derive(Copy)
+pub struct DisplayedSelectable {
+    key: u64
+    text_hash_a: u64
+    text_hash_b: u64
+    text_len: u32
+    first_line: u32
+    line_count: u32
+}
+
+/// Exact 64-byte cache key matching one visible `View.selectable_text` node's layout & clip inputs
+/// across adjacent frames so unchanged lines/stops copy straight from `prev` without re-shaping
+/// and scrolled wrapped nodes reuse `prev`'s wrapped line spans without re-wrapping.
+@derive(Eq, Copy)
+pub struct SelectableCacheKey {
+    key: u64
+    text_hash_a: u64
+    text_hash_b: u64
+    text_len: u32
+    font_meta: u32
+    tr_x: f32
+    tr_y: f32
+    tr_w_bits: u32
+    tr_h_bits: u32
+    clip_top_bits: u32
+    clip_bot_bits: u32
+    cut_prefix: u32
+    cut_suffix_ell: u32
+}
+
+priv const SELECT_DEFAULT_R: u8 = 88u8
+priv const SELECT_DEFAULT_G: u8 = 132u8
+priv const SELECT_DEFAULT_B: u8 = 255u8
+priv const SELECT_DEFAULT_A: f32 = 0.32
+priv const SELECT_SIG_SEED_B: u64 = 0x9E3779B97F4A7C15u64
+priv const SELECT_EMPTY_LINE_W: f32 = 4.0
+
+/// Dual 64-bit fingerprint `(hash_a, hash_b, avail_len)` over `bytes[at..at + len]`.
+/// Used to clear stale selections automatically whenever a `selectable_text` node's text changes
+/// and to reject stale confirmed pointer hits across rebuilds.
+pub fn selectable_text_sig(bytes: [u8], at: u32, len: u32) -> (u64, u64, u32) {
+    let base = at.to_u64()
+    let n = bytes.len()
+    let avail: u64 = if base <= n && len.to_u64() <= n - base { len.to_u64() } else { 0u64 }
+    let ha: u64 = std.hash.FNV_BASIS
+    let hb: u64 = SELECT_SIG_SEED_B ^ avail
+    for k in 0u64..avail {
+        let b = bytes[base + k].to_u64()
+        ha = (ha ^ b).wrapping_mul(std.hash.FNV_PRIME)
+        hb = std.rand.splitmix_mix(hb ^ (b.wrapping_add(k.wrapping_mul(0xBF58476D1CE4E5B9u64))))
+    }
+    (ha, hb, avail.to_u32())
+}
+
+priv fn select_avail(bytes: [u8], at: u32, len: u32) -> u32 {
+    let base = at.to_u64()
+    let n = bytes.len()
+    if base <= n && len.to_u64() <= n - base { len } else { 0u32 }
+}
+
+priv fn select_snap_u32(bytes: [u8], at: u32, len: u32, pos: u32) -> u32 {
+    let avail = select_avail(bytes, at, len).to_u64()
+    ui.edit_snap(bytes, at.to_u64(), avail, pos.to_u64()).to_u32()
+}
+
+priv fn select_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { lo } else if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn selectable_bg_of(decl: ui.engine.Decl, node: u64) -> ui.Color {
+    let target = node.to_u32()
+    for sb in decl.select_bgs {
+        if sb.node == target { return sb.color }
+    }
+    ui.Color.srgb(SELECT_DEFAULT_R, SELECT_DEFAULT_G, SELECT_DEFAULT_B, SELECT_DEFAULT_A)
+}
+
+priv fn selectable_text_align(st: ui.Style, font: ui.Font) -> ui.TextAlign {
+    match st.text_align {
+        .Some(a) => a
+        .None => font.align
+    }
+}
+
+priv fn selectable_align_x(align: ui.TextAlign, box_x: f32, box_w: f32, line_w: f32) -> f32 {
+    if !(line_w < box_w) { return box_x }
+    match align {
+        .Left => box_x
+        .Center => box_x + (box_w - line_w) * 0.5
+        .Right => box_x + (box_w - line_w)
+    }
+}
+
+priv fn selectable_node_valid(d: ui.engine.Decl, s: ui.engine.Shown, id: ui.Id) -> Option<u64> {
+    if !d.has_selectable || id.is_none() { return .None }
+    let node = d.find(id)?
+    let i = node.to_u64()
+    if i >= d.len() || i >= s.id.len() || i >= s.presented.len() || i >= s.alpha.len() || i >= s.style.len() || i >= s.clip.len() {
+        return .None
+    }
+    if s.id[i] != id || !(d.kind[i] is ui.engine.Kind.Text) || !is_selectable_text_node(d, i) {
+        return .None
+    }
+    if !std.f32.is_finite(s.alpha[i]) || !(s.alpha[i] > 0.0) { return .None }
+    if has_any_disabled(d) && is_disabled_node(d, i) { return .None }
+    if focus_occluded(d, s, id) { return .None }
+    .Some(i)
+}
+
+priv fn hits_contain_id(hits: [ui.engine.Hit], id: ui.Id) -> bool {
+    for h in hits {
+        if h.id == id && h.kind is ui.engine.Kind.Button { return true }
+    }
+    false
+}
+
+/// Returns `PointerCursor.Text` (I-beam) when hovering a visible, hit-projected, non-occluded
+/// `View.selectable_text` node (or actively dragging a valid non-occluded selection), and
+/// `PointerCursor.Default` otherwise. Never overrides an active `eph.drag` gesture (such as a
+/// splitter drag passing over selectable text).
+pub fn desired_selectable_cursor(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    hits: [ui.engine.Hit],
+    eph: ui.engine.Ephemera,
+) -> ui.PointerCursor {
+    if !decl.has_selectable { return ui.PointerCursor.Default }
+    if !(eph.drag is .None) { return ui.PointerCursor.Default }
+    if eph.text_sel is .Some(sel) && sel.dragging {
+        if selectable_node_valid(decl, shown, sel.id) is .Some(_) {
+            return ui.PointerCursor.Text
+        }
+    }
+    if !eph.hover.is_none() {
+        if selectable_node_valid(decl, shown, eph.hover) is .Some(i) {
+            let vis = clip_to(shown.clip[i], shown.presented[i])
+            if vis.w > 0.0 && vis.h > 0.0 && hits_contain_id(hits, eph.hover) {
+                return ui.PointerCursor.Text
+            }
+        }
+    }
+    ui.PointerCursor.Default
+}
+
+/// Clears `eph.text_sel` when the selected node disappeared, became disabled/occluded,
+/// or its text bytes changed. Preserves selection when the node is merely scrolled offscreen.
+pub fn reconcile_text_selection(decl: ui.engine.Decl, shown: ui.engine.Shown, mut eph: ui.engine.Ephemera) -> bool {
+    let .Some(sel) = eph.text_sel else { return false }
+    let .Some(i) = selectable_node_valid(decl, shown, sel.id) else {
+        eph.text_sel = .None
+        return true
+    }
+    let (ha, hb, len) = selectable_text_sig(decl.bytes.view_of(), decl.text_at[i], decl.text_len[i])
+    if ha != sel.text_hash_a || hb != sel.text_hash_b || len != sel.text_len {
+        eph.text_sel = .None
+        return true
+    }
+    false
+}
+
+priv fn trim_trailing_spaces(bytes: [u8], lo: u64, hi: u64) -> u64 {
+    let t = hi
+    while t > lo && bytes[t - 1u64] == ' ' { t = t - 1u64 }
+    t
+}
+
+/// Breaks a single word `bytes[w0..w1)` into grapheme-cluster segments fitting within `max_w`
+/// (always advancing by at least one extended grapheme cluster per line, stopping at `max_lines`).
+priv fn push_broken_word_lines<T: ui.engine.TextSystem>(
+    text: T,
+    font: ui.Font,
+    bytes: Vec<u8>,
+    base: u64,
+    w0: u64,
+    w1: u64,
+    max_w: f32,
+    max_lines: u64,
+    mut out: Vec<ui.engine.WrappedSpan>,
+) -> (u64, u64, f32, bool) needs { HostTextOps } {
+    let view = bytes.view_of()
+    let pos = w0
+    loop {
+        if max_lines > 0u64 && out.len() >= max_lines {
+            return (pos, pos, 0.0, true)
+        }
+        let next = ui.next_utf8_cluster(view, pos, w1)
+        let seg_end = next
+        let seg_w = ui.nonneg_f32(text_line(text, font, bytes, pos.to_u32(), (seg_end - pos).to_u32()).w)
+        while seg_end < w1 {
+            let cand = ui.next_utf8_cluster(view, seg_end, w1)
+            let cw = ui.nonneg_f32(text_line(text, font, bytes, pos.to_u32(), (cand - pos).to_u32()).w)
+            if cw > max_w { break }
+            seg_end = cand
+            seg_w = cw
+        }
+        if seg_end >= w1 {
+            return (pos, w1, seg_w, false)
+        }
+        out.push(ui.engine.WrappedSpan {
+            byte_lo: (pos - base).to_u32()
+            trim_hi: (seg_end - base).to_u32()
+            byte_hi: (seg_end - base).to_u32()
+            width: seg_w
+        })
+        pos = seg_end
+    }
+}
+
+/// Pure `TextSystem` greedy word-wrapper matching `OutlineText.wrap` and `WrapCursor`
+/// on grapheme cluster boundaries, preserving leading spaces and stopping early at `max_lines`.
+priv fn wrap_lines_text_system<T: ui.engine.TextSystem>(
+    text: T,
+    font: ui.Font,
+    bytes: Vec<u8>,
+    space_bytes: Vec<u8>,
+    at: u32,
+    len: u32,
+    max_w: f32,
+    max_lines: u64,
+    mut out: Vec<ui.engine.WrappedSpan>,
+) needs { HostTextOps } {
+    out.clear()
+    let view = bytes.view_of()
+    let avail = select_avail(view, at, len).to_u64()
+    let base = at.to_u64()
+    let lim = base + avail
+    if avail == 0u64 {
+        out.push(ui.engine.WrappedSpan { byte_lo: 0u32, trim_hi: 0u32, byte_hi: 0u32, width: 0.0 })
+        return
+    }
+    let space_w = if space_bytes.len() > 0u64 {
+        ui.nonneg_f32(text_line(text, font, space_bytes, 0u32, 1u32).w)
+    } else {
+        font.effective_pt() * 0.5
+    }
+    let eff_w = if max_w > 0.0 { max_w } else { 1.0 }
+    let line_lo = base
+    let line_hi = base
+    let cur_w: f32 = 0.0
+    let sp_count: u64 = 0u64
+    let sp_start = base
+    let pos = base
+    while pos < lim {
+        if max_lines > 0u64 && out.len() >= max_lines { return }
+        let b = view[pos]
+        if b == ' ' {
+            if sp_count == 0u64 { sp_start = pos }
+            sp_count = sp_count + 1u64
+            pos = pos + 1u64
+            continue
+        }
+        if b == '\n' || b == '\r' {
+            let nl_end = if b == '\r' && pos + 1u64 < lim && view[pos + 1u64] == '\n' { pos + 2u64 } else { pos + 1u64 }
+            let trim_end = trim_trailing_spaces(view, line_lo, line_hi)
+            let trim_w = if trim_end == line_hi { cur_w } else { ui.nonneg_f32(text_line(text, font, bytes, line_lo.to_u32(), (trim_end - line_lo).to_u32()).w) }
+            out.push(ui.engine.WrappedSpan {
+                byte_lo: (line_lo - base).to_u32()
+                trim_hi: (trim_end - base).to_u32()
+                byte_hi: (nl_end - base).to_u32()
+                width: trim_w
+            })
+            pos = nl_end
+            line_lo = nl_end
+            line_hi = nl_end
+            cur_w = 0.0
+            sp_count = 0u64
+            continue
+        }
+        let w0 = pos
+        while pos < lim && view[pos] != ' ' && view[pos] != '\n' && view[pos] != '\r' {
+            let next = ui.next_utf8_cluster(view, pos, lim)
+            pos = if next > pos { next } else { pos + 1u64 }
+        }
+        let w1 = pos
+        let word_w = ui.nonneg_f32(text_line(text, font, bytes, w0.to_u32(), (w1 - w0).to_u32()).w)
+        let sp_w = space_w * sp_count.to_f32()
+        if line_hi > line_lo {
+            let cand_w = cur_w + sp_w + word_w
+            if !(cand_w > eff_w) {
+                line_hi = w1
+                cur_w = cand_w
+                sp_count = 0u64
+                continue
+            }
+            let trim_end = trim_trailing_spaces(view, line_lo, line_hi)
+            let trim_w = if trim_end == line_hi { cur_w } else { ui.nonneg_f32(text_line(text, font, bytes, line_lo.to_u32(), (trim_end - line_lo).to_u32()).w) }
+            out.push(ui.engine.WrappedSpan {
+                byte_lo: (line_lo - base).to_u32()
+                trim_hi: (trim_end - base).to_u32()
+                byte_hi: (w0 - base).to_u32()
+                width: trim_w
+            })
+            if max_lines > 0u64 && out.len() >= max_lines { return }
+            line_lo = w0
+            line_hi = w0
+            cur_w = 0.0
+            sp_count = 0u64
+        } else if sp_count > 0u64 {
+            if !(sp_w + word_w > eff_w) {
+                line_lo = sp_start
+                line_hi = w1
+                cur_w = sp_w + word_w
+                sp_count = 0u64
+                continue
+            }
+            // Preserve leading spaces on a wrapped line instead of dropping bytes `sp_start..w0`.
+            out.push(ui.engine.WrappedSpan {
+                byte_lo: (sp_start - base).to_u32()
+                trim_hi: (sp_start - base).to_u32()
+                byte_hi: (w0 - base).to_u32()
+                width: 0.0
+            })
+            if max_lines > 0u64 && out.len() >= max_lines { return }
+            line_lo = w0
+            line_hi = w0
+            cur_w = 0.0
+            sp_count = 0u64
+        }
+        if !(word_w > eff_w) {
+            line_lo = w0
+            line_hi = w1
+            cur_w = word_w
+        } else {
+            let (rem_lo, rem_hi, rem_w, hit_cap) = push_broken_word_lines(text, font, bytes, base, w0, w1, eff_w, max_lines, mut out)
+            if hit_cap { return }
+            line_lo = rem_lo
+            line_hi = rem_hi
+            cur_w = rem_w
+        }
+    }
+    if max_lines > 0u64 && out.len() >= max_lines { return }
+    let trim_end = trim_trailing_spaces(view, line_lo, line_hi)
+    let trim_w = if trim_end == line_hi { cur_w } else { ui.nonneg_f32(text_line(text, font, bytes, line_lo.to_u32(), (trim_end - line_lo).to_u32()).w) }
+    out.push(ui.engine.WrappedSpan {
+        byte_lo: (line_lo - base).to_u32()
+        trim_hi: (trim_end - base).to_u32()
+        byte_hi: avail.to_u32()
+        width: trim_w
+    })
+}
+
+priv fn find_text_cut_at(shown: ui.engine.Shown, node: u64) -> Option<ui.engine.TextCutSpan> {
+    let target = node.to_u32()
+    for c in shown.text_cuts {
+        if c.node == target { return .Some(c.span) }
+        if c.node > target { break }
+    }
+    .None
+}
+
+/// Emits real measured `(byte, x)` cluster stops for a normal (non-truncated) visual line
+/// `byte_lo..=trim_hi` into `stops`, returning `(first_stop, stop_count, visual_width)`.
+/// Uses single-pass `WindowHost.field_offsets` via `text_line_stops` when available (kerning-,
+/// ligature-, and RTL/BiDi-accurate on macOS CoreText for lines of any length), falling back to
+/// exact LTR cumulative `TextSystem.line` prefix measurements on hosts without `field_offsets`.
+priv fn emit_line_stops_normal<T: ui.engine.TextSystem>(
+    text: T,
+    font: ui.Font,
+    bytes: Vec<u8>,
+    at: u32,
+    byte_lo: u32,
+    trim_hi: u32,
+    line_w: f32,
+    box_w: f32,
+    mut stop_bytes: Vec<u64>,
+    mut stop_xs: Vec<f32>,
+    mut stops: Vec<ui.engine.SelectableStop>,
+) -> (u32, u32, f32) needs { HostTextOps } {
+    let first = stops.len().to_u32()
+    let clamped_in = select_clamp_f32(line_w, 0.0, box_w)
+    if trim_hi <= byte_lo {
+        stops.push(ui.engine.SelectableStop { byte: byte_lo, x: 0.0 })
+        return (first, 1u32, 0.0)
+    }
+    let view = bytes.view_of()
+    let base = at.to_u64()
+    let lo = base + byte_lo.to_u64()
+    let hi = base + trim_hi.to_u64()
+    if hi > view.len() {
+        stops.push(ui.engine.SelectableStop { byte: byte_lo, x: 0.0 })
+        return (first, 1u32, clamped_in)
+    }
+    stop_bytes.clear()
+    stop_bytes.push(0u64)
+    let p = lo
+    while p < hi {
+        let nx = ui.next_utf8_cluster(view, p, hi)
+        let next = if nx > p { nx } else { p + 1u64 }
+        stop_bytes.push(next - lo)
+        p = next
+    }
+    let count = stop_bytes.len()
+    stop_xs.clear()
+    for _k in 0u64..count { stop_xs.push(0.0) }
+    if text_line_stops(font, view[lo..hi], stop_bytes.view_of(), mut stop_xs.view_of_mut()) {
+        let max_x: f32 = 0.0
+        for k in 0u64..count {
+            let rel = byte_lo + stop_bytes[k].to_u32()
+            let x = select_clamp_f32(stop_xs[k], 0.0, box_w)
+            if x > max_x { max_x = x }
+            stops.push(ui.engine.SelectableStop { byte: rel, x })
+        }
+        return (first, stops.len().to_u32() - first, max_x)
+    }
+    stops.push(ui.engine.SelectableStop { byte: byte_lo, x: 0.0 })
+    let prev_x: f32 = 0.0
+    for k in 1u64..count {
+        let rel_line = stop_bytes[k].to_u32()
+        let rel = byte_lo + rel_line
+        let raw_x: f32 = if k + 1u64 == count {
+            clamped_in
+        } else {
+            ui.nonneg_f32(text_line(text, font, bytes, at + byte_lo, rel_line).w)
+        }
+        let clamped_x = select_clamp_f32(raw_x, prev_x, clamped_in)
+        stops.push(ui.engine.SelectableStop { byte: rel, x: clamped_x })
+        prev_x = clamped_x
+    }
+    (first, stops.len().to_u32() - first, clamped_in)
+}
+
+/// Emits measured `(byte, x)` stops ONLY for the visible prefix and visible suffix of a
+/// single-line `Style.text_cut` (`.End` / `.Middle`) node. Clicking on the ellipsis snaps
+/// cleanly to its left (`prefix_len`) or right (`avail - suffix_len`) edge without ever
+/// selecting hidden elided bytes. Returns `(first_stop, stop_count, visual_width)`.
+priv fn emit_line_stops_cut<T: ui.engine.TextSystem>(
+    text: T,
+    font: ui.Font,
+    bytes: Vec<u8>,
+    ellipsis_bytes: Vec<u8>,
+    at: u32,
+    len: u32,
+    cut: ui.engine.TextCutSpan,
+    box_w: f32,
+    mut stop_bytes: Vec<u64>,
+    mut stop_xs: Vec<f32>,
+    mut stops: Vec<ui.engine.SelectableStop>,
+) -> (u32, u32, f32) needs { HostTextOps } {
+    let first = stops.len().to_u32()
+    let view = bytes.view_of()
+    let avail = select_avail(view, at, len)
+    let p_len = if cut.prefix_len <= avail { cut.prefix_len } else { avail }
+    let s_len = if cut.suffix_len <= avail - p_len { cut.suffix_len } else { avail - p_len }
+    if p_len == 0u32 && s_len == 0u32 && !cut.ellipsis {
+        return (first, 0u32, 0.0)
+    }
+    let base = at.to_u64()
+    let pre_w: f32 = 0.0
+    if p_len > 0u32 {
+        let hi_p = base + p_len.to_u64()
+        stop_bytes.clear()
+        stop_bytes.push(0u64)
+        let p = base
+        while p < hi_p {
+            let nx = ui.next_utf8_cluster(view, p, hi_p)
+            let next = if nx > p { nx } else { p + 1u64 }
+            stop_bytes.push(next - base)
+            p = next
+        }
+        let count_p = stop_bytes.len()
+        stop_xs.clear()
+        for _k in 0u64..count_p { stop_xs.push(0.0) }
+        if text_line_stops(font, view[base..hi_p], stop_bytes.view_of(), mut stop_xs.view_of_mut()) {
+            for k in 0u64..count_p {
+                let x = select_clamp_f32(stop_xs[k], 0.0, box_w)
+                if x > pre_w { pre_w = x }
+                stops.push(ui.engine.SelectableStop { byte: stop_bytes[k].to_u32(), x })
+            }
+        } else {
+            stops.push(ui.engine.SelectableStop { byte: 0u32, x: 0.0 })
+            for k in 1u64..count_p {
+                let rel = stop_bytes[k].to_u32()
+                let w = select_clamp_f32(ui.nonneg_f32(text_line(text, font, bytes, at, rel).w), pre_w, box_w)
+                stops.push(ui.engine.SelectableStop { byte: rel, x: w })
+                pre_w = w
+            }
+        }
+    } else if s_len == 0u32 {
+        stops.push(ui.engine.SelectableStop { byte: 0u32, x: 0.0 })
+    }
+    let dot_w = if cut.ellipsis && ellipsis_bytes.len() >= 3u64 {
+        ui.nonneg_f32(text_line(text, font, ellipsis_bytes, 0u32, 3u32).w)
+    } else {
+        0.0
+    }
+    let ell_end = select_clamp_f32(pre_w + dot_w, pre_w, box_w)
+    let total_w = ell_end
+    if s_len > 0u32 {
+        let s_start = avail - s_len
+        let s_base = base + s_start.to_u64()
+        let hi_s = base + avail.to_u64()
+        stop_bytes.clear()
+        stop_bytes.push(0u64)
+        let p = s_base
+        while p < hi_s {
+            let nx = ui.next_utf8_cluster(view, p, hi_s)
+            let next = if nx > p { nx } else { p + 1u64 }
+            stop_bytes.push(next - s_base)
+            p = next
+        }
+        let count_s = stop_bytes.len()
+        stop_xs.clear()
+        for _k in 0u64..count_s { stop_xs.push(0.0) }
+        if text_line_stops(font, view[s_base..hi_s], stop_bytes.view_of(), mut stop_xs.view_of_mut()) {
+            for k in 0u64..count_s {
+                let x = select_clamp_f32(ell_end + stop_xs[k], ell_end, box_w)
+                if x > total_w { total_w = x }
+                stops.push(ui.engine.SelectableStop { byte: s_start + stop_bytes[k].to_u32(), x })
+            }
+        } else {
+            stops.push(ui.engine.SelectableStop { byte: s_start, x: ell_end })
+            let cur_x = ell_end
+            for k in 1u64..count_s {
+                let rel_s = stop_bytes[k].to_u32()
+                let sw = ui.nonneg_f32(text_line(text, font, bytes, at + s_start, rel_s).w)
+                let x = select_clamp_f32(ell_end + sw, cur_x, box_w)
+                stops.push(ui.engine.SelectableStop { byte: s_start + rel_s, x })
+                cur_x = x
+            }
+            total_w = cur_x
+        }
+    }
+    (first, stops.len().to_u32() - first, total_w)
+}
+
+/// Maps a logical byte offset `pos` inside a single-line truncated node to its visual X offset
+/// using the already-measured `stops` and `line.w` (zero duplicate measurement calls).
+priv fn cut_offset_from_stops(
+    stops: [ui.engine.SelectableStop],
+    line: ui.engine.SelectableLine,
+    avail: u32,
+    cut: ui.engine.TextCutSpan,
+    pos: u32,
+) -> f32 {
+    let p_len = if cut.prefix_len <= avail { cut.prefix_len } else { avail }
+    let s_len = if cut.suffix_len <= avail - p_len { cut.suffix_len } else { avail - p_len }
+    if p_len == 0u32 && s_len == 0u32 && !cut.ellipsis { return 0.0 }
+    let clamped = if pos <= avail { pos } else { avail }
+    if clamped <= p_len {
+        return stop_local_x_for_byte(stops, line, clamped)
+    }
+    let s_start = avail - s_len
+    if s_len == 0u32 {
+        return line.w
+    }
+    if clamped < s_start {
+        return stop_local_x_for_byte(stops, line, s_start)
+    }
+    stop_local_x_for_byte(stops, line, clamped)
+}
+
+/// Binary-search lookup of byte offset `pos` in `line`'s measured stops (always sorted by
+/// ascending `byte` for both LTR and RTL runs), returning local X relative to `line.x`.
+priv fn stop_local_x_for_byte(stops: [ui.engine.SelectableStop], line: ui.engine.SelectableLine, pos: u32) -> f32 {
+    let first = line.first_stop.to_u64()
+    let count = line.stop_count.to_u64()
+    if count == 0u64 || first + count > stops.len() {
+        return if pos <= line.byte_lo { 0.0 } else { line.w }
+    }
+    if pos <= stops[first].byte { return stops[first].x }
+    let last = first + count - 1u64
+    if pos >= stops[last].byte { return stops[last].x }
+    let lo: u64 = 0u64
+    let hi: u64 = count - 1u64
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if stops[first + mid].byte <= pos { lo = mid } else { hi = mid }
+    }
+    if stops[first + hi].byte == pos { stops[first + hi].x } else { stops[first + lo].x }
+}
+
+/// Nearest-`x` hit test over `line`'s measured stops, returning the grapheme-boundary byte offset
+/// minimizing `(stop.x - local_x).abs()`. Handles LTR, macOS CoreText RTL/BiDi, and
+/// `Style.text_cut` `.End`/`.Middle` lines without assuming monotonic `x`.
+priv fn hit_line_stops(stops: [ui.engine.SelectableStop], line: ui.engine.SelectableLine, local_x: f32) -> u32 {
+    let first = line.first_stop.to_u64()
+    let count = line.stop_count.to_u64()
+    if count == 0u64 || first + count > stops.len() { return line.byte_lo }
+    let target = if std.f32.is_finite(local_x) { local_x } else { 0.0 }
+    let best = first
+    let best_d = (stops[first].x - target).abs()
+    for k in 1u64..count {
+        let d = (stops[first + k].x - target).abs()
+        if d < best_d {
+            best_d = d
+            best = first + k
+        }
+    }
+    stops[best].byte
+}
+
+/// UAX #9 P2/P3 first-strong-character check over `bytes[lo..hi]` (`true` for RTL lines).
+priv fn line_is_rtl(bytes: [u8], lo: u64, hi: u64) -> bool {
+    let p = lo
+    while p < hi {
+        let (cp, step) = ui.utf8_scalar(bytes, p, hi)
+        if step == 0u64 { break }
+        let cls = ui.tokens.bidi_class(cp)
+        if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL { return true }
+        if cls == ui.tokens.BIDI_L { return false }
+        p = p + step
+    }
+    false
+}
+
+/// Visual local X for byte offset `pos` on `line`: exact measured stops when visible
+/// (`line.stop_count > 0`), or UAX #29 grapheme-proportional fallback (RTL-mirrored when
+/// `line_is_rtl` holds) for culled offscreen lines.
+priv fn line_offset_local_x(
+    bytes: [u8],
+    text_at: u32,
+    stops: [ui.engine.SelectableStop],
+    line: ui.engine.SelectableLine,
+    pos: u32,
+) -> f32 {
+    if line.stop_count > 0u32 {
+        return stop_local_x_for_byte(stops, line, pos)
+    }
+    if line.trim_hi <= line.byte_lo { return 0.0 }
+    let base = text_at.to_u64()
+    let lo = base + line.byte_lo.to_u64()
+    let hi = base + line.trim_hi.to_u64()
+    if hi > bytes.len() || lo >= hi { return 0.0 }
+    let rtl = line_is_rtl(bytes, lo, hi)
+    if pos <= line.byte_lo { return if rtl { line.w } else { 0.0 } }
+    if pos >= line.trim_hi { return if rtl { 0.0 } else { line.w } }
+    let target = base + pos.to_u64()
+    let total: u64 = 0u64
+    let before: u64 = 0u64
+    let p = lo
+    while p < hi {
+        if p < target { before = before + 1u64 }
+        total = total + 1u64
+        let nx = ui.next_utf8_cluster(bytes, p, hi)
+        p = if nx > p { nx } else { p + 1u64 }
+    }
+    if total == 0u64 { return if rtl { line.w } else { 0.0 } }
+    let frac = before.to_f32() / total.to_f32()
+    if rtl { line.w * (1.0 - frac) } else { line.w * frac }
+}
+
+/// Byte offset for `local_x` on `line`: exact measured nearest-`x` stops when visible
+/// (`line.stop_count > 0`), or UAX #29 grapheme-proportional boundary (RTL-mirrored when
+/// `line_is_rtl` holds) for culled offscreen lines.
+priv fn hit_line_offset(
+    bytes: [u8],
+    text_at: u32,
+    stops: [ui.engine.SelectableStop],
+    line: ui.engine.SelectableLine,
+    local_x: f32,
+) -> u32 {
+    if line.stop_count > 0u32 {
+        return hit_line_stops(stops, line, local_x)
+    }
+    if !std.f32.is_finite(local_x) || line.trim_hi <= line.byte_lo || !(line.w > 0.0) {
+        return line.byte_lo
+    }
+    let base = text_at.to_u64()
+    let lo = base + line.byte_lo.to_u64()
+    let hi = base + line.trim_hi.to_u64()
+    if hi > bytes.len() || lo >= hi { return line.byte_lo }
+    let rtl = line_is_rtl(bytes, lo, hi)
+    if local_x <= 0.0 { return if rtl { line.trim_hi } else { line.byte_lo } }
+    if local_x >= line.w { return if rtl { line.byte_lo } else { line.trim_hi } }
+    let total: u64 = 0u64
+    let p = lo
+    while p < hi {
+        total = total + 1u64
+        let nx = ui.next_utf8_cluster(bytes, p, hi)
+        p = if nx > p { nx } else { p + 1u64 }
+    }
+    if total == 0u64 { return line.byte_lo }
+    let raw_frac = local_x / line.w
+    let frac = if rtl { 1.0 - raw_frac } else { raw_frac }
+    let raw = frac * total.to_f32() + 0.5
+    let want: u64 = if !std.f32.is_finite(raw) || raw <= 0.0 { 0u64 }
+        else if raw >= total.to_f32() { total }
+        else { raw.to_u64() }
+    let cur = lo
+    let step: u64 = 0u64
+    while cur < hi && step < want {
+        let nx = ui.next_utf8_cluster(bytes, cur, hi)
+        cur = if nx > cur { nx } else { cur + 1u64 }
+        step = step + 1u64
+    }
+    (cur - base).to_u32()
+}
+
+priv fn reverse_paints(mut paints: Vec<ui.engine.PaintAt>, lo: u64, hi: u64) {
+    let a = lo
+    let b = hi
+    while a + 1u64 < b {
+        b = b - 1u64
+        let tmp = paints[a]
+        paints[a] = paints[b]
+        paints[b] = tmp
+        a = a + 1u64
+    }
+}
+
+/// Inserts the trailing slice `paints[old_len..new_len]` (all sharing `node`) into sorted
+/// ascending `node` order in-place with zero allocations.
+priv fn sort_insert_tail_paints(mut paints: Vec<ui.engine.PaintAt>, old_len: u64, node: u32) {
+    let new_len = paints.len()
+    if old_len == 0u64 || new_len <= old_len { return }
+    if paints[old_len - 1u64].node <= node { return }
+    let pos: u64 = 0u64
+    while pos < old_len && paints[pos].node <= node { pos = pos + 1u64 }
+    reverse_paints(mut paints, pos, old_len)
+    reverse_paints(mut paints, old_len, new_len)
+    reverse_paints(mut paints, pos, new_len)
+}
+
+/// Computes conservative capacity bounds `(bgs, nodes, lines, stops, paints)` for all live
+/// `View.selectable_text` nodes in `decl` using `laid` dimensions so warm selections and
+/// immediate post-`Scene.trim()` frames make zero heap allocations.
+fn selectable_capacity_bounds(
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    fields_len: u64,
+) -> (u64, u64, u64, u64, u64) {
+    if !decl.has_selectable { return (0u64, 0u64, 0u64, 0u64, 0u64) }
+    let nodes: u64 = 0u64
+    let total_lines: u64 = 0u64
+    let max_node_lines: u64 = 0u64
+    let total_stops: u64 = 0u64
+    let prev_node = ui.NO_NODE
+    let n = decl.len()
+    for mk in decl.marks {
+        if !mk.selectable_text || mk.node == prev_node { continue }
+        prev_node = mk.node
+        let i = mk.node.to_u64()
+        if i >= n { continue }
+        nodes = nodes + 1u64
+        let tl = decl.text_len[i].to_u64()
+        let est_lines: u64 = if i < laid.target.len() && i < decl.font.len() {
+            let max_possible = ui.sat_add_u64(tl, 1u64)
+            // Conservative line-height lower bound when `laid.line_h[i]` is unset (multi-line
+            // `\n` text) so tighter native host metrics (e.g. macOS 13 pt SF Pro at ~15.31 pt)
+            // never under-estimate line capacity across `ensure_selectable_capacity` / `trim_sidecars`.
+            let lh = if i < laid.line_h.len() && laid.line_h[i] > 1.0 { laid.line_h[i] } else { 10.0 * decl.font[i].effective_scale() }
+            let h = ui.nonneg_f32(laid.target[i].h)
+            let est_f = if lh > 0.0 { (h + 0.5) / lh } else { 1.0 }
+            let raw = if !std.f32.is_finite(est_f) || est_f < 1.0 { 1u64 }
+                else if est_f >= max_possible.to_f32() { max_possible }
+                else { est_f.to_u64() + 1u64 }
+            std.num.min<u64>(raw, max_possible)
+        } else {
+            1u64
+        }
+        total_lines = ui.sat_add_u64(total_lines, est_lines)
+        if est_lines > max_node_lines { max_node_lines = est_lines }
+        // Each line emits at most 1 extra boundary stop beyond the UTF-8 byte count.
+        total_stops = ui.sat_add_u64(total_stops, ui.sat_add_u64(tl, ui.sat_add_u64(est_lines, 2u64)))
+    }
+    let need_paints = ui.sat_add_u64(max_node_lines, fields_len * 3u64)
+    (decl.select_bgs.len(), nodes, total_lines, total_stops, need_paints)
+}
+
+/// Lazily and symmetrically reserves `View.selectable_text` buffers across BOTH `Decl`s,
+/// BOTH rotating `Shown` buffers (`shown` and `prev`), and ALL four `Routing` `FrameData`
+/// buffers (`staged`, `submitted`, `displayed`, `pointer_frame`). Warm frames where all
+/// requirements fit inside `caps` allocate nothing.
+pub fn ensure_selectable_capacity(
+    mut v_decl: ui.engine.Decl,
+    mut d_decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    fields_len: u64,
+    mut shown: ui.engine.Shown,
+    mut prev: ui.engine.Shown,
+    mut routing: ui.engine.Routing,
+    mut caps: ui.engine.SelectableCaps,
+) {
+    if !v_decl.has_selectable { return }
+    let (need_bgs, need_nodes, need_lines, need_stops, need_paints) = selectable_capacity_bounds(v_decl, laid, fields_len)
+    if need_bgs > caps.bgs {
+        let next = next_pow2_from(SELECT_BG_FLOOR, need_bgs)
+        grow_vec(mut v_decl.select_bgs, next)
+        grow_vec(mut d_decl.select_bgs, next)
+        caps.bgs = next
+    }
+    if need_nodes > caps.nodes {
+        let next = next_pow2_from(SELECT_NODE_FLOOR, need_nodes)
+        grow_vec(mut shown.select_nodes, next)
+        grow_vec(mut prev.select_nodes, next)
+        grow_vec(mut shown.select_cache, next)
+        grow_vec(mut prev.select_cache, next)
+        grow_vec(mut routing.staged.selectables, next)
+        grow_vec(mut routing.submitted.selectables, next)
+        grow_vec(mut routing.displayed.selectables, next)
+        grow_vec(mut routing.pointer_frame.selectables, next)
+        caps.nodes = next
+    }
+    if need_lines > caps.lines {
+        let next = next_pow2_from(SELECT_LINE_FLOOR, need_lines)
+        grow_vec(mut shown.select_lines, next)
+        grow_vec(mut prev.select_lines, next)
+        grow_vec(mut shown.select_wrap_scratch, next)
+        grow_vec(mut prev.select_wrap_scratch, next)
+        grow_vec(mut routing.staged.select_lines, next)
+        grow_vec(mut routing.submitted.select_lines, next)
+        grow_vec(mut routing.displayed.select_lines, next)
+        grow_vec(mut routing.pointer_frame.select_lines, next)
+        caps.lines = next
+    }
+    if need_stops > caps.stops {
+        let next = next_pow2_from(SELECT_STOP_FLOOR, need_stops)
+        grow_vec(mut shown.select_stops, next)
+        grow_vec(mut prev.select_stops, next)
+        grow_vec(mut shown.select_stop_bytes, next)
+        grow_vec(mut prev.select_stop_bytes, next)
+        grow_vec(mut shown.select_stop_xs, next)
+        grow_vec(mut prev.select_stop_xs, next)
+        grow_vec(mut routing.staged.select_stops, next)
+        grow_vec(mut routing.submitted.select_stops, next)
+        grow_vec(mut routing.displayed.select_stops, next)
+        grow_vec(mut routing.pointer_frame.select_stops, next)
+        caps.stops = next
+    }
+    if need_paints > caps.paints {
+        let next = next_pow2_from(SELECT_LINE_FLOOR, need_paints)
+        grow_vec(mut shown.field_paints, next)
+        grow_vec(mut prev.field_paints, next)
+        caps.paints = next
+    }
+}
+
+/// Symmetrical capacity guard for synchronous OS live-resize frames (`LiveRelayoutBox`), where
+/// `d_decl` is absent.
+pub fn ensure_selectable_capacity_live(
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    fields_len: u64,
+    mut shown: ui.engine.Shown,
+    mut prev: ui.engine.Shown,
+    mut routing: ui.engine.Routing,
+    mut caps: ui.engine.SelectableCaps,
+) {
+    if !decl.has_selectable { return }
+    let (_, need_nodes, need_lines, need_stops, need_paints) = selectable_capacity_bounds(decl, laid, fields_len)
+    if need_nodes > caps.nodes {
+        let next = next_pow2_from(SELECT_NODE_FLOOR, need_nodes)
+        grow_vec(mut shown.select_nodes, next)
+        grow_vec(mut prev.select_nodes, next)
+        grow_vec(mut shown.select_cache, next)
+        grow_vec(mut prev.select_cache, next)
+        grow_vec(mut routing.staged.selectables, next)
+        grow_vec(mut routing.submitted.selectables, next)
+        grow_vec(mut routing.displayed.selectables, next)
+        grow_vec(mut routing.pointer_frame.selectables, next)
+        caps.nodes = next
+    }
+    if need_lines > caps.lines {
+        let next = next_pow2_from(SELECT_LINE_FLOOR, need_lines)
+        grow_vec(mut shown.select_lines, next)
+        grow_vec(mut prev.select_lines, next)
+        grow_vec(mut shown.select_wrap_scratch, next)
+        grow_vec(mut prev.select_wrap_scratch, next)
+        grow_vec(mut routing.staged.select_lines, next)
+        grow_vec(mut routing.submitted.select_lines, next)
+        grow_vec(mut routing.displayed.select_lines, next)
+        grow_vec(mut routing.pointer_frame.select_lines, next)
+        caps.lines = next
+    }
+    if need_stops > caps.stops {
+        let next = next_pow2_from(SELECT_STOP_FLOOR, need_stops)
+        grow_vec(mut shown.select_stops, next)
+        grow_vec(mut prev.select_stops, next)
+        grow_vec(mut shown.select_stop_bytes, next)
+        grow_vec(mut prev.select_stop_bytes, next)
+        grow_vec(mut shown.select_stop_xs, next)
+        grow_vec(mut prev.select_stop_xs, next)
+        grow_vec(mut routing.staged.select_stops, next)
+        grow_vec(mut routing.submitted.select_stops, next)
+        grow_vec(mut routing.displayed.select_stops, next)
+        grow_vec(mut routing.pointer_frame.select_stops, next)
+        caps.stops = next
+    }
+    if need_paints > caps.paints {
+        let next = next_pow2_from(SELECT_LINE_FLOOR, need_paints)
+        grow_vec(mut shown.field_paints, next)
+        grow_vec(mut prev.field_paints, next)
+        caps.paints = next
+    }
+}
+
+priv fn pack_selectable_font_meta(
+    size_pt: f32,
+    run_face: u8,
+    align: ui.TextAlign,
+    wrapped: bool,
+    is_cut: bool,
+    trim_bit: u8,
+) -> u32 {
+    let sm = ui.nonneg_f32(size_pt * 16.0 + 0.5)
+    let sm16: u32 = if sm > 65535.0 { 65535u32 } else { sm.to_u32() }
+    let ac: u32 = match align {
+        .Left => 0u32
+        .Center => 1u32
+        .Right => 2u32
+    }
+    let flags: u32 = ac
+        | (if wrapped { 4u32 } else { 0u32 })
+        | (if is_cut { 8u32 } else { 0u32 })
+        | (if trim_bit != 0u8 { 16u32 } else { 0u32 })
+    sm16 | (run_face.to_u32() << 16u32) | (flags << 24u32)
+}
+
+priv fn cache_wrap_eq(a: ui.engine.SelectableCacheKey, b: ui.engine.SelectableCacheKey) -> bool {
+    a.key == b.key
+        && a.text_hash_a == b.text_hash_a
+        && a.text_hash_b == b.text_hash_b
+        && a.text_len == b.text_len
+        && a.font_meta == b.font_meta
+        && a.tr_w_bits == b.tr_w_bits
+        && a.tr_h_bits == b.tr_h_bits
+        && a.cut_prefix == b.cut_prefix
+        && a.cut_suffix_ell == b.cut_suffix_ell
+}
+
+priv fn find_cached_selectable(
+    cache: [ui.engine.SelectableCacheKey],
+    hint: u64,
+    ck: ui.engine.SelectableCacheKey,
+) -> Option<u64> {
+    let n = cache.len()
+    if hint < n && cache[hint] == ck { return .Some(hint) }
+    for k in 0u64..n {
+        if cache[k] == ck { return .Some(k) }
+    }
+    .None
+}
+
+priv fn find_cached_wrap(
+    cache: [ui.engine.SelectableCacheKey],
+    hint: u64,
+    ck: ui.engine.SelectableCacheKey,
+) -> Option<u64> {
+    let n = cache.len()
+    if hint < n && cache_wrap_eq(cache[hint], ck) { return .Some(hint) }
+    for k in 0u64..n {
+        if cache_wrap_eq(cache[k], ck) { return .Some(k) }
+    }
+    .None
+}
+
+/// Pre-validates that `prev.select_nodes[prev_ix]` and EVERY line's stop slice fit strictly
+/// inside `prev.select_lines` and `prev.select_stops` before accepting any cache hit.
+priv fn prev_cache_entry_valid(prev: ui.engine.Shown, prev_ix: u64) -> bool {
+    if prev_ix >= prev.select_nodes.len() { return false }
+    let pds = prev.select_nodes[prev_ix]
+    let src_lo = pds.first_line.to_u64()
+    let src_hi = src_lo + pds.line_count.to_u64()
+    if src_hi > prev.select_lines.len() { return false }
+    let stop_n = prev.select_stops.len()
+    for k in src_lo..src_hi {
+        let pln = prev.select_lines[k]
+        if pln.stop_count > 0u32 && pln.first_stop.to_u64() + pln.stop_count.to_u64() > stop_n {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes visual line geometry for every visible `View.selectable_text` node into `shown`,
+/// keeping all wrapped line spans in `select_lines` (so offscreen keyboard navigation stays
+/// accurate) while emitting measured `(byte, x)` stops ONLY for lines intersecting `clip`,
+/// reusing unchanged `prev` lines/stops on paint frames and shifting `prev` wrapped lines on
+/// scroll frames without re-wrapping under `LiveHostText`, reconciling any active selection
+/// against text changes/occlusion, and emitting per-line GPU highlight quads into
+/// `shown.field_paints` (behind text glyphs in the same draw band).
+fn refresh_selectable_chrome_with<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    text: T,
+    prev: ui.engine.Shown,
+    mut shown: ui.engine.Shown,
+    mut eph: ui.engine.Ephemera,
+) needs { HostTextOps } {
+    shown.select_nodes.clear()
+    shown.select_lines.clear()
+    shown.select_stops.clear()
+    shown.select_cache.clear()
+    let cache_token = text_cache_token()
+    shown.select_cache_token = cache_token
+    let can_reuse_prev = cache_token != 0u64 && prev.select_cache_token == cache_token
+        && prev.select_cache.len() == prev.select_nodes.len()
+    let _ = reconcile_text_selection(decl, shown, mut eph)
+    if !decl.has_selectable { return }
+    let n = decl.len()
+    let view = decl.bytes.view_of()
+    let prev_node = ui.NO_NODE
+    for mk in decl.marks {
+        if !mk.selectable_text || mk.node == prev_node { continue }
+        prev_node = mk.node
+        let i = mk.node.to_u64()
+        if i >= n || i >= shown.id.len() || i >= shown.presented.len() || i >= shown.style.len() || i >= shown.alpha.len() || i >= shown.clip.len() {
+            continue
+        }
+        if shown.id[i] != decl.id[i] || !(decl.kind[i] is ui.engine.Kind.Text) { continue }
+        if !std.f32.is_finite(shown.alpha[i]) || !(shown.alpha[i] > 0.0) { continue }
+        let at = shown.presented[i]
+        // Skip clipped-offscreen selectable nodes (offscreen selections stay valid in Ephemera).
+        let vis = clip_to(shown.clip[i], at)
+        if !(vis.w > 0.0 && vis.h > 0.0) { continue }
+        let clip_top = vis.y
+        let clip_bot = vis.y + vis.h
+        let st = shown.style[i]
+        let tr = inset_rect(at, st.pad)
+        if !(tr.w > 0.0 && tr.h > 0.0)
+            || !std.f32.is_finite(tr.x) || !std.f32.is_finite(tr.y)
+            || !std.f32.is_finite(tr.w) || !std.f32.is_finite(tr.h) {
+            continue
+        }
+        let raw_font = decl.font[i]
+        let size_pt = raw_font.effective_pt()
+        if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { continue }
+        let run_face = ui.engine.effective_face(raw_font, st)
+        let run_font = if run_face == raw_font.face { raw_font } else { ui.Font { face: run_face, ..raw_font } }
+        let align = selectable_text_align(st, raw_font)
+        let text_at = decl.text_at[i]
+        let (ha, hb, text_len) = selectable_text_sig(view, text_at, decl.text_len[i])
+        let is_cut = st.text_cut != ui.TextCut.None
+        let trim_bit: u8 = if st.text_trim is ui.TextTrim.Cap { ui.engine.RUN_TRIM_CAP } else { 0u8 }
+        let wrapped = !is_cut && ui.engine.text_run_is_wrapped(trim_bit, size_pt, tr.h)
+        let cut_opt: Option<ui.engine.TextCutSpan> = if is_cut { find_text_cut_at(shown, i) } else { .None }
+        let (cut_prefix, cut_suffix_ell): (u32, u32) = match cut_opt {
+            .Some(c) => (c.prefix_len, (c.suffix_len << 1u32) | (if c.ellipsis { 1u32 } else { 0u32 }))
+            .None => (ui.NO_NODE, 0u32)
+        }
+        let ck = ui.engine.SelectableCacheKey {
+            key: decl.id[i].bits
+            text_hash_a: ha
+            text_hash_b: hb
+            text_len
+            font_meta: pack_selectable_font_meta(size_pt, run_face, align, wrapped, is_cut, trim_bit)
+            tr_x: tr.x
+            tr_y: tr.y
+            tr_w_bits: tr.w.to_bits()
+            tr_h_bits: tr.h.to_bits()
+            clip_top_bits: clip_top.to_bits()
+            clip_bot_bits: clip_bot.to_bits()
+            cut_prefix
+            cut_suffix_ell
+        }
+        let first_line = shown.select_lines.len().to_u32()
+        let copied_cache = false
+        if can_reuse_prev {
+            if find_cached_selectable(prev.select_cache.view_of(), shown.select_nodes.len(), ck) is .Some(prev_ix)
+                && prev_cache_entry_valid(prev, prev_ix) {
+                let pds = prev.select_nodes[prev_ix]
+                let src_lo = pds.first_line.to_u64()
+                let src_hi = src_lo + pds.line_count.to_u64()
+                for k in src_lo..src_hi {
+                    let pln = prev.select_lines[k]
+                    if pln.stop_count > 0u32 {
+                        let dst_stop = shown.select_stops.len().to_u32()
+                        let s_lo = pln.first_stop.to_u64()
+                        let s_hi = s_lo + pln.stop_count.to_u64()
+                        for j in s_lo..s_hi {
+                            shown.select_stops.push(prev.select_stops[j])
+                        }
+                        shown.select_lines.push(ui.engine.SelectableLine {
+                            first_stop: dst_stop
+                            ..pln
+                        })
+                    } else {
+                        shown.select_lines.push(ui.engine.SelectableLine {
+                            first_stop: 0u32
+                            stop_count: 0u32
+                            ..pln
+                        })
+                    }
+                }
+                copied_cache = true
+            } else if wrapped {
+                // Scroll-only change: reuse `prev`'s complete wrapped line table shifted by `(dx, dy)`
+                // without re-running `WrapCursor`; copy stops for lines still visible and measure ONLY
+                // lines newly scrolled into `clip_top..clip_bot`!
+                if find_cached_wrap(prev.select_cache.view_of(), shown.select_nodes.len(), ck) is .Some(prev_ix)
+                    && prev_cache_entry_valid(prev, prev_ix) {
+                    let pds = prev.select_nodes[prev_ix]
+                    let src_lo = pds.first_line.to_u64()
+                    let src_hi = src_lo + pds.line_count.to_u64()
+                    let li: u64 = 0u64
+                    for k in src_lo..src_hi {
+                        let pln = prev.select_lines[k]
+                        let ny = tr.y + li.to_f32() * pln.h
+                        li = li + 1u64
+                        if ny + pln.h <= clip_top || ny >= clip_bot {
+                            let lx = selectable_align_x(align, tr.x, tr.w, pln.w)
+                            shown.select_lines.push(ui.engine.SelectableLine {
+                                first_stop: 0u32
+                                stop_count: 0u32
+                                x: lx
+                                y: ny
+                                ..pln
+                            })
+                        } else if pln.stop_count > 0u32 {
+                            let dst_stop = shown.select_stops.len().to_u32()
+                            let s_lo = pln.first_stop.to_u64()
+                            let s_hi = s_lo + pln.stop_count.to_u64()
+                            for j in s_lo..s_hi {
+                                shown.select_stops.push(prev.select_stops[j])
+                            }
+                            let lx = selectable_align_x(align, tr.x, tr.w, pln.w)
+                            shown.select_lines.push(ui.engine.SelectableLine {
+                                first_stop: dst_stop
+                                x: lx
+                                y: ny
+                                ..pln
+                            })
+                        } else {
+                            let (first_stop, stop_count, actual_w) = emit_line_stops_normal(
+                                text, run_font, decl.bytes, text_at, pln.byte_lo, pln.trim_hi, pln.w, tr.w,
+                                mut shown.select_stop_bytes, mut shown.select_stop_xs, mut shown.select_stops,
+                            )
+                            let lx = selectable_align_x(align, tr.x, tr.w, actual_w)
+                            shown.select_lines.push(ui.engine.SelectableLine {
+                                first_stop
+                                stop_count
+                                x: lx
+                                y: ny
+                                w: actual_w
+                                ..pln
+                            })
+                        }
+                    }
+                    copied_cache = true
+                }
+            }
+        }
+        if !copied_cache {
+            let line_h: f32 = if i < laid.line_h.len() && laid.line_h[i] > 1.0 {
+                laid.line_h[i]
+            } else {
+                let em = text_empty(text, run_font)
+                if em.h > 1.0 { em.h } else { 16.0 * run_font.effective_scale() }
+            }
+            if !wrapped {
+                let hl_h = if line_h > tr.h { tr.h } else { line_h }
+                let hl_y = tr.y + (tr.h - hl_h) * 0.5
+                if !(hl_y + hl_h <= clip_top || hl_y >= clip_bot) {
+                    let (first_stop, stop_count, line_w): (u32, u32, f32) = match cut_opt {
+                        .Some(cspan) => emit_line_stops_cut(
+                            text, run_font, decl.bytes, laid.ellipsis_bytes, text_at, text_len, cspan, tr.w,
+                            mut shown.select_stop_bytes, mut shown.select_stop_xs, mut shown.select_stops,
+                        )
+                        .None => {
+                            let measured = if text_len == 0u32 { 0.0 }
+                                else if i < laid.line.len() && laid.line[i] > 0.0 { laid.line[i] }
+                                else { ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at, text_len).w) }
+                            emit_line_stops_normal(
+                                text, run_font, decl.bytes, text_at, 0u32, text_len, measured, tr.w,
+                                mut shown.select_stop_bytes, mut shown.select_stop_xs, mut shown.select_stops,
+                            )
+                        }
+                    }
+                    let lx = selectable_align_x(align, tr.x, tr.w, line_w)
+                    shown.select_lines.push(ui.engine.SelectableLine {
+                        byte_lo: 0u32
+                        trim_hi: text_len
+                        byte_hi: text_len
+                        first_stop
+                        stop_count
+                        x: lx
+                        y: hl_y
+                        w: line_w
+                        h: hl_h
+                    })
+                }
+            } else {
+                let bottom = tr.y + tr.h + 0.5
+                let max_possible = ui.sat_add_u64(text_len.to_u64(), 1u64)
+                let max_box_lines: u64 = if line_h > 0.0 && tr.h > 0.0 {
+                    let raw_f = (tr.h + 0.5) / line_h
+                    if !std.f32.is_finite(raw_f) || raw_f < 1.0 { 1u64 }
+                    else if raw_f >= max_possible.to_f32() { max_possible }
+                    else { raw_f.to_u64() + 1u64 }
+                } else {
+                    1u64
+                }
+                shown.select_wrap_scratch.clear()
+                let host_lh = text_wrap_lines(run_font, decl.bytes, text_at, text_len, tr.w, max_box_lines, mut shown.select_wrap_scratch)
+                match host_lh {
+                    .Some(lh) => if lh > 1.0 { line_h = lh }
+                    .None => wrap_lines_text_system(text, run_font, decl.bytes, laid.space_bytes, text_at, text_len, tr.w, max_box_lines, mut shown.select_wrap_scratch)
+                }
+                let li: u64 = 0u64
+                for sp in shown.select_wrap_scratch {
+                    let ly = tr.y + li.to_f32() * line_h
+                    li = li + 1u64
+                    if ly + line_h > bottom { break }
+                    if ly + line_h <= clip_top || ly >= clip_bot {
+                        // Keep offscreen line geometry with 0 stops (0 CoreText calls) so vertical
+                        // and `.Line` keyboard moves stay accurate across scrolled documents!
+                        let est_w = select_clamp_f32(sp.width, 0.0, tr.w)
+                        let lx = selectable_align_x(align, tr.x, tr.w, est_w)
+                        shown.select_lines.push(ui.engine.SelectableLine {
+                            byte_lo: sp.byte_lo
+                            trim_hi: sp.trim_hi
+                            byte_hi: sp.byte_hi
+                            first_stop: 0u32
+                            stop_count: 0u32
+                            x: lx
+                            y: ly
+                            w: est_w
+                            h: line_h
+                        })
+                    } else {
+                        let (first_stop, stop_count, actual_w) = emit_line_stops_normal(
+                            text, run_font, decl.bytes, text_at, sp.byte_lo, sp.trim_hi, sp.width, tr.w,
+                            mut shown.select_stop_bytes, mut shown.select_stop_xs, mut shown.select_stops,
+                        )
+                        let lx = selectable_align_x(align, tr.x, tr.w, actual_w)
+                        shown.select_lines.push(ui.engine.SelectableLine {
+                            byte_lo: sp.byte_lo
+                            trim_hi: sp.trim_hi
+                            byte_hi: sp.byte_hi
+                            first_stop
+                            stop_count
+                            x: lx
+                            y: ly
+                            w: actual_w
+                            h: line_h
+                        })
+                    }
+                }
+            }
+        }
+        let line_count = shown.select_lines.len().to_u32() - first_line
+        if line_count == 0u32 { continue }
+        shown.select_cache.push(ck)
+        shown.select_nodes.push(ui.engine.DisplayedSelectable {
+            key: decl.id[i].bits
+            text_hash_a: ha
+            text_hash_b: hb
+            text_len
+            first_line
+            line_count
+        })
+
+        // Emit GPU highlight rects for the one active selection if it belongs to this node.
+        let .Some(sel) = eph.text_sel else { continue }
+        if sel.id != decl.id[i] { continue }
+        let a = select_snap_u32(view, text_at, text_len, sel.anchor)
+        let f = select_snap_u32(view, text_at, text_len, sel.focus)
+        let sel_lo = if a < f { a } else { f }
+        let sel_hi = if a < f { f } else { a }
+        if sel_hi <= sel_lo { continue }
+        let fill = selectable_bg_of(decl, i)
+        let old_paints = shown.field_paints.len()
+        let tr_lo_x = tr.x - at.x
+        let tr_hi_x = (tr.x + tr.w) - at.x
+        let tr_lo_y = tr.y - at.y
+        let tr_hi_y = (tr.y + tr.h) - at.y
+        let stops_view = shown.select_stops.view_of()
+        for k in 0u64..line_count.to_u64() {
+            let ln = shown.select_lines[first_line.to_u64() + k]
+            if ln.y >= clip_bot { break }
+            if ln.y + ln.h <= clip_top { continue }
+            if !(sel_lo < ln.byte_hi && sel_hi > ln.byte_lo) { continue }
+            let seg_lo = if sel_lo > ln.byte_lo { sel_lo } else { ln.byte_lo }
+            let seg_hi = if sel_hi < ln.trim_hi { sel_hi } else { ln.trim_hi }
+            let (wx0, wx1): (f32, f32) = if !wrapped && cut_opt is .Some(cspan) {
+                let x0 = cut_offset_from_stops(stops_view, ln, text_len, cspan, sel_lo)
+                let x1 = cut_offset_from_stops(stops_view, ln, text_len, cspan, sel_hi)
+                let lo_x = if x0 < x1 { x0 } else { x1 }
+                let hi_x = if x0 < x1 { x1 } else { x0 }
+                (ln.x + lo_x, ln.x + hi_x)
+            } else if ln.trim_hi == ln.byte_lo {
+                let ew = if SELECT_EMPTY_LINE_W < tr.w { SELECT_EMPTY_LINE_W } else { tr.w }
+                (ln.x, ln.x + ew)
+            } else if seg_hi <= seg_lo {
+                continue
+            } else {
+                let x0 = line_offset_local_x(view, text_at, stops_view, ln, seg_lo)
+                let x1 = line_offset_local_x(view, text_at, stops_view, ln, seg_hi)
+                let lo_x = if x0 < x1 { x0 } else { x1 }
+                let hi_x = if x0 < x1 { x1 } else { x0 }
+                (ln.x + lo_x, ln.x + hi_x)
+            }
+            let lx0 = select_clamp_f32(wx0 - at.x, tr_lo_x, tr_hi_x)
+            let lx1 = select_clamp_f32(wx1 - at.x, lx0, tr_hi_x)
+            let ly0 = select_clamp_f32(ln.y - at.y, tr_lo_y, tr_hi_y)
+            let ly1 = select_clamp_f32((ln.y + ln.h) - at.y, ly0, tr_hi_y)
+            let rw = lx1 - lx0
+            let rh = ly1 - ly0
+            if rw > 0.0 && rh > 0.0 {
+                shown.field_paints.push(ui.engine.PaintAt {
+                    node: mk.node
+                    mark: ui.PaintRect { at: ui.Rect.new(lx0, ly0, rw, rh), fill }
+                })
+            }
+        }
+        sort_insert_tail_paints(mut shown.field_paints, old_paints, mk.node)
+    }
+}
+
+/// Host-text entry point for `refresh_selectable_chrome_with` (used by `live_relayout_apply`).
+fn refresh_selectable_chrome_host_text(
+    decl: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    text: ui.engine.HostText,
+    prev: ui.engine.Shown,
+    mut shown: ui.engine.Shown,
+    mut eph: ui.engine.Ephemera,
+) needs { ui.WindowHost } {
+    provide { LiveHostText(text) } {
+        refresh_selectable_chrome_with(decl, laid, NoText {}, prev, mut shown, mut eph)
+    }
+}
+
+/// Copies confirmed `DisplayedSelectable` metadata, its `SelectableLine` slice, and its measured
+/// `SelectableStop` slice from `shown` into `r.staged` when `target` is admitted in `push_region`.
+fn push_selectable_route(mut r: ui.engine.Routing, target: ui.authority.Target, shown: ui.engine.Shown) {
+    let key = target.owner.key
+    for ds in shown.select_nodes {
+        if ds.key != key { continue }
+        let first_dst = r.staged.select_lines.len().to_u32()
+        let src_lo = ds.first_line.to_u64()
+        let src_hi = src_lo + ds.line_count.to_u64()
+        if src_hi <= shown.select_lines.len() {
+            for k in src_lo..src_hi {
+                let ln = shown.select_lines[k]
+                if ln.stop_count > 0u32 {
+                    let dst_stop = r.staged.select_stops.len().to_u32()
+                    let s_lo = ln.first_stop.to_u64()
+                    let s_hi = s_lo + ln.stop_count.to_u64()
+                    if s_hi <= shown.select_stops.len() {
+                        for j in s_lo..s_hi {
+                            r.staged.select_stops.push(shown.select_stops[j])
+                        }
+                    }
+                    let copied_stops = r.staged.select_stops.len().to_u32() - dst_stop
+                    r.staged.select_lines.push(ui.engine.SelectableLine {
+                        first_stop: dst_stop
+                        stop_count: copied_stops
+                        ..ln
+                    })
+                } else {
+                    r.staged.select_lines.push(ui.engine.SelectableLine {
+                        first_stop: 0u32
+                        stop_count: 0u32
+                        ..ln
+                    })
+                }
+            }
+        }
+        let pushed = r.staged.select_lines.len().to_u32() - first_dst
+        r.staged.selectables.push(ui.engine.DisplayedSelectable {
+            first_line: first_dst
+            line_count: pushed
+            ..ds
+        })
+        return
+    }
+}
+
+priv fn find_selectable_in(list: [ui.engine.DisplayedSelectable], key: u64) -> Option<ui.engine.DisplayedSelectable> {
+    for ds in list {
+        if ds.key == key { return .Some(ds) }
+    }
+    .None
+}
+
+/// Hit-tests window-space `(x, y)` against `ds`, its confirmed line slice `lines`, and its
+/// measured cluster stops `stops`, returning a UTF-8 byte offset in `0..=ds.text_len`.
+priv fn hit_selectable_point(
+    ds: ui.engine.DisplayedSelectable,
+    lines: [ui.engine.SelectableLine],
+    stops: [ui.engine.SelectableStop],
+    bytes: [u8],
+    text_at: u32,
+    x: f32,
+    y: f32,
+) -> u32 {
+    let first = ds.first_line.to_u64()
+    let count = ds.line_count.to_u64()
+    if count == 0u64 || first + count > lines.len() { return 0u32 }
+    if !std.f32.is_finite(y) || y < lines[first].y {
+        return hit_line_offset(bytes, text_at, stops, lines[first], x - lines[first].x)
+    }
+    let last_ix = first + count - 1u64
+    let last_ln = lines[last_ix]
+    if y >= last_ln.y + last_ln.h {
+        return hit_line_offset(bytes, text_at, stops, last_ln, x - last_ln.x)
+    }
+    // Lines are sorted by strictly ascending `y`: binary-search the largest `k` with `y >= lines[first + k].y`.
+    let lo: u64 = 0u64
+    let hi: u64 = count - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if y >= lines[first + mid].y { lo = mid } else { hi = mid - 1u64 }
+    }
+    let chosen = lines[first + lo]
+    hit_line_offset(bytes, text_at, stops, chosen, x - chosen.x)
+}
+
+/// Finds the visual line index `0..count` containing byte offset `pos` in O(log L).
+/// When `end_affinity` is `true`, a byte offset sitting at a mid-word soft-wrap boundary
+/// (`pos == ln.trim_hi == ln.byte_hi`) stays on the upper line instead of advancing down.
+priv fn line_index_for_offset(
+    lines: [ui.engine.SelectableLine],
+    first: u64,
+    count: u64,
+    pos: u32,
+    end_affinity: bool,
+) -> u64 {
+    if count <= 1u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = count - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let ln = lines[first + mid]
+        let fits = pos < ln.byte_hi
+            || (end_affinity && pos == ln.trim_hi && pos == ln.byte_hi && pos > ln.byte_lo)
+        if fits { hi = mid } else { lo = mid + 1u64 }
+    }
+    lo
+}
+
+/// Selects the line/paragraph bounded symmetrically by `\n`, `\r`, or `\r\n` containing `at`
+/// (or full text when there are no line breaks).
+priv fn selectable_paragraph_run(bytes: [u8], base: u64, len: u64, at: u64) -> (u32, u32) {
+    let n = bytes.len()
+    if len == 0u64 || base > n || len > n - base { return (0u32, 0u32) }
+    let lim = base + len
+    let snapped = base + ui.edit_snap(bytes, base, len, at)
+    let cur = if snapped == lim && snapped > base {
+        let prev = ui.prev_utf8_cluster(bytes, base, snapped)
+        if bytes[prev] == '\n' || bytes[prev] == '\r' { snapped } else { prev }
+    } else {
+        snapped
+    }
+    let lo = cur
+    while lo > base && bytes[lo - 1u64] != '\n' && bytes[lo - 1u64] != '\r' { lo = lo - 1u64 }
+    let hi = cur
+    while hi < lim && bytes[hi] != '\n' && bytes[hi] != '\r' { hi = hi + 1u64 }
+    ((lo - base).to_u32(), (hi - base).to_u32())
+}
+
+/// Looks up the live mounted `selectable_text` text span `(text_at, avail, hash_a, hash_b)` in `decl`,
+/// without requiring the node to be currently visible on screen.
+priv fn resolve_selectable_span_decl(decl: ui.engine.Decl, id: ui.Id) -> Option<(u32, u32, u64, u64)> {
+    if !decl.has_selectable || id.is_none() { return .None }
+    let node = decl.find(id)?
+    let i = node.to_u64()
+    if i >= decl.len() || !(decl.kind[i] is ui.engine.Kind.Text) || !is_selectable_text_node(decl, i) {
+        return .None
+    }
+    if has_any_disabled(decl) && is_disabled_node(decl, i) { return .None }
+    let text_at = decl.text_at[i]
+    let (ha, hb, avail) = selectable_text_sig(decl.bytes.view_of(), text_at, decl.text_len[i])
+    .Some((text_at, avail, ha, hb))
+}
+
+priv fn resolve_selectable_span<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<(u32, u32, u64, u64)> {
+    if w.staged {
+        resolve_selectable_span_decl(w.draft.decl, id)
+    } else {
+        resolve_selectable_span_decl(w.slab.v.decl, id)
+    }
+}
+
+/// Looks up confirmed visible geometry for `id` ONLY when its content fingerprint matches `(ha, hb, avail)`.
+priv fn matching_displayed_selectable<Msg>(
+    w: ui.Scene<Msg>,
+    id: ui.Id,
+    ha: u64,
+    hb: u64,
+    avail: u32,
+    use_pointer: bool,
+) -> Option<ui.engine.DisplayedSelectable> {
+    let ds = if use_pointer && w.routing.pointer_frozen {
+        find_selectable_in(w.routing.pointer_frame.selectables.view_of(), id.bits)
+    } else {
+        find_selectable_in(w.routing.displayed.selectables.view_of(), id.bits)
+    }?
+    if ds.text_hash_a == ha && ds.text_hash_b == hb && ds.text_len == avail { .Some(ds) } else { .None }
+}
+
+priv fn active_selectable_lines<Msg>(w: ui.Scene<Msg>, use_pointer: bool) -> [ui.engine.SelectableLine] {
+    if use_pointer && w.routing.pointer_frozen {
+        w.routing.pointer_frame.select_lines.view_of()
+    } else {
+        w.routing.displayed.select_lines.view_of()
+    }
+}
+
+priv fn active_selectable_stops<Msg>(w: ui.Scene<Msg>, use_pointer: bool) -> [ui.engine.SelectableStop] {
+    if use_pointer && w.routing.pointer_frozen {
+        w.routing.pointer_frame.select_stops.view_of()
+    } else {
+        w.routing.displayed.select_stops.view_of()
+    }
+}
+
+/// Returns `Some(id)` when keyboard focus sits on a live, enabled, non-occluded `View.selectable_text`
+/// node (even if currently scrolled offscreen or if `eph.text_sel` was cleared by Escape/text change).
+priv fn focused_selectable_id<Msg>(w: ui.Scene<Msg>) -> Option<ui.Id> {
+    let id = w.eph.focus
+    if id.is_none() || w.routing.displayed.is_occluded(id) { return .None }
+    let .Some(r) = w.authority.right(id.bits) else { return .None }
+    if !r.enabled || r.target.action != Action.Selectable.to_u32() { return .None }
+    if resolve_selectable_span(w, id) is .Some(_) { .Some(id) } else { .None }
+}
+
+/// Validates `w.eph.text_sel` against live focus, occlusion, authority, and content fingerprint
+/// WITHOUT requiring the node to be visible inside `displayed.selectables` (so scrolled-off
+/// `Cmd+C`, `Cmd+A`, and char/word navigation keep working seamlessly).
+priv fn verified_selectable_live<Msg>(mut w: ui.Scene<Msg>) -> Option<(ui.engine.TextSelection, u32, u32)> {
+    let .Some(sel) = w.eph.text_sel else { return .None }
+    if w.eph.focus != sel.id || w.routing.displayed.is_occluded(sel.id) {
+        w.eph.text_sel = .None
+        return .None
+    }
+    let live_right = w.authority.right(sel.id.bits)
+    let ok_auth = live_right is .Some(r) && r.enabled && r.target.action == Action.Selectable.to_u32()
+    if !ok_auth {
+        w.eph.text_sel = .None
+        return .None
+    }
+    let .Some((text_at, avail, ha, hb)) = resolve_selectable_span(w, sel.id) else {
+        w.eph.text_sel = .None
+        return .None
+    }
+    if ha != sel.text_hash_a || hb != sel.text_hash_b || avail != sel.text_len {
+        w.eph.text_sel = .None
+        return .None
+    }
+    .Some((sel, text_at, avail))
+}
+
+/// Handles a left-button `Input.Down` on an admitted `Action.Selectable` target:
+/// focuses it, blurs any active editable field/IME, verifies confirmed geometry against the
+/// live content signature, tracks multi-clicks (1=caret, 2=word, 3=line/paragraph), and arms drag.
+fn selectable_down<Msg>(
+    mut w: ui.Scene<Msg>,
+    p: ui.authority.Pick,
+    x: f32,
+    y: f32,
+    now_ns: u64,
+    shift: bool,
+    host_clicks: u8 = 0u8,
+) -> bool {
+    let id = ui.Id { bits: p.target.owner.key }
+    let _ = w.eph.cancel_preedit()
+    w.eph.focus_owner = .Some(p.target.owner)
+    let .Some((text_at, avail, ha, hb)) = resolve_selectable_span(w, id) else {
+        let had = w.eph.text_sel is .Some(_)
+        w.eph.text_sel = .None
+        return had
+    }
+    // Reject stale confirmed geometry if the live text changed before the next presentation.
+    let .Some(ds) = matching_displayed_selectable(w, id, ha, hb, avail, true) else {
+        let had = w.eph.text_sel is .Some(_)
+        w.eph.text_sel = .None
+        return had
+    }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let lines = active_selectable_lines(w, true)
+    let stops = active_selectable_stops(w, true)
+    let raw_at = hit_selectable_point(ds, lines, stops, bytes, text_at, x, y)
+    let at = select_snap_u32(bytes, text_at, avail, raw_at)
+    let raw_clicks = w.eph.select_clicks.record(p.target.owner, p.target.epoch, ui.Button.Left, x, y, now_ns, host_clicks)
+    let clicks: u32 = ((raw_clicks - 1u32) % 3u32) + 1u32
+    let (anchor, focus, origin_lo, origin_hi, drag_clicks): (u32, u32, u32, u32, u32) =
+        if shift && w.eph.text_sel is .Some(prev)
+            && prev.id == id && prev.text_hash_a == ha && prev.text_hash_b == hb && prev.text_len == avail {
+            let pa = select_snap_u32(bytes, text_at, avail, prev.anchor)
+            (pa, at, pa, pa, 1u32)
+        } else if clicks == 2u32 {
+            let (wlo, whi) = ui.edit_run(bytes, text_at.to_u64(), avail.to_u64(), at.to_u64())
+            (wlo.to_u32(), whi.to_u32(), wlo.to_u32(), whi.to_u32(), 2u32)
+        } else if clicks == 3u32 {
+            let (plo, phi) = selectable_paragraph_run(bytes, text_at.to_u64(), avail.to_u64(), at.to_u64())
+            (plo, phi, plo, phi, 3u32)
+        } else {
+            (at, at, at, at, 1u32)
+        }
+    let next = ui.engine.TextSelection {
+        id
+        anchor
+        focus
+        text_hash_a: ha
+        text_hash_b: hb
+        text_len: avail
+        dragging: true
+        drag_clicks
+        origin_lo
+        origin_hi
+        preferred_x: 0.0
+        has_preferred_x: false
+        end_affinity: false
+    }
+    let changed = w.eph.text_sel != .Some(next)
+    w.eph.text_sel = .Some(next)
+    changed
+}
+
+/// Extends an active `selectable_text` drag gesture to `(x, y)` (character, word, or paragraph
+/// granularity depending on click count). Returns `true` when selection bounds changed.
+fn selectable_drag_move<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return false }
+    let .Some((sel, text_at, text_len)) = verified_selectable_live(mut w) else { return false }
+    if !sel.dragging { return false }
+    let .Some(ds) = matching_displayed_selectable(w, sel.id, sel.text_hash_a, sel.text_hash_b, text_len, true) else {
+        return false
+    }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let lines = active_selectable_lines(w, true)
+    let stops = active_selectable_stops(w, true)
+    let raw_at = hit_selectable_point(ds, lines, stops, bytes, text_at, x, y)
+    let at = select_snap_u32(bytes, text_at, text_len, raw_at)
+    let (next_anchor, next_focus): (u32, u32) = if sel.drag_clicks == 1u32 {
+        (sel.origin_lo, at)
+    } else if sel.drag_clicks == 2u32 {
+        if at < sel.origin_lo {
+            let (wlo, _) = ui.edit_run(bytes, text_at.to_u64(), text_len.to_u64(), at.to_u64())
+            (sel.origin_hi, wlo.to_u32())
+        } else if at > sel.origin_hi {
+            let prev_c = ui.prev_utf8_cluster(bytes, text_at.to_u64(), text_at.to_u64() + at.to_u64()) - text_at.to_u64()
+            let (_, whi) = ui.edit_run(bytes, text_at.to_u64(), text_len.to_u64(), prev_c)
+            (sel.origin_lo, whi.to_u32())
+        } else {
+            (sel.origin_lo, sel.origin_hi)
+        }
+    } else {
+        if at < sel.origin_lo {
+            let (plo, _) = selectable_paragraph_run(bytes, text_at.to_u64(), text_len.to_u64(), at.to_u64())
+            (sel.origin_hi, plo)
+        } else if at > sel.origin_hi {
+            let prev_c = ui.prev_utf8_cluster(bytes, text_at.to_u64(), text_at.to_u64() + at.to_u64()) - text_at.to_u64()
+            let (_, phi) = selectable_paragraph_run(bytes, text_at.to_u64(), text_len.to_u64(), prev_c)
+            (sel.origin_lo, phi)
+        } else {
+            (sel.origin_lo, sel.origin_hi)
+        }
+    }
+    if next_anchor == sel.anchor && next_focus == sel.focus { return false }
+    w.eph.text_sel = .Some(ui.engine.TextSelection {
+        anchor: next_anchor
+        focus: next_focus
+        has_preferred_x: false
+        end_affinity: false
+        ..sel
+    })
+    true
+}
+
+/// Finishes an active drag gesture on mouse-up while preserving the resulting selection.
+fn selectable_drag_up<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let .Some(sel) = w.eph.text_sel else { return false }
+    if !sel.dragging { return false }
+    w.eph.text_sel = .Some(ui.engine.TextSelection { dragging: false, ..sel })
+    true
+}
+
+/// Cancels an active drag gesture on blur/`Input.Cancel` and resets multi-click state.
+fn selectable_drag_cancel<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    w.eph.select_clicks.reset()
+    let .Some(sel) = w.eph.text_sel else { return false }
+    if !sel.dragging { return false }
+    w.eph.text_sel = .Some(ui.engine.TextSelection { dragging: false, ..sel })
+    true
+}
+
+/// True when focus currently sits on a live, enabled, non-occluded `View.selectable_text` node
+/// (even if `eph.text_sel` was cleared by `Escape` or a text change, so `Cmd+A` still works).
+fn has_focused_selectable<Msg>(w: ui.Scene<Msg>) -> bool {
+    focused_selectable_id(w) is .Some(_)
+}
+
+priv fn selectable_text_in_decl(decl: ui.engine.Decl, sel: ui.engine.TextSelection) -> Option<str> {
+    let (text_at, avail, ha, hb) = resolve_selectable_span_decl(decl, sel.id)?
+    if ha != sel.text_hash_a || hb != sel.text_hash_b || avail != sel.text_len { return .None }
+    let bytes = decl.bytes.view_of()
+    let a = select_snap_u32(bytes, text_at, avail, sel.anchor).to_u64()
+    let f = select_snap_u32(bytes, text_at, avail, sel.focus).to_u64()
+    let lo = if a < f { a } else { f }
+    let hi = if a < f { f } else { a }
+    if hi <= lo { return .None }
+    let base = text_at.to_u64()
+    .Some(std.text.from_utf8_lossy(bytes[base + lo..base + hi]))
+}
+
+/// Returns the currently selected UTF-8 substring in the active `View.selectable_text`, if non-empty
+/// (works even when the selected node is scrolled offscreen).
+pub fn selectable_selection_text<Msg>(w: ui.Scene<Msg>) -> Option<str> {
+    let .Some(sel) = w.eph.text_sel else { return .None }
+    if w.eph.focus != sel.id || w.routing.displayed.is_occluded(sel.id) { return .None }
+    let .Some(r) = w.authority.right(sel.id.bits) else { return .None }
+    if !r.enabled || r.target.action != Action.Selectable.to_u32() { return .None }
+    if w.staged {
+        selectable_text_in_decl(w.draft.decl, sel)
+    } else {
+        selectable_text_in_decl(w.slab.v.decl, sel)
+    }
+}
+
+/// Copies the focused `selectable_text` selection into `w.clipboard` (respecting `w.host_clip`
+/// written by `sync_field_clipboard_in` so native host writes and headless tests both work).
+/// Never overwrites `w.clipboard` when selection is empty.
+fn selectable_copy<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let gate = w.host_clip
+    w.host_clip = .Local
+    if gate is .Wrote { return true }
+    if gate is .Rejected { return false }
+    let .Some(text) = selectable_selection_text(w) else { return false }
+    w.clipboard = move text
+    w.clipboard_dirty = true
+    true
+}
+
+/// Handles decoded `EditKey` chords on a focused `View.selectable_text` (read-only: allows
+/// Move, SelectAll, Copy; ignores Delete, Cut, Paste, Undo, Redo).
+/// If `eph.text_sel` is `.None` (for example after `Escape` or a text change), `SelectAll`
+/// seeds a fresh selection over the node's live text.
+fn selectable_edit_key<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> ui.engine.FrameKind {
+    if edit is ui.EditKey.SelectAll {
+        let .Some(id) = focused_selectable_id(w) else { return .Idle }
+        let .Some((_, avail, ha, hb)) = resolve_selectable_span(w, id) else { return .Idle }
+        let already = match w.eph.text_sel {
+            .Some(s) => s.id == id && s.anchor == 0u32 && s.focus == avail
+                && s.text_hash_a == ha && s.text_hash_b == hb && s.text_len == avail
+            .None => false
+        }
+        if already { return .Idle }
+        w.eph.text_sel = .Some(ui.engine.TextSelection {
+            id
+            anchor: 0u32
+            focus: avail
+            text_hash_a: ha
+            text_hash_b: hb
+            text_len: avail
+            dragging: false
+            drag_clicks: 1u32
+            origin_lo: 0u32
+            origin_hi: avail
+            preferred_x: 0.0
+            has_preferred_x: false
+            end_affinity: false
+        })
+        return .Paint
+    }
+    let .Some((sel, text_at, text_len)) = verified_selectable_live(mut w) else {
+        return .Idle
+    }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    match edit {
+        ui.EditKey.Copy => {
+            let _ = selectable_copy(mut w)
+            .Idle
+        }
+        ui.EditKey.Move { unit, right, extend } => {
+            let cur_a = select_snap_u32(bytes, text_at, text_len, sel.anchor)
+            let cur_f = select_snap_u32(bytes, text_at, text_len, sel.focus)
+            let lo = if cur_a < cur_f { cur_a } else { cur_f }
+            let hi = if cur_a < cur_f { cur_f } else { cur_a }
+            let next_affinity = false
+            let next: u32 = if !extend && unit is .Grapheme && hi > lo {
+                if right { hi } else { lo }
+            } else if unit is .Line {
+                if matching_displayed_selectable(w, sel.id, sel.text_hash_a, sel.text_hash_b, text_len, false) is .Some(ds) {
+                    let lines = active_selectable_lines(w, false)
+                    let first = ds.first_line.to_u64()
+                    let count = ds.line_count.to_u64()
+                    if count > 0u64 && first + count <= lines.len() {
+                        let idx = line_index_for_offset(lines, first, count, cur_f, sel.end_affinity)
+                        let ln = lines[first + idx]
+                        if right {
+                            next_affinity = ln.trim_hi == ln.byte_hi && ln.trim_hi > ln.byte_lo
+                            ln.trim_hi
+                        } else {
+                            ln.byte_lo
+                        }
+                    } else {
+                        if right { text_len } else { 0u32 }
+                    }
+                } else {
+                    let (plo, phi) = selectable_paragraph_run(bytes, text_at.to_u64(), text_len.to_u64(), cur_f.to_u64())
+                    if right { phi } else { plo }
+                }
+            } else {
+                ui.edit_step(bytes, text_at.to_u64(), text_len.to_u64(), cur_f.to_u64(), right, unit).to_u32()
+            }
+            let next_a = if extend { cur_a } else { next }
+            if next_a == sel.anchor && next == sel.focus && next_affinity == sel.end_affinity { return .Idle }
+            w.eph.text_sel = .Some(ui.engine.TextSelection {
+                anchor: next_a
+                focus: next
+                has_preferred_x: false
+                end_affinity: next_affinity
+                ..sel
+            })
+            .Paint
+        }
+        // Strictly read-only: ignore Delete, Cut, Paste, Undo, Redo, Pass.
+        _ => .Idle
+    }
+}
+
+/// Vertical keyboard step parameters for `step_selectable_vertical`.
+@derive(Copy)
+pub struct SelectVerticalStep {
+    down: bool
+    extend: bool
+    to_edge: bool
+}
+
+/// Handles `Up` / `Down` (with optional `Shift` extension or `Cmd` jump to document edges)
+/// across wrapped lines of a focused `View.selectable_text`.
+fn step_selectable_vertical<Msg>(
+    mut w: ui.Scene<Msg>,
+    step: ui.engine.SelectVerticalStep,
+) -> Option<ui.engine.FrameKind> {
+    if !has_focused_selectable(w) { return .None }
+    let .Some((sel, text_at, text_len)) = verified_selectable_live(mut w) else {
+        return .Some(.Idle)
+    }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let cur_a = select_snap_u32(bytes, text_at, text_len, sel.anchor)
+    let cur_f = select_snap_u32(bytes, text_at, text_len, sel.focus)
+    if step.to_edge {
+        let next = if step.down { text_len } else { 0u32 }
+        let next_a = if step.extend { cur_a } else { next }
+        if next_a == sel.anchor && next == sel.focus { return .Some(.Idle) }
+        w.eph.text_sel = .Some(ui.engine.TextSelection {
+            anchor: next_a
+            focus: next
+            has_preferred_x: false
+            end_affinity: false
+            ..sel
+        })
+        return .Some(.Paint)
+    }
+    // Vertical visual-line movement requires confirmed visible line geometry; when scrolled
+    // offscreen, keep the selection intact and return `.Idle`.
+    let .Some(ds) = matching_displayed_selectable(w, sel.id, sel.text_hash_a, sel.text_hash_b, text_len, false) else {
+        return .Some(.Idle)
+    }
+    let lines = active_selectable_lines(w, false)
+    let stops = active_selectable_stops(w, false)
+    let first = ds.first_line.to_u64()
+    let count = ds.line_count.to_u64()
+    let (next, pref_x, has_px, next_aff): (u32, f32, bool, bool) = if count > 0u64 && first + count <= lines.len() {
+        let cur_idx = line_index_for_offset(lines, first, count, cur_f, sel.end_affinity)
+        let cur_ln = lines[first + cur_idx]
+        let px = if sel.has_preferred_x {
+            sel.preferred_x
+        } else {
+            cur_ln.x + line_offset_local_x(bytes, text_at, stops, cur_ln, cur_f)
+        }
+        if step.down {
+            if cur_idx + 1u64 < count {
+                let target_ln = lines[first + cur_idx + 1u64]
+                let hit = hit_line_offset(bytes, text_at, stops, target_ln, px - target_ln.x)
+                let aff = hit == target_ln.trim_hi && hit == target_ln.byte_hi && hit > target_ln.byte_lo
+                (hit, px, true, aff)
+            } else if cur_ln.byte_hi >= text_len {
+                (text_len, px, true, false)
+            } else {
+                (cur_ln.trim_hi, px, true, false)
+            }
+        } else {
+            if cur_idx > 0u64 {
+                let target_ln = lines[first + cur_idx - 1u64]
+                let hit = hit_line_offset(bytes, text_at, stops, target_ln, px - target_ln.x)
+                let aff = hit == target_ln.trim_hi && hit == target_ln.byte_hi && hit > target_ln.byte_lo
+                (hit, px, true, aff)
+            } else if cur_ln.byte_lo == 0u32 {
+                (0u32, px, true, false)
+            } else {
+                (cur_ln.byte_lo, px, true, false)
+            }
+        }
+    } else {
+        (if step.down { text_len } else { 0u32 }, 0.0, false, false)
+    }
+    let next_a = if step.extend { cur_a } else { next }
+    if next_a == sel.anchor && next == sel.focus && sel.has_preferred_x == has_px && sel.end_affinity == next_aff {
+        return .Some(.Idle)
+    }
+    w.eph.text_sel = .Some(ui.engine.TextSelection {
+        anchor: next_a
+        focus: next
+        preferred_x: pref_x
+        has_preferred_x: has_px
+        end_affinity: next_aff
+        ..sel
+    })
+    .Some(.Paint)
+}
+
+/// Clears a non-empty `View.selectable_text` selection on `Escape`; returns `.None` (leaving
+/// `Escape` unconsumed for app/modal handlers) when nothing is selected or only an empty caret exists.
+fn clear_selectable_escape<Msg>(mut w: ui.Scene<Msg>) -> Option<ui.engine.FrameKind> {
+    let .Some(sel) = w.eph.text_sel else { return .None }
+    if sel.anchor == sel.focus { return .None }
+    w.eph.text_sel = .None
+    .Some(.Paint)
+}
+
+namespace ui
+
+/// Returns the active `View.selectable_text` selection range (`id`, `anchor`, `focus`, `lo`, `hi`)
+/// in UTF-8 byte offsets, or `.None` when no live `selectable_text` selection is active.
+pub fn Scene.text_selection<Msg>(w: ui.Scene<Msg>) -> Option<ui.TextSelectionSpan> {
+    let .Some(sel) = w.eph.text_sel else { return .None }
+    if w.eph.focus != sel.id || w.routing.displayed.is_occluded(sel.id) { return .None }
+    let .Some(r) = w.authority.right(sel.id.bits) else { return .None }
+    if !r.enabled || r.target.action != ui.engine.Action.Selectable.to_u32() { return .None }
+    let .Some((_, avail, ha, hb)) = ui.engine.resolve_selectable_span(w, sel.id) else { return .None }
+    if ha != sel.text_hash_a || hb != sel.text_hash_b || avail != sel.text_len { return .None }
+    let lo = if sel.anchor < sel.focus { sel.anchor } else { sel.focus }
+    let hi = if sel.anchor < sel.focus { sel.focus } else { sel.anchor }
+    .Some(ui.TextSelectionSpan { id: sel.id, anchor: sel.anchor, focus: sel.focus, lo, hi })
+}
+
+/// Returns the selected UTF-8 substring in the active `View.selectable_text`, or `.None` when
+/// no non-empty selection is active (works even when the selected node is scrolled offscreen).
+pub fn Scene.selected_text<Msg>(w: ui.Scene<Msg>) -> Option<str> {
+    ui.engine.selectable_selection_text(w)
+}
+
+/// Returns the engine's current pointer cursor shape (`.Text` I-beam while hovering a visible,
+/// non-occluded `View.selectable_text` node or dragging its selection, `.Default` otherwise).
+pub fn Scene.pointer_cursor<Msg>(w: ui.Scene<Msg>) -> ui.PointerCursor {
+    ui.engine.desired_selectable_cursor(w.slab.v.decl, w.slab.shown, w.slab.out.hits.view_of(), w.eph)
+}
+
+/// Clears any active `View.selectable_text` selection and schedules a `.Paint` frame when cleared.
+pub fn Scene.clear_text_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    if w.eph.text_sel is .None { return false }
+    w.eph.text_sel = .None
+    w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+    true
+}

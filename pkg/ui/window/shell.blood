@@ -224,9 +224,17 @@ pub fn Window.set_min_size(mut sh: ui.Window, min_w_pt: f32, min_h_pt: f32) -> b
 pub fn Window.set_cursor(mut sh: ui.Window, cursor: ui.PointerCursor) -> bool needs { ui.WindowHost } {
     let handle = sh.core.host_handle()
     if handle == 0u64 { return false }
-    if sh.cursor == cursor { return true }
+    if sh.cursor == cursor {
+        sh.core.engine_cursor_owned = false
+        sh.core.cursor_dirty = false
+        return true
+    }
     let ok = ui.WindowHost.set_cursor(handle, cursor.raw()) == 1u64
-    if ok { sh.cursor = cursor }
+    if ok {
+        sh.cursor = cursor
+        sh.core.engine_cursor_owned = false
+        sh.core.cursor_dirty = false
+    }
     ok
 }
 
@@ -333,6 +341,7 @@ priv struct LiveRelayoutBox {
     routing: ui.engine.Routing
     fields: Vec<ui.engine.FieldBinding>
     stops: Vec<ui.authority.GlyphStop>
+    select_caps: ui.engine.SelectableCaps = ui.engine.SelectableCaps {}
     text: ui.engine.HostText
     vw: f32
     vh: f32
@@ -451,7 +460,10 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     }
     ui.engine.ensure_field_text(st.fields.view_of(), st.eph, mut st.shown)
     ui.engine.refresh_field_chrome_host_text(st.decl, st.fields, st.stops.view_of(), st.laid, st.text, mut st.shown, st.eph)
+    ui.engine.ensure_selectable_capacity_live(st.decl, st.laid, st.fields.len(), mut st.shown, mut st.prev, mut st.routing, mut st.select_caps)
+    ui.engine.refresh_selectable_chrome_host_text(st.decl, st.laid, st.text, st.prev, mut st.shown, mut st.eph)
     ui.engine.project(st.decl, st.shown, false, mut st.out)
+    st.shown.cursor = ui.engine.desired_selectable_cursor(st.decl, st.shown, st.out.hits.view_of(), st.eph)
     let _ = st.routing.prepare_at(mut st.latch, st.members, st.decl, st.laid, st.shown,
         st.out.hits, st.fields, st.stops, false, 0.0, 0.0, st.vw, st.vh, st.eph.focus, false)
     st.a11y.sync(st.decl, st.shown, st.eph, layout)
@@ -509,6 +521,7 @@ pub fn Window.poll_window<Msg>(
     let handle = sh.core.host_handle()
     if handle == 0u64 || ev.len == 0u64 { return 0u64 }
     flush_ime(mut sh)
+    flush_cursor(mut sh)
     if false {
         let _ = live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
     }
@@ -546,6 +559,7 @@ pub fn Window.poll_window<Msg>(
         routing: move w.routing,
         fields: move w.slab.v.fields,
         stops: move w.slab.v.field_stops,
+        select_caps: w.select_caps,
         text: live_text,
         vw: w.slab.v.vw,
         vh: w.slab.v.vh,
@@ -593,6 +607,7 @@ pub fn Window.poll_window<Msg>(
             routing,
             fields,
             stops,
+            select_caps: out_sel_caps,
             text: _,
             vw: out_vw,
             vh: out_vh,
@@ -620,6 +635,7 @@ pub fn Window.poll_window<Msg>(
         w.routing = move routing
         w.slab.v.fields = move fields
         w.slab.v.field_stops = move stops
+        w.select_caps = out_sel_caps
         end_live_relayout(mut w, out_vw, out_vh)
         w.now_ns = out_now
         w.shown_ns = out_shown_ns
@@ -714,6 +730,7 @@ pub fn LiveRelayoutPool.park<Msg>(
     let handle = sh.core.host_handle()
     if handle == 0u64 { return false }
     flush_ime(mut sh)
+    flush_cursor(mut sh)
     if false {
         let _ = live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
     }
@@ -790,6 +807,7 @@ pub fn LiveRelayoutPool.park<Msg>(
         routing: move w.routing,
         fields: move w.slab.v.fields,
         stops: move w.slab.v.field_stops,
+        select_caps: w.select_caps,
         text: live_text,
         vw: w.slab.v.vw,
         vh: w.slab.v.vh,
@@ -874,6 +892,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
             routing,
             fields,
             stops,
+            select_caps: out_sel_caps,
             text: _,
             vw: out_vw,
             vh: out_vh,
@@ -900,6 +919,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
         w.routing = move routing
         w.slab.v.fields = move fields
         w.slab.v.field_stops = move stops
+        w.select_caps = out_sel_caps
         end_live_relayout(mut w, out_vw, out_vh)
         w.now_ns = out_now
         w.shown_ns = out_shown_ns
@@ -1316,6 +1336,17 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+priv fn flush_cursor(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.core.cursor_dirty { return }
+    let handle = sh.core.host_handle()
+    if handle == 0u64 { return }
+    let want = sh.core.desired_cursor
+    if sh.cursor == want || ui.WindowHost.set_cursor(handle, want.raw()) == 1u64 {
+        sh.cursor = want
+        sh.core.cursor_dirty = false
+    }
+}
+
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return 0u64 }
     if sh.core.fullscreen {
@@ -1323,6 +1354,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
         sh.core.fullscreen = false
     }
     flush_ime(mut sh)
+    flush_cursor(mut sh)
     if sh.a11y_dirty && sh.caps.has(ui.CAP_A11Y) { let _ = sh.flush_a11y() }
     let .Some(fence) = sh.begin_gpu() else { return 0 }
     let onscreen = (req_flags & ui.PRESENT_OFFSCREEN) == 0u64

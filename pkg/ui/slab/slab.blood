@@ -884,6 +884,8 @@ pub struct Decl {
     lists: Vec<ui.ListAt>
     shares: Vec<ui.engine.Share>
     marks: Vec<ui.engine.Mark>
+    /// Explicit selection highlight tint overrides declared by `View.selectable_text`.
+    select_bgs: Vec<ui.engine.SelectableBgAt> = []
     slides: Vec<ui.engine.TextSlide>
     live_boxes: Vec<ui.engine.LiveAt> = []
     paints: Vec<ui.engine.PaintAt> = []
@@ -907,6 +909,8 @@ pub struct Decl {
     tris: Vec<ui.engine.TriAt> = []
     keys: Vec<ui.engine.KeyBind>
     has_routes: bool = false
+    /// Conservative latch: `true` once any `View.selectable_text` node is declared since `clear`.
+    has_selectable: bool = false
     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
     /// Private-tail truncation never clears it; `Decl.clear` resets it to `false`.
     has_overlay: bool = false
@@ -918,6 +922,10 @@ pub struct Decl {
     /// Empty in trees with no controls.
     owner_gen: Vec<u64>
 }
+
+/// Explicit selection highlight tint attached to a `View.selectable_text` node.
+@derive(Eq, Copy)
+pub struct SelectableBgAt { node: u32, color: ui.Color }
 
 /// Node `node` shows uploaded image `image`, stretched over its rect.
 @derive(Eq, Copy)
@@ -1068,6 +1076,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.lists.clear()
     d.shares.clear()
     d.marks.clear()
+    d.select_bgs.clear()
     d.slides.clear()
     d.live_boxes.clear()
     d.paints.clear()
@@ -1084,6 +1093,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.tris.clear()
     d.keys.clear()
     d.has_routes = false
+    d.has_selectable = false
     d.has_overlay = false
     d.has_first_click = false
     d.sprung.clear()
@@ -1129,6 +1139,8 @@ pub struct Laid {
     priv cut_scratch: Vec<u8> = []
     /// Reserved byte capacity of `cut_scratch` (kept >= `max(1024, max_cut_label_bytes + 3)` when `cap > 0`).
     priv cut_scratch_cap: u64 = 0u64
+    /// Pre-seeded single ASCII space byte for zero-allocation `TextSystem.line` space measurement.
+    priv space_bytes: Vec<u8> = []
 }
 
 pub fn Laid.new(cap: u64) -> ui.engine.Laid {
@@ -1143,6 +1155,13 @@ pub fn Laid.new(cap: u64) -> ui.engine.Laid {
     }
     let cut_scratch_cap: u64 = if cap > 0u64 { 1024u64 } else { 0u64 }
     let cut_scratch = Vec.with_capacity<u8>(cut_scratch_cap)
+    let space_bytes = if cap > 0u64 {
+        let s = Vec.with_capacity<u8>(1u64)
+        s.push(32u8)
+        s
+    } else {
+        Vec.with_capacity<u8>(0u64)
+    }
     ui.engine.Laid {
         memo: HostMemo.new(cap)
         nat: Vec.with_capacity<ui.Size>(cap)
@@ -1158,6 +1177,7 @@ pub fn Laid.new(cap: u64) -> ui.engine.Laid {
         ellipsis_bytes
         cut_scratch
         cut_scratch_cap
+        space_bytes
     }
 }
 
@@ -1283,6 +1303,21 @@ pub struct Shown {
     field_text: Vec<u8> = []
     /// Committed single-line text truncations copied from `Laid.cuts` (sorted by ascending `node`).
     text_cuts: Vec<ui.engine.TextCutAt> = []
+    /// Committed geometry, line tables, and measured stops for visible `View.selectable_text` nodes (lazy: 0 bytes when unused).
+    select_nodes: Vec<ui.engine.DisplayedSelectable> = []
+    select_lines: Vec<ui.engine.SelectableLine> = []
+    select_stops: Vec<ui.engine.SelectableStop> = []
+    /// Per-node cache keys parallel to `select_nodes` so unchanged visible lines/stops copy
+    /// directly from `prev` without re-wrapping or re-shaping on warm frames (lazy).
+    select_cache: Vec<ui.engine.SelectableCacheKey> = []
+    /// Reusable scratch buffers for `HostTextOps.wrap_lines` and single-pass `field_offsets` (lazy).
+    select_wrap_scratch: Vec<ui.engine.WrappedSpan> = []
+    select_stop_bytes: Vec<u64> = []
+    select_stop_xs: Vec<f32> = []
+    /// Host/font cache token under which `select_cache` was populated (`0` = uncached).
+    select_cache_token: u64 = 0u64
+    /// Desired pointer cursor shape computed for this committed frame.
+    cursor: ui.PointerCursor = ui.PointerCursor.Default
     field_preedit_node: u32 = ui.NO_NODE
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
     text_context: ui.TextContext = ui.TextContext.inactive()
@@ -1352,6 +1387,15 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
         field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
         text_cuts: Vec.with_capacity<ui.engine.TextCutAt>(cap)
+        select_nodes: Vec.new<ui.engine.DisplayedSelectable>()
+        select_lines: Vec.new<ui.engine.SelectableLine>()
+        select_stops: Vec.new<ui.engine.SelectableStop>()
+        select_cache: Vec.new<ui.engine.SelectableCacheKey>()
+        select_wrap_scratch: Vec.new<ui.engine.WrappedSpan>()
+        select_stop_bytes: Vec.new<u64>()
+        select_stop_xs: Vec.new<f32>()
+        select_cache_token: 0u64
+        cursor: ui.PointerCursor.Default
         exiting_from: 0u32
         ghost_cap: cap
     }
@@ -1380,6 +1424,15 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.field_paints.clear()
     s.field_text.clear()
     s.text_cuts.clear()
+    s.select_nodes.clear()
+    s.select_lines.clear()
+    s.select_stops.clear()
+    s.select_cache.clear()
+    s.select_wrap_scratch.clear()
+    s.select_stop_bytes.clear()
+    s.select_stop_xs.clear()
+    s.select_cache_token = 0u64
+    s.cursor = ui.PointerCursor.Default
     s.fade_texts.clear()
     s.fade_icons.clear()
     s.fade_bytes.clear()

@@ -1771,6 +1771,59 @@ service HostTextOps {
     fn wrap(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> Option<ui.engine.GlyphMetrics>
     fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics>
     fn cut(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32, full_w: f32, mode: ui.TextCut, mut scratch: Vec<u8>) -> Option<ui.engine.TextCutSpan>
+    fn wrap_lines(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32, max_lines: u64, mut out: Vec<ui.engine.WrappedSpan>) -> Option<f32>
+    fn line_stops(font: ui.Font, slice: [u8], stop_bytes: [u64], mut out_xs: [f32]) -> bool
+    fn cache_token() -> u64
+}
+
+/// Internal to `pkg/ui`: collects wrapped line byte spans using `WrapCursor` so `selectable_text`
+/// shares bit-for-bit identical line breaks and `line_h` with `HostText.wrap` and `expand_frame_runs_with`.
+/// Stops early once `max_lines` (when non-zero) visible lines have been collected.
+priv fn host_wrap_lines_probe(
+    t: ui.engine.HostText,
+    font: ui.Font,
+    bytes: [u8],
+    at: u32,
+    len: u32,
+    width: f32,
+    max_lines: u64,
+    mut out: Vec<ui.engine.WrappedSpan>,
+) -> f32 needs { ui.engine.HostTextProbe } {
+    out.clear()
+    let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.face }
+    let resolved = txa_resolve_pt_probe(t, mc.size_pt, mc.sc, mc.face)
+    let lh = txa_line_h(resolved, mc.sc)
+    let n = bytes.len()
+    let lo = if at.to_u64() <= n { at.to_u64() } else { n }
+    let raw_hi = lo + len.to_u64()
+    let hi = if raw_hi <= n { raw_hi } else { n }
+    let avail = (hi - lo).to_u32()
+    let cache = span_cache_new()
+    let cur = wrap_cursor_new(mc, bytes, lo, hi, ui.nonneg_f32(width), mut cache)
+    let space_w = cur.space_w
+    while wrap_cursor_next(mut cur, mc, bytes, mut cache) is .Some(line) {
+        let l_lo = line.0
+        let l_hi = line.1
+        let rel_lo = (l_lo - lo).to_u32()
+        let prev_n = out.len()
+        if prev_n > 0u64 {
+            out[prev_n - 1u64] = ui.engine.WrappedSpan { byte_hi: rel_lo, ..out[prev_n - 1u64] }
+        }
+        if max_lines > 0u64 && prev_n >= max_lines { break }
+        let trim_hi = l_hi
+        while trim_hi > l_lo && bytes[trim_hi - 1u64] == ' ' {
+            let prev = ui.prev_utf8_cluster(bytes, l_lo, trim_hi)
+            if !is_ascii_space_cluster(bytes, prev, trim_hi) { break }
+            trim_hi = prev
+        }
+        let line_w = if trim_hi == l_hi { line.2 } else { ui.nonneg_f32(line.2 - (l_hi - trim_hi).to_f32() * space_w) }
+        let rel_trim = (trim_hi - lo).to_u32()
+        out.push(ui.engine.WrappedSpan { byte_lo: rel_lo, trim_hi: rel_trim, byte_hi: avail, width: line_w })
+    }
+    if out.len() == 0u64 {
+        out.push(ui.engine.WrappedSpan { byte_lo: 0u32, trim_hi: avail, byte_hi: avail, width: 0.0 })
+    }
+    lh
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -1789,6 +1842,44 @@ layer LiveHostText(text: ui.engine.HostText): HostTextOps needs { ui.WindowHost 
             host_cut_core(text, font, bytes.view_of(), at, len, width, full_w, false, mode, mut scratch)
         }
     }
+    fn wrap_lines(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32, max_lines: u64, mut out: Vec<ui.engine.WrappedSpan>) -> Option<f32> {
+        provide { HostTextProbe.Live } {
+            Option.Some(host_wrap_lines_probe(text, font, bytes.view_of(), at, len, width, max_lines, mut out))
+        }
+    }
+    fn line_stops(font: ui.Font, slice: [u8], stop_bytes: [u64], mut out_xs: [f32]) -> bool {
+        let count = stop_bytes.len()
+        if count == 0u64 || out_xs.len() < count { return false }
+        if slice.len() == 0u64 {
+            for k in 0u64..count { out_xs[k] = 0.0 }
+            return true
+        }
+        let size_pt = font.effective_pt()
+        let sc = font.effective_scale()
+        if !std.f32.is_finite(size_pt) || !(size_pt > 0.0) || !(sc > 0.0) { return false }
+        if text.handle != 0u64 {
+            return ui.WindowHost.field_offsets(text.handle, slice, size_pt, font.face.to_u64(), stop_bytes, mut out_xs) == count
+        }
+        let unit = ui.nonneg_f32(text.fallback_adv) * sc
+        let scalars: u64 = 0u64
+        let pos: u64 = 0u64
+        let n = slice.len()
+        for k in 0u64..count {
+            let target = if stop_bytes[k] <= n { stop_bytes[k] } else { n }
+            while pos < target {
+                if ui.utf8_is_lead(slice[pos]) { scalars = scalars + 1u64 }
+                pos = pos + 1u64
+            }
+            out_xs[k] = unit * scalars.to_f32()
+        }
+        true
+    }
+    fn cache_token() -> u64 {
+        let h = std.rand.splitmix_mix(text.handle ^ 0x9E37_79B9_7F4A_7C15u64)
+        h = std.rand.splitmix_mix(h ^ text.fontset_rev)
+        h = std.rand.splitmix_mix(h ^ ui.nonneg_f32(text.fallback_adv).to_bits().to_u64())
+        if h == 0u64 { 1u64 } else { h }
+    }
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -1804,6 +1895,15 @@ layer NoHostText: HostTextOps {
     }
     fn cut(_font: ui.Font, _bytes: Vec<u8>, _at: u32, _len: u32, _width: f32, _full_w: f32, _mode: ui.TextCut, mut _scratch: Vec<u8>) -> Option<ui.engine.TextCutSpan> {
         Option.None
+    }
+    fn wrap_lines(_font: ui.Font, _bytes: Vec<u8>, _at: u32, _len: u32, _width: f32, _max_lines: u64, mut _out: Vec<ui.engine.WrappedSpan>) -> Option<f32> {
+        Option.None
+    }
+    fn line_stops(_font: ui.Font, _slice: [u8], _stop_bytes: [u64], mut _out_xs: [f32]) -> bool {
+        false
+    }
+    fn cache_token() -> u64 {
+        0u64
     }
 }
 
@@ -1823,6 +1923,36 @@ fn text_wrap<T: ui.engine.TextSystem>(t: T, font: ui.Font, bytes: Vec<u8>, at: u
 @budget(max_heap_allocs: 0)
 fn text_empty<T: ui.engine.TextSystem>(t: T, font: ui.Font) -> ui.engine.GlyphMetrics needs { HostTextOps } {
     HostTextOps.empty(font) ?? ui.engine.TextSystem.empty(t, font)
+}
+
+/// Internal to `pkg/ui`: dispatches wrapped line collection to `LiveHostText`'s `WrapCursor`
+/// (returning `.Some(line_h)`), or `.None` under `NoHostText` so `select.blood` uses `TextSystem`.
+fn text_wrap_lines(
+    font: ui.Font,
+    bytes: Vec<u8>,
+    at: u32,
+    len: u32,
+    width: f32,
+    max_lines: u64,
+    mut out: Vec<ui.engine.WrappedSpan>,
+) -> Option<f32> needs { HostTextOps } {
+    HostTextOps.wrap_lines(font, bytes, at, len, width, max_lines, mut out)
+}
+
+/// Internal to `pkg/ui`: single-pass shaped cluster X offsets via `WindowHost.field_offsets`
+/// (or exact headless fallback) under `LiveHostText`, returning `false` under `NoHostText`.
+fn text_line_stops(
+    font: ui.Font,
+    slice: [u8],
+    stop_bytes: [u64],
+    mut out_xs: [f32],
+) -> bool needs { HostTextOps } {
+    HostTextOps.line_stops(font, slice, stop_bytes, mut out_xs)
+}
+
+/// Internal to `pkg/ui`: non-zero host/font cache token under `LiveHostText`, `0` under `NoHostText`.
+fn text_cache_token() -> u64 needs { HostTextOps } {
+    HostTextOps.cache_token()
 }
 
 /// Internal to `pkg/ui`: single-line grapheme-safe truncation for an overflowing or

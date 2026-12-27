@@ -1024,12 +1024,14 @@ priv fn clear_scope_routes(
     start_nodes: u64,
     start_keys: u64,
     start_marks: u64,
+    start_select_bgs: u64,
     start_shares: u64,
     start_sprung: u64,
 ) {
     for i in start_nodes..d.msg.len() { d.msg[i] = .None }
     if d.keys.len() > start_keys { d.keys.truncate(start_keys) }
     if d.marks.len() > start_marks { d.marks.truncate(start_marks) }
+    if d.select_bgs.len() > start_select_bgs { d.select_bgs.truncate(start_select_bgs) }
     if d.shares.len() > start_shares { d.shares.truncate(start_shares) }
     if d.sprung.len() > start_sprung { d.sprung.truncate(start_sprung) }
 }
@@ -1240,6 +1242,7 @@ priv fn scope_rollback<Msg>(
     start_nodes: u64,
     start_keys: u64,
     start_marks: u64,
+    start_select_bgs: u64,
     start_shares: u64,
     start_sprung: u64,
     start_fields: u64,
@@ -1256,7 +1259,7 @@ priv fn scope_rollback<Msg>(
     saved_input_reply: u8,
     saved_last_closed: u32,
 ) {
-    clear_scope_routes(mut v.decl, start_nodes, start_keys, start_marks, start_shares, start_sprung)
+    clear_scope_routes(mut v.decl, start_nodes, start_keys, start_marks, start_select_bgs, start_shares, start_sprung)
     if v.msgs.len() > msg_base { v.msgs.truncate(msg_base) }
     if v.fields.len() > start_fields { v.fields.truncate(start_fields) }
     if v.field_stops.len() > start_stops { v.field_stops.truncate(start_stops) }
@@ -1281,6 +1284,7 @@ priv fn scope_restore_abort<Msg, Child>(
     start_nodes: u64,
     start_keys: u64,
     start_marks: u64,
+    start_select_bgs: u64,
     start_shares: u64,
     start_sprung: u64,
     start_fields: u64,
@@ -1304,7 +1308,7 @@ priv fn scope_restore_abort<Msg, Child>(
         || child.drag_request is .Some(_) || v.drag_request is .Some(_)
         || child.input_request is .Some(_) || v.input_request is .Some(_)
     scope_restore_buffers<Msg, Child>(mut v, mut child, start_nodes, start_open, start_scopes, saved_ord, had_reply, true)
-    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
+    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_select_bgs, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
 }
 
 /// Runs `body` against a child `View<Child>` backed by `v`'s own declaration and field buffers
@@ -1332,6 +1336,7 @@ pub fn View.scope<Msg, Child>(
     let start_nodes = v.decl.len()
     let start_keys = v.decl.keys.len()
     let start_marks = v.decl.marks.len()
+    let start_select_bgs = v.decl.select_bgs.len()
     let start_shares = v.decl.shares.len()
     let start_sprung = v.decl.sprung.len()
     let start_fields = v.fields.len()
@@ -1359,9 +1364,9 @@ pub fn View.scope<Msg, Child>(
             let restore_request = std.mem.replace(mut saved_request, .None)
             let restore_input = std.mem.replace(mut saved_input_request, .None)
             if !restored {
-                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, sp_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_select_bgs, start_shares, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, sp_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
             } else {
-                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_select_bgs, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
             }
         }
     }
@@ -1472,6 +1477,43 @@ pub fn View.label_styled<Msg>(mut v: ui.View<Msg>, text: str, style: ui.StyleId)
     let slot = resolve_style_slot(v.decl, style)
     let font = v.decl.styles[slot.to_u64()].font
     let _ = put_id_styled(mut v, id, ui.engine.Kind.Text, ui.Sizing.Hug, ui.Sizing.Hug, 0.0, Option<u32>.None, text, font, slot)
+}
+
+/// Flat `Copy` layout and styling descriptor passed to [[View.selectable_text]].
+///
+/// Defaults match [[View.text]] (`Hug` x `Hug`, `StyleId.none()`, font inherited from `style` or
+/// `Font.body()` when `style` is unset, and a translucent selection highlight readable on both
+/// light and dark themes when `selection_bg` is `.None`).
+@derive(Copy)
+pub struct SelectableSpec {
+    pub w: ui.Sizing = ui.Sizing.Hug
+    pub h: ui.Sizing = ui.Sizing.Hug
+    pub style: ui.StyleId = ui.StyleId.none()
+    /// Optional explicit selection highlight color; `.None` uses the engine's translucent tint.
+    pub selection_bg: Option<ui.Color> = Option.None
+}
+
+/// Declares a read-only GPU text node whose characters can be drag-selected, double-clicked
+/// (word), triple-clicked (line/paragraph), extended with `Shift`+arrows / `Cmd+A`, and copied
+/// with `Cmd+C` (at most one active selection per window).
+///
+/// Hovering shows an I-beam cursor (`PointerCursor.Text`), Tab traversal skips the node,
+/// accessibility keeps `Role.Label` (static text) with the full untruncated string, selection
+/// survives relayout without re-running `draw`, and changing the node's text clears selection.
+pub fn View.selectable_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, spec: ui.SelectableSpec) {
+    let node = put_styled(mut v, key, ui.engine.Kind.Text, spec.w, spec.h, 0.0, Option<u32>.None, text, spec.style)
+    v.decl.has_routes = true
+    v.decl.has_selectable = true
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node
+        selectable_text: true
+        flags: 0u8
+        value_at: 0u32
+        value_len: 0u32
+    })
+    if spec.selection_bg is .Some(color) {
+        v.decl.select_bgs.push(ui.engine.SelectableBgAt { node, color })
+    }
 }
 
 /// Text styled by `style` (reading `font` from the interned `ui.Style`) with explicit box sizing
@@ -1834,6 +1876,7 @@ priv enum MarkKind {
     Draggable
     InputHandler
     Decorative
+    SelectableText
 }
 
 /// Lower bound of `target` in preorder-sorted `d.marks`.
@@ -1860,6 +1903,7 @@ priv fn has_node_mark(d: ui.engine.Decl, node: u64, kind: MarkKind) -> bool {
             .Draggable => d.marks[i].draggable
             .InputHandler => d.marks[i].input_handler
             .Decorative => d.marks[i].decorative
+            .SelectableText => d.marks[i].selectable_text
         }
         if matched { return true }
         i = i + 1u64
@@ -1911,6 +1955,7 @@ fn is_decorative_input_node(d: ui.engine.Decl, node: u64) -> bool {
     node < d.len() && !(d.kind[node] is ui.engine.Kind.Button)
         && is_input_handler_node(d, node) && is_decorative_node(d, node)
 }
+
 /// Returns the explicit `FirstClick` override attached directly to `node` (last mark wins), or `.None`.
 @budget(max_heap_allocs: 0)
 priv fn direct_first_click(d: ui.engine.Decl, node: u64) -> Option<ui.FirstClick> {
@@ -1945,6 +1990,11 @@ fn node_first_click(d: ui.engine.Decl, node: u64) -> Option<ui.FirstClick> {
         cur = p.to_u64()
         steps = steps + 1u64
     }
+}
+
+/// Returns `true` if `d.marks` marks `node` as a `View.selectable_text` node (O(log M) over preorder `d.marks`).
+fn is_selectable_text_node(d: ui.engine.Decl, node: u64) -> bool {
+    d.has_selectable && has_node_mark(d, node, .SelectableText)
 }
 
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
@@ -3051,6 +3101,7 @@ pub struct Mark {
     decorative: bool = false
     draggable: bool = false
     input_handler: bool = false
+    selectable_text: bool = false
     flags: u8
     value_at: u32
     value_len: u32

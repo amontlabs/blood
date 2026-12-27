@@ -186,6 +186,8 @@ pub struct Scene<Msg> {
     live_routes_hash: u64 = 0
     /// Tracked reserved capacities for lazily-allocated `Decl` and rotating `Shown` sidecars.
     sidecars: ui.engine.SidecarCaps = ui.engine.SidecarCaps {}
+    /// Tracked reserved capacities for lazily-allocated `View.selectable_text` buffers.
+    select_caps: ui.engine.SelectableCaps = ui.engine.SelectableCaps {}
     /// True iff the pending `.Paint` came solely from updating hover.
     priv hover_only_paint: bool = false
     /// Pose generation of `slab.shown` (`0` before the first commit or after an external step).
@@ -198,6 +200,11 @@ pub struct Scene<Msg> {
     priv last_commit_press: ui.Id = ui.Id.none()
     /// `eph.pointer_focus` recorded at the latest full commit.
     priv last_commit_pointer_focus: bool = false
+    /// `eph.text_sel` recorded at the latest full commit.
+    priv last_commit_text_sel: Option<ui.engine.TextSelection> = .None
+    /// Latest host/input timestamp and Shift modifier latched for pointer selection gestures.
+    input_meta_time_ns: u64 = 0u64
+    input_meta_shift: bool = false
     /// `Backend.projects_paint()` recorded at the latest full projection into `slab.out`.
     priv last_projects_paint: bool = false
     /// `auto_confirm` recorded at the latest full commit.
@@ -206,6 +213,8 @@ pub struct Scene<Msg> {
     priv last_commit_scroll_clock: u64 = 0u64
     /// `sidecars` recorded at the latest full commit (invalidates if `Scene.trim` resets `prev`).
     priv last_commit_sidecars: ui.engine.SidecarCaps = ui.engine.SidecarCaps {}
+    /// `select_caps` recorded at the latest full commit.
+    priv last_commit_select_caps: ui.engine.SelectableCaps = ui.engine.SelectableCaps {}
     /// `frames` at the end of the latest `step_finish_ops` (invalidates after synchronous live resize).
     priv last_step_frames: u64 = 0u64
     /// `slab.v.edit_gen` recorded at the latest full commit (catches `View.*` mutations).
@@ -1246,7 +1255,7 @@ priv fn decl_style_sig(d: ui.engine.Decl) -> u64 {
     h = mix_decl(h, d.strokes.len() ^ (d.surfaces.len() << 32u64))
     h = mix_decl(h, d.tris.len() ^ (d.slides.len() << 32u64))
     h = mix_decl(h, d.live_boxes.len() ^ (d.paints.len() << 32u64))
-    h = mix_decl(h, d.paint_texts.len())
+    h = mix_decl(h, d.paint_texts.len() ^ (d.select_bgs.len() << 32u64))
     h = mix_decl(h, d.images.len() ^ (d.icons.len() << 32u64))
     if d.style.len() != n || d.justify.len() != n || d.snap.len() != n || d.pad.len() != n
         || d.min_w.len() != n || d.max_w.len() != n || d.min_h.len() != n || d.max_h.len() != n {
@@ -1321,10 +1330,12 @@ priv fn can_reuse_shown_pose<Msg>(
         && w.eph.caret is .None
         && w.eph.selection is .None
         && w.eph.preedit is .None
+        && w.eph.text_sel == w.last_commit_text_sel
         && (w.slab.v.decl.canvases.len() == 0u64 || !w.slab.v.decl.drifting())
         && !w.last_commit_had_tracks
         && w.trim_gen == w.last_commit_trim_gen
         && w.sidecars == w.last_commit_sidecars
+        && w.select_caps == w.last_commit_select_caps
         && w.slab.v.edit_gen == w.last_commit_edit_gen
         && w.slab.v.decl.styles.len() == w.last_commit_styles_len
         && w.slab.v.decl.palette_gen == w.last_commit_palette_gen
@@ -1395,6 +1406,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             w.hover_fast_hits = w.hover_fast_hits.wrapping_add(1u64)
             w.slab.swap_shown()
             sync_hover_state(mut w.slab.shown, mut w.slab.out, projects_paint, w.eph.hover)
+            w.slab.shown.cursor = ui.engine.desired_selectable_cursor(w.slab.v.decl, w.slab.shown, w.slab.out.hits.view_of(), w.eph)
             let _ = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
                 w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, false, w.eph.pointer_x, w.eph.pointer_y,
                 w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
@@ -1423,12 +1435,15 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             }
             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+            ui.engine.ensure_selectable_capacity(mut w.slab.v.decl, mut w.draft.decl, w.slab.laid, w.slab.v.fields.len(), mut w.slab.shown, mut w.slab.prev, mut w.routing, mut w.select_caps)
+            ui.engine.refresh_selectable_chrome_with(w.slab.v.decl, w.slab.laid, text, w.slab.prev, mut w.slab.shown, mut w.eph)
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
             // Whatever moved on its own may have left the pointer, or come under it.
             let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
             let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
+            w.slab.shown.cursor = ui.engine.desired_selectable_cursor(w.slab.v.decl, w.slab.shown, w.slab.out.hits.view_of(), w.eph)
             let picked_hover = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
                 w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, repick, w.eph.pointer_x, w.eph.pointer_y,
                 w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
@@ -1452,8 +1467,10 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                             ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
                             sync_scene_hover_sidecars(mut w)
                             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+                            ui.engine.refresh_selectable_chrome_with(w.slab.v.decl, w.slab.laid, text, w.slab.prev, mut w.slab.shown, mut w.eph)
                             ui.engine.project(w.slab.v.decl, w.slab.shown, projects_paint, mut w.slab.out)
                         }
+                        w.slab.shown.cursor = ui.engine.desired_selectable_cursor(w.slab.v.decl, w.slab.shown, w.slab.out.hits.view_of(), w.eph)
                         let _ = w.routing.prepare_at(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
                             w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops, false, w.eph.pointer_x, w.eph.pointer_y,
                             w.slab.v.vw, w.slab.v.vh, w.eph.focus, !w.staged && w.slab.v.decl.has_routes)
@@ -1465,6 +1482,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                         }
                     } else {
                         sync_hover_state(mut w.slab.shown, mut w.slab.out, projects_paint, next_hover)
+                        w.slab.shown.cursor = ui.engine.desired_selectable_cursor(w.slab.v.decl, w.slab.shown, w.slab.out.hits.view_of(), w.eph)
                     }
                     if w.slab.v.reads_hover {
                         w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
@@ -1494,9 +1512,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             w.last_commit_focus = w.eph.focus
             w.last_commit_press = w.eph.press
             w.last_commit_pointer_focus = w.eph.pointer_focus
+            w.last_commit_text_sel = w.eph.text_sel
             w.last_commit_auto_confirm = w.auto_confirm
             w.last_commit_scroll_clock = w.eph.scroll_clock
             w.last_commit_sidecars = w.sidecars
+            w.last_commit_select_caps = w.select_caps
             w.last_commit_edit_gen = w.slab.v.edit_gen
             w.last_commit_styles_len = w.slab.v.decl.styles.len()
             w.last_commit_palette_gen = w.slab.v.decl.palette_gen
@@ -2560,6 +2580,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                 return start_probe(mut d, mut w, p.target.owner.key, .DownOther { grip, x, y }, make_pos_ev(.Down { button: meta.button, clicks }, x, y, rect, meta.mods, meta.time_ns))
             }
             w.eph.input_clicks.reset()
+            w.eph.select_clicks.reset()
             w.eph.field_click_id = ui.Id.none()
             w.eph.field_clicks = 0u32
             w.eph.field_click_base = 0u32
@@ -2570,7 +2591,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
             .Done
         }
         ui.Input.Move { x, y } => {
-            if w.eph.drag is .None {
+            if w.eph.drag is .None && !w.eph.selectable_dragging() {
                 for i in 0..w.routing.hover_path.len() {
                     let target = w.routing.hover_path[i]
                     if !input_owner_live(w.authority, w.members, target) { continue }
@@ -2648,6 +2669,7 @@ fn is_decorative_input_id<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
 
 priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: InputGrip, x: f32, y: f32, move reply: Option<Msg>) -> Pump<Msg> {
     w.input_stashed = .None
+    w.eph.select_clicks.reset()
     w.eph.field_click_id = ui.Id.none()
     w.eph.field_clicks = 0u32
     w.eph.field_click_base = 0u32
@@ -2738,6 +2760,8 @@ fn InputDriver.begin_input<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, s
 }
 
 fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: ui.Input, serial: u64, meta: InputMeta) -> (InputDriver, Pump<Msg>) {
+    w.input_meta_time_ns = meta.time_ns
+    w.input_meta_shift = meta.mods.shift
     w.input_stashed = .None
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
@@ -2760,6 +2784,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 w.eph.pointer_x = x
                 w.eph.pointer_y = y
                 w.eph.input_clicks.reset()
+                w.eph.select_clicks.reset()
                 w.eph.field_click_id = ui.Id.none()
                 w.eph.field_clicks = 0u32
                 w.eph.field_click_base = 0u32
@@ -2868,11 +2893,11 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 }
                 w.eph.input_grip = .None
             }
-            if w.eph.drag is .None {
+            if w.eph.drag is .None && !w.eph.selectable_dragging() {
                 w.capture_hover_path(x, y)
                 d.check_ancestors = .Some((x, y))
             }
-            if w.eph.drag is .None && w.eph.input_hover is .Some(prev) {
+            if w.eph.drag is .None && !w.eph.selectable_dragging() && w.eph.input_hover is .Some(prev) {
                 if !w.routing.hover_path.contains(prev) {
                     w.eph.input_hover = .None
                     clear_pending_leave_for(mut w, prev)
@@ -2939,7 +2964,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
                 ui.input_finish(mut w, .Idle)
                 return (InputDriver {}, .Done)
             }
-            let had_drag = w.eph.drag is .Some(_)
+            let had_drag = w.eph.drag is .Some(_) || w.eph.selectable_dragging()
             let plan = ui.input_begin(mut w, ev, serial)
             if pointer_lifted { d.check_ancestors = .Some((x, y)) }
             if pointer_lifted && w.eph.drag is .None && w.eph.input_hover is .Some(ih) {
@@ -3662,8 +3687,14 @@ fn focus_button(mut eph: ui.engine.Ephemera, id: ui.Id) -> bool {
         eph.caret = .None
         eph.selection = .None
     }
+    let cleared_sel = if eph.text_sel is Option.Some(ts) && ts.id != id {
+        eph.text_sel = .None
+        true
+    } else {
+        false
+    }
     let moved = eph.focus_to(id)
-    editing || moved
+    editing || cleared_sel || moved
 }
 
 fn take_pick_msg<Msg: std.Clone>(mut w: Scene<Msg>, p: ui.authority.Pick) -> Option<Msg> {
@@ -3810,9 +3841,43 @@ pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app:
     drv.edited()
 }
 
+/// Finds the next (or previous when `reverse`) admitted tab stop relative to a focused,
+/// live, enabled, unoccluded `View.selectable_text` node in declaration preorder.
+priv fn tab_focus_from_node<Msg>(w: Scene<Msg>, decl: ui.engine.Decl, reverse: bool, fallback: ui.Id) -> ui.Id {
+    if !decl.has_selectable || w.routing.displayed.is_occluded(w.eph.focus) { return fallback }
+    let .Some(r) = w.authority.right(w.eph.focus.bits) else { return fallback }
+    if !r.enabled || r.target.action != ui.engine.Action.Selectable.to_u32() { return fallback }
+    let .Some(focus_node) = decl.find(w.eph.focus) else { return fallback }
+    let i_focus = focus_node.to_u64()
+    if i_focus >= decl.len() || !(decl.kind[i_focus] is ui.engine.Kind.Text) || !ui.engine.is_selectable_text_node(decl, i_focus) {
+        return fallback
+    }
+    let table = w.latch.routes()
+    let n = w.routing.displayed.tabs.len()
+    let fka = w.eph.full_keyboard_access
+    for k in 0..n {
+        let i = if reverse { n - k - 1 } else { k }
+        let stop = w.routing.displayed.tabs[i]
+        let p = ui.authority.Pick { stamp: table.stamp, target: stop.target }
+        if ui.authority.admit(w.authority, p) is .None { continue }
+        if !ui.tab_stop_reachable(stop.kind, fka) { continue }
+        let id = ui.Id { bits: stop.target.owner.key }
+        if decl.find(id) is .Some(ti) {
+            if reverse {
+                if ti < focus_node { return id }
+            } else {
+                if ti > focus_node { return id }
+            }
+        }
+    }
+    fallback
+}
+
 /// Cycle confirmed, still-admitted controls, wrapping in either direction.
 /// When `w.eph.full_keyboard_access` is `false` (macOS Keyboard Navigation off), plain buttons
 /// are skipped so Tab moves directly between text fields and lists.
+/// When focus currently sits on a live `View.selectable_text` node, advances to the adjacent
+/// admitted reachable tab stop in declaration preorder before wrapping.
 @budget(max_heap_allocs: 0)
 fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
     let table = w.latch.routes()
@@ -3833,6 +3898,13 @@ fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
         if first.is_none() { first = id }
         if seen { return id }
         if id == w.eph.focus { seen = true }
+    }
+    if !seen && !w.eph.focus.is_none() && !first.is_none() {
+        return if w.staged {
+            tab_focus_from_node(w, w.draft.decl, reverse, first)
+        } else {
+            tab_focus_from_node(w, w.slab.v.decl, reverse, first)
+        }
     }
     first
 }
@@ -3988,6 +4060,11 @@ priv fn caret_action<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bo
 priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> (ui.engine.FrameKind, InputAction<Msg>) {
     let edit = ui.edit_key(key, mods)
     if !(edit is .Pass) { return own_edit(mut w, edit) }
+    if mods.cmd && !mods.ctrl && !mods.opt && (key is ui.KeyIn.Up || key is ui.KeyIn.Down) {
+        if ui.engine.step_selectable_vertical(mut w, ui.engine.SelectVerticalStep { down: key is ui.KeyIn.Down, extend: mods.shift, to_edge: true }) is .Some(kind) {
+            return (kind, .Done)
+        }
+    }
     if mods.cmd || mods.ctrl || mods.opt { return (ui.engine.FrameKind.Idle, .Done) }
     match key {
         ui.KeyIn.Tab => {
@@ -3997,6 +4074,13 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             }
             clear_pending_focus(mut w)
             let moved = focus_button(mut w.eph, target)
+            w.eph.focus_owner = if target.is_none() {
+                .None
+            } else if w.authority.right(target.bits) is .Some(r) {
+                .Some(r.target.owner)
+            } else {
+                .None
+            }
             let field_moved = ui.engine.place_field_focus(mut w, target)
             (paint_if(moved || field_moved), .Done)
         }
@@ -4023,17 +4107,29 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
+            if ui.engine.step_selectable_vertical(mut w, ui.engine.SelectVerticalStep { down: key is ui.KeyIn.Down, extend: mods.shift, to_edge: false }) is .Some(kind) {
+                return (kind, .Done)
+            }
             if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
             caret_action(mut w, .Line, key is ui.KeyIn.Down, mods.shift)
         }
-        ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
+        ui.KeyIn.Escape => {
+            if ui.engine.clear_selectable_escape(mut w) is .Some(kind) {
+                return (kind, .Done)
+            }
+            (ui.engine.collapse_field_selection(mut w), .Done)
+        }
         _ => (ui.engine.FrameKind.Idle, .Done)
     }
 }
 
-/// Applies one decoded editing chord to the focused single-line field. Clipboard, history and
-/// deletion need an editable field; caret moves also walk a read-only field's caret.
+/// Applies one decoded editing chord to the focused selectable text or single-line field.
+/// Selectable text is strictly read-only (allows Move, SelectAll, Copy; ignores mutations).
+/// Clipboard, history and deletion need an editable field; caret moves also walk a read-only field's caret.
 priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.FrameKind, InputAction<Msg>) {
+    if ui.engine.has_focused_selectable(w) {
+        return (ui.engine.selectable_edit_key(mut w, edit), .Done)
+    }
     if edit is ui.EditKey.Move { unit, right, extend } { return caret_action(mut w, unit, right, extend) }
     let .Some(f) = ui.engine.focused_single_field(w) else {
         // Backspace with no editable field keeps its old meaning: step the caret left.
@@ -4186,10 +4282,11 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
             let held = w.eph.grip
             let active_drag = w.eph.drag
             w.eph.drag = .None
+            let sel_up = ui.engine.selectable_drag_up(mut w)
             let released = w.eph.press_to(ui.Id.none())
             if active_drag is .Some(dg) {
                 let flushed = ui.engine.flush_deferred_selection(mut w)
-                let up_need = paint_if(released || flushed)
+                let up_need = paint_if(released || flushed || sel_up)
                 if ui.engine.drag_grip_live(w.authority, w.members, dg) {
                     let (px, py) = finite_drag_pt(x, y, prev_x, prev_y, dg)
                     let drag_ev = ui.DragEvent {
@@ -4208,7 +4305,7 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
                 }
             }
             let flushed = ui.engine.flush_deferred_selection(mut w)
-            return .Ready { need: paint_if(released || flushed), action: .Done }
+            return .Ready { need: paint_if(released || flushed || sel_up), action: .Done }
         }
         ui.Input.Activate { id } => {
             w.eph.select_dropped = false
@@ -4236,6 +4333,9 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
                 }
                 paint_if(moved)
             }
+            let sel_dragged = ui.engine.selectable_drag_move(mut w, x, y)
+            if sel_dragged { w.hover_only_paint = false }
+            let base_move_need = hover_need.join(paint_if(sel_dragged))
             if w.eph.drag is .Some(dg) {
                 if ui.engine.drag_grip_live(w.authority, w.members, dg) {
                     let drag_ev = ui.DragEvent {
@@ -4244,14 +4344,14 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
                         dx: x - dg.start_x, dy: y - dg.start_y,
                         rect: dg.rect,
                     }
-                    return .Ready { need: hover_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
+                    return .Ready { need: base_move_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
                 }
                 w.eph.drag = .None
                 let rel = w.eph.press_to(ui.Id.none())
                 if rel { w.hover_only_paint = false }
-                (hover_need.join(paint_if(rel)), .Done)
+                (base_move_need.join(paint_if(rel)), .Done)
             } else {
-                (hover_need, .Done)
+                (base_move_need, .Done)
             }
         }
         ui.Input.Down { x, y, click_count, .. } => {
@@ -4274,8 +4374,29 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
             if !decorative { w.eph.pointer_focus = !id.is_none() }
             let modality = w.eph.pointer_focus != was_ptr
             let eff_cc = if click_count > 0u8 { click_count } else { down_click_count }
+            let sel_placed = if decorative {
+                false
+            } else {
+                match picked {
+                    .Some(p) => if p.target.action == ui.engine.Action.Selectable.to_u32() {
+                        ui.engine.selectable_down(mut w, p, x, y, w.input_meta_time_ns, w.input_meta_shift, eff_cc)
+                    } else {
+                        w.eph.select_clicks.reset()
+                        false
+                    }
+                    .None => {
+                        w.eph.select_clicks.reset()
+                        false
+                    }
+                }
+            }
             let placed = if decorative {
                 false
+            } else if sel_placed {
+                w.eph.field_click_id = ui.Id.none()
+                w.eph.field_clicks = 0u32
+                w.eph.field_click_base = 0u32
+                true
             } else if id.is_none() {
                 w.eph.field_click_id = ui.Id.none()
                 w.eph.field_clicks = 0u32
@@ -4319,13 +4440,14 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
             w.eph.select_dropped = false
             let active_drag = w.eph.drag
             w.eph.drag = .None
+            let sel_cancel = ui.engine.selectable_drag_cancel(mut w)
             let released = w.eph.press_to(ui.Id.none())
             let left = w.eph.hover_to(ui.Id.none())
             let flushed = ui.engine.flush_deferred_selection(mut w)
             let need = if left && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
             } else {
-                paint_if(released || left || flushed)
+                paint_if(released || left || flushed || sel_cancel)
             }
             if active_drag is .Some(dg) && ui.engine.drag_grip_live(w.authority, w.members, dg) {
                 let (px, py) = finite_drag_pt(w.eph.pointer_x, w.eph.pointer_y, dg.start_x, dg.start_y, dg)

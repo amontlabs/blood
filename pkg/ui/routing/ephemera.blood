@@ -17,6 +17,26 @@ pub struct DeclaredSelection { owner: ui.authority.Owner, text_rev: u64, anchor:
 @derive(Eq, Show, Copy)
 pub struct Selection { field: ui.Id, anchor: u32, head: u32 }
 
+/// Engine-owned read-only text selection on a single `View.selectable_text` node (`<= 56` bytes).
+/// At most one `TextSelection` exists per window; any change to the node's text signature clears it.
+@derive(Eq, Copy)
+pub struct TextSelection {
+    id: ui.Id
+    anchor: u32
+    focus: u32
+    text_hash_a: u64
+    text_hash_b: u64
+    text_len: u32
+    dragging: bool = false
+    drag_clicks: u32 = 1u32
+    origin_lo: u32 = 0u32
+    origin_hi: u32 = 0u32
+    preferred_x: f32 = 0.0
+    has_preferred_x: bool = false
+    /// Preserves line-end affinity on soft-broken lines so repeated `Cmd+Shift+Right` stays at line end.
+    end_affinity: bool = false
+}
+
 /// Active IME preedit/marked composition range in `field`; the UTF-8 text lives in
 /// `Ephemera.preedit_bytes` so warm updates make zero heap allocations.
 @derive(Eq, Show, Copy)
@@ -185,6 +205,10 @@ pub struct Ephemera {
     pointer: ui.engine.Pointer = .Away
     caret: Option<ui.engine.Caret>
     selection: Option<ui.engine.Selection>
+    /// Active engine-owned selection on a `View.selectable_text` node (at most one per window).
+    text_sel: Option<ui.engine.TextSelection> = .None
+    /// Multi-click tracker for `View.selectable_text` (double-click word, triple-click line/paragraph).
+    select_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
     declared_selection: Option<ui.engine.DeclaredSelection> = .None
     deferred_selection: Option<ui.engine.DeclaredSelection> = .None
     preedit: Option<ui.engine.Preedit>
@@ -256,6 +280,12 @@ pub fn Ephemera.state(e: ui.engine.Ephemera, id: ui.Id) -> u8 {
     let press = if !id.is_none() && e.press == id { ui.engine.PRESS } else { 0u8 }
     let focus = if !id.is_none() && e.focus == id { ui.engine.FOCUS } else { 0u8 }
     hover | press | focus
+}
+
+/// True while a `View.selectable_text` pointer drag gesture is active.
+@inline(always)
+fn Ephemera.selectable_dragging(e: ui.engine.Ephemera) -> bool {
+    e.text_sel is .Some(ts) && ts.dragging
 }
 
 /// Points the hover at `id`; true when it moved.

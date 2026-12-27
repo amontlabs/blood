@@ -141,6 +141,9 @@ impl ui.engine.Backend for ui.FakeShell {
         sh.runs = out.runs.len()
         sh.hits = out.hits.len()
         sh.strokes = decl.strokes.len() + shown.live.len()
+        if shown.cursor == ui.PointerCursor.Text || sh.cursor == ui.PointerCursor.Text {
+            sh.set_cursor(shown.cursor)
+        }
     }
     /// The counts above are the frame's own projection, so the step builds it.
     fn projects_paint() -> bool { true }

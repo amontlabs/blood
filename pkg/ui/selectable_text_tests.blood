@@ -1,0 +1,1930 @@
+/// End-to-end tests for engine-owned GPU `View.selectable_text`:
+/// single-line & wrapped multi-line drag selection, double/triple-click selection,
+/// keyboard selection & read-only refusal (`Shift+Left/Right/Up/Down`, `Opt+Shift+Left/Right`,
+/// `Cmd+Shift+Left/Right`, `Cmd+A`, `Cmd+C`, `Escape`), one selection per window & field blur,
+/// Tab skipping, I-beam hover cursor, `Role.Label` (static text) accessibility with full text,
+/// `400 -> 200 -> 400 pt` relayout survival with `draw` forbidden, automatic clear on text change
+/// (including shrink, same-length replacement, and memoized subtrees), UTF-8 emoji/ZWJ/combining
+/// safety, `Style.text_cut` safety, `ui.lint_layout_frame`, and `@budget(max_heap_allocs: 0)`
+/// warm frames. Never writes to the real macOS `NSPasteboard`.
+namespace ui.selectable_text_tests
+
+priv enum Msg {
+    BtnClick
+    FieldChanged { change: ui.FieldChange }
+}
+
+priv fn on_field(move change: ui.FieldChange) -> Msg {
+    Msg.FieldChanged { change: move change }
+}
+
+priv struct SelApp {
+    first: str
+    second: str
+    wrapped: str
+    field: ui.TextField = ui.TextField {}
+    clicks: u64 = 0u64
+    custom_bg: Option<ui.Color> = Option.None
+    cut_mode: ui.TextCut = ui.TextCut.None
+    memo_rev: u64 = 1u64
+    memo_text: str = "Memo selectable text"
+}
+
+priv fn sel_app_draw(s: SelApp, mut v: ui.View<Msg>) {
+    let wrap_st = v.style(ui.Style { text_cut: s.cut_mode })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+        v.button("btn_top", "Top", Msg.BtnClick)
+        v.selectable_text("first", s.first, ui.SelectableSpec {
+            w: .Fill
+            h: .Hug
+            style: ui.StyleId.none()
+            selection_bg: s.custom_bg
+        })
+        v.selectable_text("second", s.second, ui.SelectableSpec {
+            w: .Fill
+            h: .Hug
+            style: ui.StyleId.none()
+        })
+        v.selectable_text("wrapped", s.wrapped, ui.SelectableSpec {
+            w: .Fill
+            h: .Hug
+            style: wrap_st
+            selection_bg: s.custom_bg
+        })
+        v.text_field("field", "Input", s.field, ui.FieldSpec {}, on_field)
+        v.col_rev("memo_box", s.memo_rev, ui.Box { w: .Fill, h: .Hug }) { v =>
+            v.selectable_text("memo_sel", s.memo_text, ui.SelectableSpec { w: .Fill, h: .Hug })
+        }
+        v.button("btn_bot", "Bottom", Msg.BtnClick)
+    }
+}
+
+priv fn sel_app_draw_forbidden(_s: SelApp, mut _v: ui.View<Msg>) {
+    assert false
+}
+
+priv fn draw_occ(open: bool, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+            v.selectable_text("live", "Active text", ui.SelectableSpec { w: .Fill, h: .Hug })
+            v.selectable_text("off", "Disabled text", ui.SelectableSpec { w: .Fill, h: .Hug })
+            v.describe(ui.DISABLED, "")
+        }
+        if open {
+            let ov = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.5)) })
+            v.col("backdrop", ui.Box { w: .Fill, h: .Fill, style: ov }) { _ => () }
+        }
+    }
+}
+
+priv fn sel_app_on(mut s: SelApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.BtnClick => { s.clicks = s.clicks + 1u64 }
+        Msg.FieldChanged { change } => { let _ = s.field.apply_change(change) }
+    }
+    cmds
+}
+
+priv fn id_of(name: str) -> ui.Id { ui.key("root").child(name) }
+priv fn memo_sel_id() -> ui.Id { ui.key("root").child("memo_box").child("memo_sel") }
+
+priv fn node_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = w.slab.shown.find(id) else { return ui.Rect.zero() }
+    w.slab.shown.presented[ix]
+}
+
+priv fn field_mark_quads(fb: ui.engine.FrameBuffers) -> Vec<ui.engine.QuadInst> {
+    let out: Vec<ui.engine.QuadInst> = []
+    for q in fb.quads {
+        if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 {
+            out.push(q)
+        }
+    }
+    out
+}
+
+priv fn find_run_near(fb: ui.engine.FrameBuffers, r: ui.Rect) -> Option<ui.engine.TextRun> {
+    for run in fb.runs {
+        let rc = std.simd.f32x4.to_array(run.rect)
+        if (rc[0u64] - r.x).abs() <= 2.0 && (rc[1u64] - r.y).abs() <= 2.0 {
+            return .Some(run)
+        }
+    }
+    .None
+}
+
+priv fn a11y_label_of(a: ui.engine.Access, id: ui.Id) -> str {
+    let .Some(node) = a.node(id) else { return "" }
+    let lo = node.label_at.to_u64()
+    let hi = lo + node.label_len.to_u64()
+    if hi <= a.curr.bytes.len() {
+        std.text.from_utf8_lossy(a.curr.bytes.view_of()[lo..hi])
+    } else {
+        ""
+    }
+}
+
+priv fn cmd_key(ch: u32) -> ui.Input {
+    ui.Input.Key { key: ui.KeyIn.Char { ch }, mods: ui.Mods { cmd: true } }
+}
+
+priv fn shift_key(key: ui.KeyIn) -> ui.Input {
+    ui.Input.Key { key, mods: ui.Mods { shift: true } }
+}
+
+priv fn opt_shift_key(key: ui.KeyIn) -> ui.Input {
+    ui.Input.Key { key, mods: ui.Mods { opt: true, shift: true } }
+}
+
+priv fn cmd_shift_key(key: ui.KeyIn) -> ui.Input {
+    ui.Input.Key { key, mods: ui.Mods { cmd: true, shift: true } }
+}
+
+priv fn is_valid_utf8_boundary(s: str, off: u32) -> bool {
+    let i = off.to_u64()
+    if i == 0u64 || i == s.len() { return true }
+    if i > s.len() { return false }
+    ui.utf8_is_lead(s.byte(i))
+}
+
+/// Private zero-allocation warm wrapper checking hover cursor, drag selection, keyboard
+/// extension, and `400 -> 200 -> 400 pt` relayout with `draw` forbidden.
+@budget(max_heap_allocs: 0)
+priv fn warm_selectable_cycle(
+    mut w: ui.Scene<Msg>,
+    mut app: SelApp,
+    mut sh: ui.Window,
+    r: ui.Rect,
+) -> (ui.PointerCursor, ui.PointerCursor, ui.engine.FrameKind, ui.engine.FrameKind) {
+    let text = ui.OutlineText {}
+    // 1. Hover over selectable text -> I-beam, then leave -> Default.
+    w.input_with(mut app, ui.Input.Move { x: r.x + 12.0, y: r.y + 8.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    let cur_on = w.pointer_cursor()
+    w.input_with(mut app, ui.Input.Move { x: 2.0, y: 2.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    let cur_off = w.pointer_cursor()
+
+    // 2. Drag selection across wrapped lines.
+    w.input_with(mut app, ui.Input.Down { x: r.x + 14.0, y: r.y + 8.0 }, sel_app_draw_forbidden, sel_app_on)
+    w.input_with(mut app, ui.Input.Move { x: r.x + 84.0, y: r.y + 24.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Up { x: r.x + 84.0, y: r.y + 24.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+
+    // 3. Keyboard Shift+Right / Shift+Down extension.
+    w.input_with(mut app, shift_key(ui.KeyIn.Right), sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    w.input_with(mut app, shift_key(ui.KeyIn.Down), sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+
+    // 4. Relayout 400 -> 200 -> 400 pt without running `draw`.
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+    let k1 = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+    let k2 = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    (cur_on, cur_off, k1, k2)
+}
+
+test "selectable_text drag selection across single-line and wrapped multi-line text copies exact substring and paints behind glyphs" {
+    provide { ui.WindowHost } {
+        let app = SelApp {
+            first: "Hello selectable world"
+            second: "Second item"
+            wrapped: "alpha bravo charlie delta echo foxtrot golf hotel"
+        }
+        let w = ui.Scene.open<Msg>(128, 220.0, 320.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+        // Single-line drag: OutlineText advance is 7.0 pt/char.
+        // "Hello selectable world": index 6..16 is "selectable" -> x = 42.0 .. 112.0.
+        let r1 = node_rect(w, id_of("first"))
+        assert r1.w > 100.0 && r1.h > 0.0
+        w.input_with(mut app, ui.Input.Down { x: r1.x + 42.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Move { x: r1.x + 112.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Up { x: r1.x + 112.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+        let _ = w.step_with(app, mut sh, text, sel_app_draw)
+        assert w.selected_text() == .Some("selectable")
+
+        // Copy via headless HostEvent EV_KEY Cmd+C (exact same chord as macOS Edit -> Copy; host == 0 never touches NSPasteboard).
+        assert sh.route_event_with(
+            ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 99, b: 0, t_ns: 10u64 },
+            mut w, mut app, sel_app_draw, sel_app_on,
+        )
+        assert w.clipboard == "selectable"
+
+        // GPU highlight quad is emitted in the SAME draw band as the TextRun (quad rank 0 < glyph rank 5 -> behind text!).
+        let marks1 = field_mark_quads(sh.core.fb)
+        assert marks1.len() == 1u64
+        let .Some(run1) = find_run_near(sh.core.fb, r1) else { assert false; return }
+        let quad_band = (marks1[0u64].flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+        let run_band = if (run1.align & ui.engine.RUN_BANDED) != 0u8 {
+            std.simd.f32x4.to_array(run1.clip)[1u64].to_bits()
+        } else { 0u32 }
+        assert quad_band == run_band
+
+        // Multi-line wrapped drag across line 0 and line 1.
+        let rw = node_rect(w, id_of("wrapped"))
+        assert rw.h >= 32.0 // wrapped into >= 2 lines at 220 pt viewport
+        w.input_with(mut app, ui.Input.Down { x: rw.x + 42.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Move { x: rw.x + 56.0, y: rw.y + 24.0 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Up { x: rw.x + 56.0, y: rw.y + 24.0 }, sel_app_draw, sel_app_on)
+        let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+        let .Some(copied) = w.selected_text() else { assert false; return }
+        assert copied.len() > 10u64
+        assert app.wrapped.contains(copied)
+        w.input_with(mut app, cmd_key('c'), sel_app_draw, sel_app_on)
+        assert w.clipboard == copied
+
+        // Selection spanning 2 wrapped lines paints 2 highlight rects (one per wrapped line).
+        let marks_w = field_mark_quads(sh.core.fb)
+        assert marks_w.len() == 2u64
+        let q0 = std.simd.f32x4.to_array(marks_w[0u64].rect)
+        let q1 = std.simd.f32x4.to_array(marks_w[1u64].rect)
+        assert q1[1u64] > q0[1u64] && q0[2u64] > 0.0 && q1[2u64] > 0.0
+
+        // Invalid non-zero host handle fails closed without clobbering w.clipboard.
+        w.clipboard = "kept"
+        let ev_copy = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 99, b: 0, t_ns: 20u64 }
+        ui.engine.sync_field_clipboard_in(mut w, 42u64, ev_copy)
+        w.input_with(mut app, cmd_key('c'), sel_app_draw, sel_app_on)
+        ui.engine.sync_field_clipboard_out(mut w, 42u64)
+        assert w.clipboard == "kept"
+    }
+}
+
+test "selectable_text double-click selects word and triple-click selects paragraph or full single-line text" {
+    let app = SelApp {
+        first: "hello world_two, ok"
+        second: "Line one\nLine two\nLine three"
+        wrapped: "word1 word2"
+    }
+    let w = ui.Scene.open<Msg>(128, 320.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // Double-click inside "world_two" (index 6..15 -> x ~ 70 pt).
+    let r1 = node_rect(w, id_of("first"))
+    let px = r1.x + 70.0
+    let py = r1.y + 8.0
+    w.input_with(mut app, ui.Input.Tick { now_ns: 100_000_000u64 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Down { x: px, y: py }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: px, y: py }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 200_000_000u64 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Down { x: px, y: py }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: px, y: py }, sel_app_draw, sel_app_on)
+    assert w.selected_text() == .Some("world_two")
+
+    // Triple-click within 400 ms on single-line text selects full text.
+    w.input_with(mut app, ui.Input.Tick { now_ns: 300_000_000u64 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Down { x: px, y: py }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: px, y: py }, sel_app_draw, sel_app_on)
+    assert w.selected_text() == .Some("hello world_two, ok")
+
+    // Triple-click on line 2 of multi-paragraph text selects "Line two".
+    let r2 = node_rect(w, id_of("second"))
+    let p2x = r2.x + 20.0
+    let p2y = r2.y + 24.0
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_000_000_000u64 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Down { x: p2x, y: p2y }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: p2x, y: p2y }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_100_000_000u64 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Down { x: p2x, y: p2y }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: p2x, y: p2y }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_200_000_000u64 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Down { x: p2x, y: p2y }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: p2x, y: p2y }, sel_app_draw, sel_app_on)
+    assert w.selected_text() == .Some("Line two")
+}
+
+test "selectable_text keyboard Shift+arrows, Opt/Cmd+Shift+arrows, Cmd+A/C, Escape, and read-only refusal" {
+    let app = SelApp {
+        first: "one two three"
+        second: "other"
+        wrapped: "alpha bravo charlie delta echo foxtrot"
+    }
+    let w = ui.Scene.open<Msg>(128, 160.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // Click at start of "wrapped" (offset 0), then Shift+Right x3 -> "alp".
+    let rw = node_rect(w, id_of("wrapped"))
+    w.input_with(mut app, ui.Input.Down { x: rw.x + 0.5, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: rw.x + 0.5, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    assert w.selected_text() is .None
+
+    w.input_with(mut app, shift_key(ui.KeyIn.Right), sel_app_draw, sel_app_on)
+    w.input_with(mut app, shift_key(ui.KeyIn.Right), sel_app_draw, sel_app_on)
+    w.input_with(mut app, shift_key(ui.KeyIn.Right), sel_app_draw, sel_app_on)
+    assert w.selected_text() == .Some("alp")
+
+    // Shift+Left contracts back to "al".
+    w.input_with(mut app, shift_key(ui.KeyIn.Left), sel_app_draw, sel_app_on)
+    assert w.selected_text() == .Some("al")
+
+    // Opt+Shift+Right extends to end of word "alpha".
+    w.input_with(mut app, opt_shift_key(ui.KeyIn.Right), sel_app_draw, sel_app_on)
+    assert w.selected_text() == .Some("alpha")
+
+    // Shift+Down extends into line 1 across the wrap boundary!
+    w.input_with(mut app, shift_key(ui.KeyIn.Down), sel_app_draw, sel_app_on)
+    let .Some(down_sel) = w.selected_text() else { assert false; return }
+    assert down_sel.len() > 10u64
+
+    // Shift+Up returns to line 0.
+    w.input_with(mut app, shift_key(ui.KeyIn.Up), sel_app_draw, sel_app_on)
+    let .Some(up_sel) = w.selected_text() else { assert false; return }
+    assert up_sel.len() < down_sel.len()
+
+    // Cmd+Shift+Right selects to end of current visual wrapped line (not past wrap).
+    w.input_with(mut app, cmd_shift_key(ui.KeyIn.Right), sel_app_draw, sel_app_on)
+    let .Some(line_end_sel) = w.selected_text() else { assert false; return }
+    assert line_end_sel.len() >= 5u64 && line_end_sel.len() < app.wrapped.len()
+
+    // Cmd+A selects all, Cmd+C copies all.
+    w.input_with(mut app, cmd_key('a'), sel_app_draw, sel_app_on)
+    assert w.selected_text() is .Some(all_sel) && all_sel == app.wrapped
+    w.input_with(mut app, cmd_key('c'), sel_app_draw, sel_app_on)
+    assert w.clipboard == app.wrapped
+
+    // Strictly read-only: typing, Space, Enter, Backspace, Delete, Cmd+X, Cmd+V, Cmd+Z do NOT mutate text.
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'Z' } }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Space }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Backspace }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Delete }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('x'), sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('v'), sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('z'), sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Preedit { text: "か", cursor_start: 3u32, cursor_end: 3u32 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Commit { text: "か", composed: true }, sel_app_draw, sel_app_on)
+    assert w.selected_text() is .Some(after_ro) && after_ro == app.wrapped
+    assert w.eph.preedit is .None
+
+    // Escape clears selection.
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, sel_app_draw, sel_app_on)
+    assert w.selected_text() is .None
+    assert w.text_selection() is .None
+}
+
+test "selectable_text keeps one selection per window, clicking outside clears, and clicking blurs editable field" {
+    let app = SelApp {
+        first: "First selectable"
+        second: "Second selectable"
+        wrapped: "Wrapped"
+    }
+    app.field.set("Editable")
+    let w = ui.Scene.open<Msg>(128, 320.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // Focus editable field first.
+    let rf = node_rect(w, id_of("field"))
+    w.input_with(mut app, ui.Input.Down { x: rf.x + 12.0, y: rf.y + 12.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: rf.x + 12.0, y: rf.y + 12.0 }, sel_app_draw, sel_app_on)
+    assert w.eph.focus == id_of("field") && w.eph.caret is .Some(_)
+
+    // Clicking first selectable text blurs the editable field and selects in "first".
+    let r1 = node_rect(w, id_of("first"))
+    w.input_with(mut app, ui.Input.Down { x: r1.x + 2.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Move { x: r1.x + 35.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: r1.x + 35.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    assert w.eph.caret is .None && w.eph.selection is .None
+    assert w.eph.focus == id_of("first")
+    assert w.selected_text() == .Some("First")
+
+    // Selecting in second selectable text clears the first (one selection per window).
+    let r2 = node_rect(w, id_of("second"))
+    w.input_with(mut app, ui.Input.Down { x: r2.x + 2.0, y: r2.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Move { x: r2.x + 42.0, y: r2.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: r2.x + 42.0, y: r2.y + 8.0 }, sel_app_draw, sel_app_on)
+    assert w.text_selection() is .Some(sp) && sp.id == id_of("second")
+    assert w.selected_text() == .Some("Second")
+
+    // Clicking empty space clears selection.
+    w.input_with(mut app, ui.Input.Down { x: 2.0, y: 2.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: 2.0, y: 2.0 }, sel_app_draw, sel_app_on)
+    assert w.text_selection() is .None
+    assert w.selected_text() is .None
+}
+
+test "selectable_text is skipped by Tab, shows I-beam hover cursor, and keeps static text a11y with full string" {
+    let app = SelApp {
+        first: "Static text for VoiceOver"
+        second: "Also skipped by Tab"
+        wrapped: "Very long text that would truncate under TextCut.End while keeping full a11y label"
+        cut_mode: ui.TextCut.End
+    }
+    let w = ui.Scene.open<Msg>(128, 200.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // Tab traversal visits ONLY btn_top -> field -> btn_bot, completely skipping all selectable_text nodes!
+    let visited: Vec<ui.Id> = []
+    for _ in 0..8u64 {
+        w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Tab }, sel_app_draw, sel_app_on)
+        visited.push(w.eph.focus)
+        assert w.eph.focus != id_of("first")
+        assert w.eph.focus != id_of("second")
+        assert w.eph.focus != id_of("wrapped")
+        assert w.eph.focus != memo_sel_id()
+    }
+    assert visited[0u64] == id_of("btn_top")
+    assert visited[1u64] == id_of("field")
+    assert visited[2u64] == id_of("btn_bot")
+    assert visited[3u64] == id_of("btn_top")
+
+    // Hover cursor is I-beam (PointerCursor.Text) over selectable_text, Default elsewhere.
+    let r1 = node_rect(w, id_of("first"))
+    w.input_with(mut app, ui.Input.Move { x: r1.x + 12.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    assert w.pointer_cursor() == ui.PointerCursor.Text
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert sh.cursor == ui.PointerCursor.Text
+
+    w.input_with(mut app, ui.Input.Move { x: 2.0, y: 2.0 }, sel_app_draw, sel_app_on)
+    assert w.pointer_cursor() == ui.PointerCursor.Default
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert sh.cursor == ui.PointerCursor.Default
+
+    // VoiceOver / A11y role stays Role.Label (UI_A11Y_ROLE_LABEL -> NSAccessibilityStaticTextRole) with full text!
+    let .Some(n1) = w.a11y.node(id_of("first")) else { assert false; return }
+    assert n1.role == ui.engine.Role.Label
+    assert a11y_label_of(w.a11y, id_of("first")) == app.first
+
+    let .Some(nw) = w.a11y.node(id_of("wrapped")) else { assert false; return }
+    assert nw.role == ui.engine.Role.Label
+    assert a11y_label_of(w.a11y, id_of("wrapped")) == app.wrapped
+}
+
+test "selectable_text selection survives 400 -> 200 -> 400 pt relayout with draw forbidden and recomputes wrapped highlight rects" {
+    let app = SelApp {
+        first: "Header"
+        second: "Sub"
+        wrapped: "one two three four five six seven eight nine ten"
+    }
+    let w = ui.Scene.open<Msg>(128, 400.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // At 400 pt (384 pt inner width), 48 chars * 7 pt = 336 pt -> fits on 1 single line!
+    let rw_wide = node_rect(w, id_of("wrapped"))
+    assert rw_wide.h <= 20.0
+    w.input_with(mut app, ui.Input.Down { x: rw_wide.x + 28.0, y: rw_wide.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Move { x: rw_wide.x + 280.0, y: rw_wide.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: rw_wide.x + 280.0, y: rw_wide.y + 8.0 }, sel_app_draw, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    let .Some(sel_before) = w.text_selection() else { assert false; return }
+    let .Some(text_before) = w.selected_text() else { assert false; return }
+    let marks_wide = field_mark_quads(sh.core.fb)
+    assert marks_wide.len() == 1u64
+
+    // Resize 400 -> 200 pt with `draw` FORBIDDEN (`assert false`).
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+    let k_narrow = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    assert k_narrow is ui.engine.FrameKind.Relayout
+    assert w.text_selection() == .Some(sel_before)
+    assert w.selected_text() is .Some(t_narrow) && t_narrow == text_before
+    let marks_narrow = field_mark_quads(sh.core.fb)
+    assert marks_narrow.len() >= 2u64
+
+    // Resize 200 -> 400 pt with `draw` FORBIDDEN (`assert false`).
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+    let k_back = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    assert k_back is ui.engine.FrameKind.Relayout
+    assert w.text_selection() == .Some(sel_before)
+    assert w.selected_text() is .Some(t_back) && t_back == text_before
+    let marks_back = field_mark_quads(sh.core.fb)
+    assert marks_back.len() == 1u64
+    let r_orig = std.simd.f32x4.to_array(marks_wide[0u64].rect)
+    let r_rest = std.simd.f32x4.to_array(marks_back[0u64].rect)
+    assert (r_orig[0u64] - r_rest[0u64]).abs() <= 0.5
+    assert (r_orig[2u64] - r_rest[2u64]).abs() <= 0.5
+}
+
+test "selectable_text clears selection when text changes (shrink, same-length replacement, and memoized rev)" {
+    let app = SelApp {
+        first: "Long initial selectable string"
+        second: "abcdef"
+        wrapped: "wrap"
+        memo_rev: 1u64
+        memo_text: "Memo original text"
+    }
+    let w = ui.Scene.open<Msg>(128, 320.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // 1. Shrink text shorter than prior selection.
+    let r1 = node_rect(w, id_of("first"))
+    w.input_with(mut app, ui.Input.Down { x: r1.x + 2.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: r1.x + 2.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('a'), sel_app_draw, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.selected_text() == .Some("Long initial selectable string")
+    assert field_mark_quads(sh.core.fb).len() == 1u64
+
+    app.first = "Hi"
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.text_selection() is .None
+    assert w.selected_text() is .None
+    assert field_mark_quads(sh.core.fb).is_empty()
+
+    // 2. Same-length text replacement clears selection too.
+    let r2 = node_rect(w, id_of("second"))
+    w.input_with(mut app, ui.Input.Down { x: r2.x + 2.0, y: r2.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: r2.x + 2.0, y: r2.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('a'), sel_app_draw, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.selected_text() == .Some("abcdef")
+
+    app.second = "uvwxyz"
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.text_selection() is .None
+    assert w.selected_text() is .None
+
+    // 3. Memoized col_rev preserves selection when rev unchanged and clears when rev + text change.
+    let rm = node_rect(w, memo_sel_id())
+    w.input_with(mut app, ui.Input.Down { x: rm.x + 2.0, y: rm.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: rm.x + 2.0, y: rm.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('a'), sel_app_draw, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.selected_text() == .Some("Memo original text")
+
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.selected_text() == .Some("Memo original text")
+
+    app.memo_rev = 2u64
+    app.memo_text = "Memo updated"
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.text_selection() is .None
+}
+
+test "selectable_text UTF-8 emoji, ZWJ, combining marks, and Style.text_cut never panic or split clusters" {
+    let emoji = "Hi 👨‍👩‍👧‍👦 café e\u{0301} 🇺🇸 ok"
+    let app = SelApp {
+        first: emoji.clone()
+        second: "Short"
+        wrapped: "Very long truncated selectable text with emoji 👨‍👩‍👧‍👦 and café suffix"
+        cut_mode: ui.TextCut.Middle
+    }
+    let w = ui.Scene.open<Msg>(128, 180.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // Click and drag across every X step over emoji/ZWJ/combining marks: every offset lands on a valid UTF-8 boundary.
+    let r1 = node_rect(w, id_of("first"))
+    w.input_with(mut app, ui.Input.Down { x: r1.x + 1.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    let x = r1.x + 4.0
+    while x <= r1.right() + 10.0 {
+        w.input_with(mut app, ui.Input.Move { x, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+        if w.text_selection() is .Some(sp) {
+            assert is_valid_utf8_boundary(emoji, sp.anchor)
+            assert is_valid_utf8_boundary(emoji, sp.focus)
+        }
+        x = x + 5.0
+    }
+    w.input_with(mut app, ui.Input.Up { x: r1.right(), y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+
+    // Step Shift+Right across the entire string: every cluster step stays valid and reaches the end.
+    w.input_with(mut app, ui.Input.Down { x: r1.x + 0.5, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: r1.x + 0.5, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    for _ in 0..32u64 {
+        w.input_with(mut app, shift_key(ui.KeyIn.Right), sel_app_draw, sel_app_on)
+        if w.text_selection() is .Some(sp) {
+            assert is_valid_utf8_boundary(emoji, sp.focus)
+            // Must never stop inside the 25-byte ZWJ family emoji ("Hi " = 3..28).
+            assert !(sp.focus > 3u32 && sp.focus < 28u32)
+        }
+    }
+    assert w.selected_text() is .Some(got_emoji) && got_emoji == emoji
+
+    // Safe with Style.text_cut: .Middle: Cmd+A + Cmd+C copies full untruncated text and highlight stays clamped in rect.
+    let rw = node_rect(w, id_of("wrapped"))
+    w.input_with(mut app, ui.Input.Down { x: rw.x + 10.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: rw.x + 10.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('a'), sel_app_draw, sel_app_on)
+    w.input_with(mut app, cmd_key('c'), sel_app_draw, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    assert w.clipboard == app.wrapped
+    let cut_marks = field_mark_quads(sh.core.fb)
+    assert cut_marks.len() == 1u64
+    let qr = std.simd.f32x4.to_array(cut_marks[0u64].rect)
+    assert qr[0u64] >= rw.x - 0.5 && qr[0u64] + qr[2u64] <= rw.right() + 0.5
+}
+
+test "selectable_text passes layout_lint and warm frames meet @budget(max_heap_allocs: 0)" {
+    let app = SelApp {
+        first: "Lint and budget check"
+        second: "Second"
+        wrapped: "one two three four five six seven eight nine ten eleven twelve"
+        custom_bg: .Some(ui.Color.srgb(96u8, 150u8, 255u8, 0.34))
+    }
+    let w = ui.Scene.open<Msg>(128, 400.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+
+    // Warm up both 400 pt and 200 pt wrapped line capacities before entering zero-alloc budget check.
+    let rw = node_rect(w, id_of("wrapped"))
+    w.input_with(mut app, ui.Input.Down { x: rw.x + 14.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Move { x: rw.x + 200.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    w.input_with(mut app, ui.Input.Up { x: rw.x + 200.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+
+    // Lint layout on multi-line selected frame: zero issues!
+    let findings = ui.lint_layout_frame(w, sh.core.fb, ui.LayoutLintConfig {})
+    assert findings.is_empty()
+
+    // Return to 400 pt and settle both rotating Shown buffers.
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    let rw_settled = node_rect(w, id_of("wrapped"))
+
+    // Zero-allocation warm hover + drag + Shift+arrow + 400->200->400 relayout cycle!
+    let (cur_on, cur_off, k1, k2) = warm_selectable_cycle(mut w, mut app, mut sh, rw_settled)
+    assert cur_on == ui.PointerCursor.Text
+    assert cur_off == ui.PointerCursor.Default
+    assert k1 is ui.engine.FrameKind.Relayout
+    assert k2 is ui.engine.FrameKind.Relayout
+
+    // Strict zero-alloc check: VERY FIRST warm selection (NO throwaway pre-warm selection!) AND post-Scene.trim()
+    // AND a 100-line selectable in a 16-node scene must ALL make 0 heap allocations!
+    let fresh_app = SelApp {
+        first: "First ever warm selection"
+        second: "Trimmed selection"
+        wrapped: "one two three four five six seven eight nine ten"
+    }
+    let fw = ui.Scene.open<Msg>(32, 220.0, 320.0)
+    fw.prefer(.Instant)
+    let fsh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = fw.step_with(fresh_app, mut fsh, text, sel_app_draw)
+    let frw = node_rect(fw, id_of("wrapped"))
+    warm_first_select_zero_alloc(mut fw, mut fresh_app, mut fsh, frw)
+    assert fw.text_selection() is .Some(_)
+    assert field_mark_quads(fsh.core.fb).len() >= 2u64
+
+    // Immediately after Scene.trim(), clearing and re-selecting must still allocate 0 bytes!
+    let _ = fw.clear_text_selection()
+    let _ = fw.step_with(fresh_app, mut fsh, text, sel_app_draw)
+    fw.trim()
+    warm_first_select_zero_alloc(mut fw, mut fresh_app, mut fsh, frw)
+    assert field_mark_quads(fsh.core.fb).len() >= 2u64
+
+    // 100-line selectable in a 16-node scene: VERY FIRST Cmd+A selection must allocate 0 bytes!
+    let many_lines = ""
+    for i in 0..100u64 {
+        if i > 0u64 { many_lines.push("\n") }
+        many_lines.push("line")
+    }
+    let lw = ui.Scene.open<Msg>(16, 200.0, 2000.0)
+    lw.prefer(.Instant)
+    let lsh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = lw.step_with(many_lines, mut lsh, text, draw_single_sel)
+    let lr = node_rect(lw, ui.key("root").child("big"))
+    warm_select_all_zero_alloc(mut lw, mut many_lines, mut lsh, lr)
+    assert field_mark_quads(lsh.core.fb).len() == 100u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_first_select_zero_alloc(
+    mut w: ui.Scene<Msg>,
+    mut app: SelApp,
+    mut sh: ui.Window,
+    r: ui.Rect,
+) {
+    let text = ui.OutlineText {}
+    w.input_with(mut app, ui.Input.Down { x: r.x + 14.0, y: r.y + 8.0 }, sel_app_draw_forbidden, sel_app_on)
+    w.input_with(mut app, ui.Input.Move { x: r.x + 84.0, y: r.y + 24.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Up { x: r.x + 84.0, y: r.y + 24.0 }, sel_app_draw_forbidden, sel_app_on)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw_forbidden)
+}
+
+priv fn draw_single_sel(txt: str, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.selectable_text("big", txt, ui.SelectableSpec { w: .Fill, h: .Hug })
+    }
+}
+
+priv fn draw_single_sel_forbidden(_txt: str, mut _v: ui.View<Msg>) {
+    assert false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_select_all_zero_alloc(
+    mut w: ui.Scene<Msg>,
+    mut txt: str,
+    mut sh: ui.Window,
+    r: ui.Rect,
+) {
+    let text = ui.OutlineText {}
+    w.input_with(mut txt, ui.Input.Down { x: r.x + 4.0, y: r.y + 8.0 }, draw_single_sel_forbidden) { _, move _, move c => c }
+    w.input_with(mut txt, ui.Input.Up { x: r.x + 4.0, y: r.y + 8.0 }, draw_single_sel_forbidden) { _, move _, move c => c }
+    w.input_with(mut txt, cmd_key('a'), draw_single_sel_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(txt, mut sh, text, draw_single_sel_forbidden)
+}
+
+test "selectable_text HostText step_host relayout, double-click word drag, custom selection_bg, modal occlusion, and disabled guard" {
+    provide { ui.WindowHost } {
+        let app = SelApp {
+            first: "alpha beta gamma delta"
+            second: "Disabled check"
+            wrapped: "one two three four five six seven eight nine ten"
+            custom_bg: .Some(ui.Color.srgb(240u8, 120u8, 40u8, 0.4))
+        }
+        let w = ui.Scene.open<Msg>(128, 400.0, 320.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Light)
+        let _ = w.step_host_with(app, mut sh, sel_app_draw)
+
+        // Double-click "beta" then drag right into "gamma" -> extends by whole words ("beta gamma").
+        let r1 = node_rect(w, id_of("first"))
+        let bx = r1.x + 62.0
+        let by = r1.y + 8.0
+        w.input_with(mut app, ui.Input.Tick { now_ns: 100_000_000u64 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Down { x: bx, y: by }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Up { x: bx, y: by }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Tick { now_ns: 200_000_000u64 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Down { x: bx, y: by }, sel_app_draw, sel_app_on)
+        assert w.selected_text() == .Some("beta")
+        w.input_with(mut app, ui.Input.Move { x: r1.x + 110.0, y: by }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Up { x: r1.x + 110.0, y: by }, sel_app_draw, sel_app_on)
+        let _ = w.step_host_with(app, mut sh, sel_app_draw)
+        assert w.selected_text() == .Some("beta gamma")
+
+        // Verify custom selection_bg fill color landed on the GPU QUAD_FIELD_MARK quad.
+        let marks = field_mark_quads(sh.core.fb)
+        assert marks.len() == 1u64
+        let fill = std.simd.f16x4.to_array(marks[0u64].fill)
+        assert fill[0u64].to_f32() > fill[2u64].to_f32() && fill[3u64].to_f32() > 0.35
+
+        // Select wrapped text under HostText (WrapCursor) and relayout 400 -> 180 -> 400 with draw forbidden!
+        let rw = node_rect(w, id_of("wrapped"))
+        w.input_with(mut app, ui.Input.Tick { now_ns: 1_000_000_000u64 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Down { x: rw.x + 4.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, ui.Input.Up { x: rw.x + 4.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
+        w.input_with(mut app, cmd_key('a'), sel_app_draw, sel_app_on)
+        let _ = w.step_host_with(app, mut sh, sel_app_draw)
+        assert field_mark_quads(sh.core.fb).len() == 1u64
+
+        w.input_with(mut app, ui.Input.Resize { width: 180.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+        let kn = w.step_host_with(app, mut sh, sel_app_draw_forbidden)
+        assert kn is ui.engine.FrameKind.Relayout
+        assert w.selected_text() is .Some(host_sel) && host_sel == app.wrapped
+        assert field_mark_quads(sh.core.fb).len() >= 2u64
+
+        w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 320.0 }, sel_app_draw_forbidden, sel_app_on)
+        let kb = w.step_host_with(app, mut sh, sel_app_draw_forbidden)
+        assert kb is ui.engine.FrameKind.Relayout
+        assert field_mark_quads(sh.core.fb).len() == 1u64
+
+        // Scene.clear_text_selection clears selection cleanly.
+        assert w.clear_text_selection()
+        assert !w.clear_text_selection()
+        assert w.text_selection() is .None
+
+        // Modal backdrop occlusion clears active selection; disabled selectable_text cannot be selected or show I-beam.
+        let modal_open = false
+        let ow = ui.Scene.open<Msg>(64, 240.0, 160.0)
+        ow.prefer(.Instant)
+        let osh = ui.FakeShell {}
+        let _ = ow.step_with(modal_open, mut osh, ui.OutlineText {}, draw_occ)
+        let id_live = ui.key("root").child("body").child("live")
+        let id_off = ui.key("root").child("body").child("off")
+        let rl = node_rect(ow, id_live)
+        let ro = node_rect(ow, id_off)
+
+        // Disabled selectable_text shows Default cursor and ignores clicks.
+        ow.input_with(mut modal_open, ui.Input.Move { x: ro.x + 10.0, y: ro.y + 8.0 }, draw_occ) { _, move _, move c => c }
+        assert ow.pointer_cursor() == ui.PointerCursor.Default
+        ow.input_with(mut modal_open, ui.Input.Down { x: ro.x + 10.0, y: ro.y + 8.0 }, draw_occ) { _, move _, move c => c }
+        ow.input_with(mut modal_open, ui.Input.Up { x: ro.x + 10.0, y: ro.y + 8.0 }, draw_occ) { _, move _, move c => c }
+        assert ow.text_selection() is .None
+
+        // Select live text, then open a covering modal backdrop -> selection clears automatically!
+        ow.input_with(mut modal_open, ui.Input.Down { x: rl.x + 2.0, y: rl.y + 8.0 }, draw_occ) { _, move _, move c => c }
+        ow.input_with(mut modal_open, ui.Input.Up { x: rl.x + 2.0, y: rl.y + 8.0 }, draw_occ) { _, move _, move c => c }
+        ow.input_with(mut modal_open, cmd_key('a'), draw_occ) { _, move _, move c => c }
+        assert ow.selected_text() == .Some("Active text")
+
+        modal_open = true
+        ow.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        let _ = ow.step_with(modal_open, mut osh, ui.OutlineText {}, draw_occ)
+        assert ow.text_selection() is .None
+        assert ow.selected_text() is .None
+    }
+}
+
+@derive(Copy)
+priv struct PropSelectText {}
+
+priv fn prop_adv(b: u8, sc: f32) -> f32 {
+    if b == 'i' { 3.0 * sc } else if b == 'W' { 10.0 * sc } else { 7.0 * sc }
+}
+
+priv fn prop_width(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> f32 {
+    let sc = font.effective_scale()
+    let from = at.to_u64()
+    let to = std.num.min<u64>(from + len.to_u64(), bytes.len())
+    let w: f32 = 0.0
+    for k in from..to {
+        let b = bytes[k]
+        if ui.utf8_is_lead(b) { w += prop_adv(b, sc) }
+    }
+    w
+}
+
+impl ui.engine.TextSystem for PropSelectText {
+    fn line(_t: PropSelectText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let sc = font.effective_scale()
+        ui.engine.GlyphMetrics { w: prop_width(font, bytes, at, len), h: 16.0 * sc, base: 12.0 * sc, cap: 9.0 * sc }
+    }
+    fn wrap(_t: PropSelectText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let sc = font.effective_scale()
+        let from = at.to_u64()
+        let to = std.num.min<u64>(from + len.to_u64(), bytes.len())
+        let lim = if width > 0.0 { width } else { 1.0 }
+        let lines: u64 = 1u64
+        let cur: f32 = 0.0
+        let widest: f32 = 0.0
+        let pos = from
+        while pos < to {
+            if bytes[pos] == '\n' {
+                if cur > widest { widest = cur }
+                lines += 1u64
+                cur = 0.0
+                pos += 1u64
+                continue
+            }
+            let sp_w: f32 = 0.0
+            while pos < to && bytes[pos] == ' ' { sp_w += 7.0 * sc; pos += 1u64 }
+            let w0 = pos
+            let ww: f32 = 0.0
+            while pos < to && bytes[pos] != ' ' && bytes[pos] != '\n' {
+                if ui.utf8_is_lead(bytes[pos]) { ww += prop_adv(bytes[pos], sc) }
+                pos += 1u64
+            }
+            if pos == w0 { continue }
+            if cur > 0.0 && cur + sp_w + ww > lim {
+                if cur > widest { widest = cur }
+                lines += 1u64
+                cur = ww
+            } else {
+                cur += sp_w + ww
+            }
+        }
+        if cur > widest { widest = cur }
+        ui.engine.GlyphMetrics { w: widest, h: 16.0 * sc * lines.to_f32(), base: 12.0 * sc, cap: 9.0 * sc }
+    }
+    fn empty(_t: PropSelectText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let sc = font.effective_scale()
+        ui.engine.GlyphMetrics { w: 0.0, h: 16.0 * sc, base: 12.0 * sc, cap: 9.0 * sc }
+    }
+}
+
+priv struct CutSelApp {
+    prop_text: str
+    prop_wrap: str
+    end_cut: str
+    mid_cut: str
+}
+
+priv fn draw_cut_prop(s: CutSelApp, mut v: ui.View<Msg>) {
+    let end_st = v.style(ui.Style { text_cut: ui.TextCut.End })
+    let mid_st = v.style(ui.Style { text_cut: ui.TextCut.Middle })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+        v.selectable_text("prop", s.prop_text, ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.selectable_text("pwrap", s.prop_wrap, ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.selectable_text("endc", s.end_cut, ui.SelectableSpec { w: .Fixed(84.0), h: .Hug, style: end_st })
+        v.selectable_text("midc", s.mid_cut, ui.SelectableSpec { w: .Fixed(84.0), h: .Hug, style: mid_st })
+    }
+}
+
+test "selectable_text proportional TextSystem stops and Style.text_cut End/Middle click-drag accuracy" {
+    let app = CutSelApp {
+        prop_text: "iiiiiiiiiWWWWWWWWW"
+        prop_wrap: "iiiiiiiii WWWWWWWWW\nWWWWWWWWW iiiiiiiii"
+        end_cut: "abcdefghijklmnopqrstuv"
+        mid_cut: "ABCDEF_hidden_middle_UVWXYZ"
+    }
+    let w = ui.Scene.open<Msg>(64, 300.0, 240.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let prop = PropSelectText {}
+    let _ = w.step_with(app, mut sh, prop, draw_cut_prop)
+
+    // In PropSelectText: 9*'i' = 27.0 pt, 9*'W' = 90.0 pt (total 117.0 pt).
+    // Dragging x = 9.0..27.0 MUST select exactly bytes 3..9 ("iiiiii"), NOT uniform interpolation (~1..4).
+    let rp = node_rect(w, id_of("prop"))
+    w.input_with(mut app, ui.Input.Down { x: rp.x + 9.0, y: rp.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Move { x: rp.x + 27.0, y: rp.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rp.x + 27.0, y: rp.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    assert w.selected_text() == .Some("iiiiii")
+
+    // Dragging x = 27.0..57.0 MUST select exactly 3 'W's ("WWW")!
+    w.input_with(mut app, ui.Input.Down { x: rp.x + 27.0, y: rp.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Move { x: rp.x + 57.0, y: rp.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rp.x + 57.0, y: rp.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    assert w.selected_text() == .Some("WWW")
+
+    // Double-click in proportional text at x = 22.0 (inside 9*'i' = 27 pt, NOT uniform midpoint) selects "iiiiiiiii"!
+    let rpw = node_rect(w, id_of("pwrap"))
+    w.input_with(mut app, ui.Input.Tick { now_ns: 100_000_000u64 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rpw.x + 22.0, y: rpw.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rpw.x + 22.0, y: rpw.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Tick { now_ns: 200_000_000u64 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rpw.x + 22.0, y: rpw.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rpw.x + 22.0, y: rpw.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    assert w.selected_text() == .Some("iiiiiiiii")
+
+    // Shift+Down on wrapped proportional lines preserves true proportional X (~30 pt = after "iiiiiiiii " -> ~3 'W's on line 2).
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_000_000_000u64 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rpw.x + 30.0, y: rpw.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rpw.x + 30.0, y: rpw.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, shift_key(ui.KeyIn.Down), draw_cut_prop) { _, move _, move c => c }
+    let .Some(pw_sel) = w.selected_text() else { assert false; return }
+    assert pw_sel.ends_with("WWW")
+
+    // Style.text_cut: .End in 84 pt box (7pt/char -> 11 chars "abcdefghijk" + "…" = 84 pt).
+    // Dragging from x = 7.0 to past the right edge (x = 90.0) MUST clamp to visible prefix ("bcdefghijk"), NOT hidden tail!
+    let re = node_rect(w, id_of("endc"))
+    w.input_with(mut app, ui.Input.Down { x: re.x + 7.0, y: re.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Move { x: re.x + 90.0, y: re.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: re.x + 90.0, y: re.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, prop, draw_cut_prop)
+    assert w.selected_text() == .Some("bcdefghijk")
+    assert field_mark_quads(sh.core.fb).len() == 1u64
+
+    // Style.text_cut: .Middle in 84 pt box ("ABCDEF_hidden_middle_UVWXYZ" -> "ABCDE…VWXYZ" with 'W'=10pt):
+    // Prefix "ABCDE" = 0..35, "…" = 35..42, 'V'=42..49, 'W'=49..59, 'X'=59..66, 'Y'=66..73, 'Z'=73..80.
+    // Dragging x = 49.0..84.0 selects exact proportional suffix "WXYZ" and paints 1 highlight quad!
+    let rm = node_rect(w, id_of("midc"))
+    w.input_with(mut app, ui.Input.Down { x: rm.x + 49.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Move { x: rm.x + 84.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rm.x + 84.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, prop, draw_cut_prop)
+    assert w.selected_text() == .Some("WXYZ")
+    assert field_mark_quads(sh.core.fb).len() == 1u64
+
+    // Ellipsis left half (x=36.0) snaps to prefix end (byte 5), right half (x=41.0) snaps to suffix start (byte 22):
+    // NEVER lands inside hidden middle bytes 6..21!
+    w.input_with(mut app, ui.Input.Down { x: rm.x + 36.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rm.x + 36.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    assert w.text_selection() is .Some(sp_l) && sp_l.anchor == 5u32 && sp_l.focus == 5u32
+    w.input_with(mut app, ui.Input.Down { x: rm.x + 41.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rm.x + 41.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
+    assert w.text_selection() is .Some(sp_r) && sp_r.anchor == 22u32 && sp_r.focus == 22u32
+}
+
+priv fn draw_scroll_sel(txt: str, mut v: ui.View<Msg>) {
+    v.scroll("sc", ui.Box { w: .Fill, h: .Fixed(60.0) }) { v =>
+        v.selectable_text("top_sel", txt, ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.spacer("pad", ui.Sizing.Fill, ui.Sizing.Fixed(300.0))
+        v.selectable_text("bot_sel", "Bottom row", ui.SelectableSpec { w: .Fill, h: .Hug })
+    }
+}
+
+test "selectable_text scrolled-off Cmd+C keeps selection, empty Cmd+C keeps clipboard, Escape passes on caret, Cmd+A works after Escape and text change" {
+    let txt = "Scrollable selectable text"
+    let w = ui.Scene.open<Msg>(64, 240.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(txt, mut sh, text, draw_scroll_sel)
+
+    let id_top = ui.key("sc").child("top_sel")
+    let r = node_rect(w, id_top)
+
+    // Single click (empty caret): Cmd+C preserves existing clipboard, and Escape does NOT consume key!
+    w.clipboard = "preserve-me"
+    w.input_with(mut txt, ui.Input.Down { x: r.x + 7.0, y: r.y + 8.0 }, draw_scroll_sel) { _, move _, move c => c }
+    w.input_with(mut txt, ui.Input.Up { x: r.x + 7.0, y: r.y + 8.0 }, draw_scroll_sel) { _, move _, move c => c }
+    w.input_with(mut txt, cmd_key('c'), draw_scroll_sel) { _, move _, move c => c }
+    assert w.clipboard == "preserve-me"
+    w.input_with(mut txt, ui.Input.Key { key: ui.KeyIn.Escape }, draw_scroll_sel) { _, move _, move c => c }
+    assert !w.key_handled
+
+    // Cmd+A selects all, Escape clears selection (consuming key), then Cmd+A STILL selects all!
+    w.input_with(mut txt, cmd_key('a'), draw_scroll_sel) { _, move _, move c => c }
+    assert w.selected_text() == .Some("Scrollable selectable text")
+    w.input_with(mut txt, ui.Input.Key { key: ui.KeyIn.Escape }, draw_scroll_sel) { _, move _, move c => c }
+    assert w.key_handled
+    assert w.selected_text() is .None
+    w.input_with(mut txt, cmd_key('a'), draw_scroll_sel) { _, move _, move c => c }
+    assert w.selected_text() == .Some("Scrollable selectable text")
+
+    // Changing text clears selection, then Cmd+A on still-focused node selects the NEW text!
+    txt = "Replaced text"
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(txt, mut sh, text, draw_scroll_sel)
+    assert w.selected_text() is .None
+    w.input_with(mut txt, cmd_key('a'), draw_scroll_sel) { _, move _, move c => c }
+    let _ = w.step_with(txt, mut sh, text, draw_scroll_sel)
+    assert w.selected_text() == .Some("Replaced text")
+    assert field_mark_quads(sh.core.fb).len() == 1u64
+
+    // Scroll top_sel completely offscreen: selection survives, offscreen quad is skipped, Cmd+C STILL copies!
+    w.input_with(mut txt, ui.Input.Wheel { x: 40.0, y: 30.0, dy: 200.0 }, draw_scroll_sel) { _, move _, move c => c }
+    let _ = w.step_with(txt, mut sh, text, draw_scroll_sel)
+    assert field_mark_quads(sh.core.fb).is_empty()
+    assert w.selected_text() == .Some("Replaced text")
+    w.clipboard = ""
+    w.input_with(mut txt, cmd_key('c'), draw_scroll_sel) { _, move _, move c => c }
+    assert w.clipboard == "Replaced text"
+    assert w.selected_text() == .Some("Replaced text")
+
+    // Scroll back up -> highlight quad returns!
+    w.input_with(mut txt, ui.Input.Wheel { x: 40.0, y: 30.0, dy: -200.0 }, draw_scroll_sel) { _, move _, move c => c }
+    let _ = w.step_with(txt, mut sh, text, draw_scroll_sel)
+    assert field_mark_quads(sh.core.fb).len() == 1u64
+}
+
+priv fn draw_tab_order(_u: u64, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0) }) { v =>
+        v.button("b1", "B1", Msg.BtnClick)
+        v.selectable_text("sel_a", "Selectable A", ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.button("b2", "B2", Msg.BtnClick)
+        v.selectable_text("sel_b", "Selectable B", ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.button("b3", "B3", Msg.BtnClick)
+    }
+}
+
+test "selectable_text Tab and Shift+Tab from focused node advance to adjacent tab stops" {
+    let unit = 0u64
+    let w = ui.Scene.open<Msg>(64, 240.0, 240.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(unit, mut sh, text, draw_tab_order)
+
+    // Focus sel_b -> Tab lands on b3 (clearing text_sel).
+    let rb = node_rect(w, id_of("sel_b"))
+    w.input_with(mut unit, ui.Input.Down { x: rb.x + 8.0, y: rb.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, ui.Input.Up { x: rb.x + 8.0, y: rb.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, cmd_key('a'), draw_tab_order) { _, move _, move c => c }
+    assert w.eph.focus == id_of("sel_b") && w.selected_text() == .Some("Selectable B")
+    w.input_with(mut unit, ui.Input.Key { key: ui.KeyIn.Tab }, draw_tab_order) { _, move _, move c => c }
+    assert w.eph.focus == id_of("b3")
+    assert w.text_selection() is .None
+
+    // Focus sel_b -> Shift+Tab lands on b2.
+    w.input_with(mut unit, ui.Input.Down { x: rb.x + 8.0, y: rb.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, ui.Input.Up { x: rb.x + 8.0, y: rb.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, shift_key(ui.KeyIn.Tab), draw_tab_order) { _, move _, move c => c }
+    assert w.eph.focus == id_of("b2")
+
+    // Focus sel_a -> Shift+Tab lands on b1.
+    let ra = node_rect(w, id_of("sel_a"))
+    w.input_with(mut unit, ui.Input.Down { x: ra.x + 8.0, y: ra.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, ui.Input.Up { x: ra.x + 8.0, y: ra.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, shift_key(ui.KeyIn.Tab), draw_tab_order) { _, move _, move c => c }
+    assert w.eph.focus == id_of("b1")
+
+    // Focus sel_a -> Tab lands on b2.
+    w.input_with(mut unit, ui.Input.Down { x: ra.x + 8.0, y: ra.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, ui.Input.Up { x: ra.x + 8.0, y: ra.y + 8.0 }, draw_tab_order) { _, move _, move c => c }
+    w.input_with(mut unit, ui.Input.Key { key: ui.KeyIn.Tab }, draw_tab_order) { _, move _, move c => c }
+    assert w.eph.focus == id_of("b2")
+}
+
+priv fn draw_overlay_and_input(open: bool, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+            v.selectable_text("sel", "Drag across sibling", ui.SelectableSpec { w: .Fill, h: .Hug })
+            v.col("sink", ui.Box { w: .Fill, h: .Fixed(40.0) }) { _ => () }
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                match e.kind {
+                    .Move => .Take
+                    _ => .Pass
+                }
+            })
+        }
+        if open {
+            let ov = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.5)) })
+            v.col("backdrop", ui.Box { w: .Fill, h: .Fill, style: ov }) { _ => () }
+        }
+    }
+}
+
+test "selectable_text overlay resets I-beam without pointer move, app cursor is preserved, and on_input sibling cannot stall drag" {
+    let open = false
+    let w = ui.Scene.open<Msg>(64, 240.0, 160.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(open, mut sh, text, draw_overlay_and_input)
+
+    // App sets a custom splitter cursor while not hovering selectable_text -> engine must NOT clobber it!
+    sh.set_cursor(ui.PointerCursor.ResizeEW)
+    w.pending = ui.engine.FrameKind.Paint
+    let _ = w.step_with(open, mut sh, text, draw_overlay_and_input)
+    assert sh.cursor == ui.PointerCursor.ResizeEW
+
+    // Hover over selectable_text -> I-beam, then open modal backdrop WITHOUT any Input.Move -> resets to Default immediately!
+    let id_sel = ui.key("root").child("body").child("sel")
+    let rs = node_rect(w, id_sel)
+    w.input_with(mut open, ui.Input.Move { x: rs.x + 12.0, y: rs.y + 8.0 }, draw_overlay_and_input) { _, move _, move c => c }
+    let _ = w.step_with(open, mut sh, text, draw_overlay_and_input)
+    assert sh.cursor == ui.PointerCursor.Text && w.pointer_cursor() == ui.PointerCursor.Text
+
+    open = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(open, mut sh, text, draw_overlay_and_input)
+    assert sh.cursor == ui.PointerCursor.Default
+    assert w.pointer_cursor() == ui.PointerCursor.Default
+
+    // Close modal, start dragging selectable_text, drag down over the on_input sibling that returns .Take on .Move!
+    open = false
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(open, mut sh, text, draw_overlay_and_input)
+    let rs2 = node_rect(w, id_sel)
+    let rsink = node_rect(w, ui.key("root").child("body").child("sink"))
+    w.input_with(mut open, ui.Input.Down { x: rs2.x + 0.5, y: rs2.y + 8.0 }, draw_overlay_and_input) { _, move _, move c => c }
+    w.input_with(mut open, ui.Input.Move { x: rs2.x + 84.0, y: rsink.y + 12.0 }, draw_overlay_and_input) { _, move _, move c => c }
+    w.input_with(mut open, ui.Input.Up { x: rs2.x + 84.0, y: rsink.y + 12.0 }, draw_overlay_and_input) { _, move _, move c => c }
+    assert w.selected_text() == .Some("Drag across ")
+}
+
+priv struct EdgeTextApp {
+    crlf: str
+    long_word: str
+    clipped: str
+}
+
+priv fn draw_edge_texts(s: EdgeTextApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+        v.selectable_text("crlf", s.crlf, ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.selectable_text("longw", s.long_word, ui.SelectableSpec { w: .Fixed(70.0), h: .Hug })
+        v.selectable_text("cliph", s.clipped, ui.SelectableSpec { w: .Fixed(70.0), h: .Fixed(32.0) })
+    }
+}
+
+test "selectable_text CRLF triple-click, Cmd+Shift+Right and vertical end-affinity on long word, fixed-height clip, and Mark <= 64 bytes" {
+    assert std.mem.size_of<ui.engine.Mark>() <= 64u64
+    assert std.mem.size_of<ui.SelectableSpec>() <= 64u64
+    assert std.mem.size_of<ui.engine.TextSelection>() <= 64u64
+    assert std.mem.size_of<ui.engine.DisplayedSelectable>() <= 64u64
+    assert std.mem.size_of<ui.engine.SelectableLine>() <= 64u64
+    assert std.mem.size_of<ui.engine.SelectableStop>() <= 64u64
+    assert std.mem.size_of<ui.engine.SelectableCaps>() <= 64u64
+    assert std.mem.size_of<ui.engine.SelectableCacheKey>() <= 64u64
+
+    let app = EdgeTextApp {
+        crlf: "Line one\r\nLine two\r\n"
+        long_word: "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+        clipped: "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq"
+    }
+    let w = ui.Scene.open<Msg>(64, 240.0, 240.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, draw_edge_texts)
+
+    // Triple-click on line 2 of CRLF text selects "Line two" (no \r or \n); below trailing \r\n stays empty!
+    let rc = node_rect(w, id_of("crlf"))
+    let y2 = rc.y + 24.0
+    w.input_with(mut app, ui.Input.Tick { now_ns: 100_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rc.x + 14.0, y: y2 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rc.x + 14.0, y: y2 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Tick { now_ns: 200_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rc.x + 14.0, y: y2 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rc.x + 14.0, y: y2 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Tick { now_ns: 300_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rc.x + 14.0, y: y2 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rc.x + 14.0, y: y2 }, draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() == .Some("Line two")
+
+    let y3 = rc.y + 40.0
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_000_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rc.x + 4.0, y: y3 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rc.x + 4.0, y: y3 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_100_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rc.x + 4.0, y: y3 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rc.x + 4.0, y: y3 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_200_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rc.x + 4.0, y: y3 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rc.x + 4.0, y: y3 }, draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() is .None
+
+    // Long unbroken word (10 chars per 70pt line): repeated Cmd+Shift+Right stays at line 0 end ("abcdefghij")!
+    let rlw = node_rect(w, id_of("longw"))
+    w.input_with(mut app, ui.Input.Tick { now_ns: 2_000_000_000u64 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Down { x: rlw.x + 0.5, y: rlw.y + 8.0 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rlw.x + 0.5, y: rlw.y + 8.0 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, cmd_shift_key(ui.KeyIn.Right), draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() == .Some("abcdefghij")
+    w.input_with(mut app, cmd_shift_key(ui.KeyIn.Right), draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() == .Some("abcdefghij")
+    // Vertical Shift+Down from mid-word soft-wrap line end preserves end-affinity across line 1 (20),
+    // line 2 (30), and line 3 (40) without skipping line 2!
+    w.input_with(mut app, shift_key(ui.KeyIn.Down), draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() == .Some("abcdefghijklmnopqrst")
+    w.input_with(mut app, shift_key(ui.KeyIn.Down), draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() == .Some("abcdefghijklmnopqrstuvwxyz0123")
+    w.input_with(mut app, shift_key(ui.KeyIn.Down), draw_edge_texts) { _, move _, move c => c }
+    assert w.selected_text() == .Some("abcdefghijklmnopqrstuvwxyz0123456789ABCD")
+
+    // Fixed-height 32pt wrapped box (only 2 visible lines): Cmd+A paints at most 2 visible line highlight quads!
+    let rch = node_rect(w, id_of("cliph"))
+    w.input_with(mut app, ui.Input.Down { x: rch.x + 4.0, y: rch.y + 8.0 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: rch.x + 4.0, y: rch.y + 8.0 }, draw_edge_texts) { _, move _, move c => c }
+    w.input_with(mut app, cmd_key('a'), draw_edge_texts) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, draw_edge_texts)
+    assert field_mark_quads(sh.core.fb).len() == 2u64
+}
+
+priv fn draw_scrolled_400(txt: str, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.scroll("sc", ui.Box { w: .Fill, h: .Fixed(320.0) }) { v =>
+            v.selectable_text("doc", txt, ui.SelectableSpec { w: .Fill, h: .Hug })
+        }
+    }
+}
+
+priv fn draw_single_wide_sel(txt: str, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.selectable_text("wide", txt, ui.SelectableSpec { w: .Fill, h: .Hug })
+    }
+}
+
+priv fn count_lines_with_stops(lines: [ui.engine.SelectableLine]) -> u64 {
+    let n: u64 = 0u64
+    for ln in lines {
+        if ln.stop_count > 0u32 { n = n + 1u64 }
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_scroll_4000_zero_alloc(
+    mut w: ui.Scene<Msg>,
+    mut doc: str,
+    mut win: ui.Window,
+) needs { ui.WindowHost } {
+    w.input_with(mut doc, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 32000.0 }, draw_scrolled_400) { _, move _, move c => c }
+    let _ = w.step_host_with(doc, mut win, draw_scrolled_400)
+}
+
+test "selectable_text culls offscreen stops in scroller, handles 200-char proportional lines, RTL nearest-x, 4200+ lines, and fast 4000-line live CoreText scroll" {
+    // 1. 400-line node in a 320 pt scroller: keeps all 400 line spans for keyboard nav while emitting stops ONLY for visible lines (<= 24)!
+    let doc400 = ""
+    for i in 0..400u64 {
+        if i > 0u64 { doc400.push("\n") }
+        doc400.push("row content line text")
+    }
+    let sw = ui.Scene.open<Msg>(32, 320.0, 320.0)
+    sw.prefer(.Instant)
+    let ssh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = sw.step_with(doc400, mut ssh, ui.OutlineText {}, draw_scrolled_400)
+    assert sw.slab.shown.select_lines.len() == 400u64
+    let vis_stops_400 = count_lines_with_stops(sw.slab.shown.select_lines.view_of())
+    assert vis_stops_400 > 0u64 && vis_stops_400 <= 24u64
+
+    // 1b. 4200-line node (past 4096): all 4200 line spans preserved and scrolling to row 4180 selects accurately!
+    let doc4200 = ""
+    for i in 0..4200u64 {
+        if i > 0u64 { doc4200.push("\n") }
+        doc4200.push("row item")
+    }
+    let bigw = ui.Scene.open<Msg>(32, 320.0, 320.0)
+    bigw.prefer(.Instant)
+    let bigsh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = bigw.step_with(doc4200, mut bigsh, ui.OutlineText {}, draw_scrolled_400)
+    assert bigw.slab.shown.select_lines.len() == 4200u64
+    assert count_lines_with_stops(bigw.slab.shown.select_lines.view_of()) <= 24u64
+    // Scroll down to row 4180 (4180 * 16 = 66880 pt) and drag "row" on row 4180.
+    bigw.input_with(mut doc4200, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 66880.0 }, draw_scrolled_400) { _, move _, move c => c }
+    let _ = bigw.step_with(doc4200, mut bigsh, ui.OutlineText {}, draw_scrolled_400)
+    bigw.input_with(mut doc4200, ui.Input.Down { x: 0.5, y: 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    bigw.input_with(mut doc4200, ui.Input.Move { x: 21.0, y: 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    bigw.input_with(mut doc4200, ui.Input.Up { x: 21.0, y: 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    assert bigw.selected_text() == .Some("row")
+    let big_sp = bigw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert big_sp.lo == 4180u32 * 9u32
+
+    // 2. 200-char proportional line (> 128 clusters): drag at char 180..190 selects exact slice without drift!
+    let long200 = ""
+    for i in 0..180u64 {
+        long200.push(if i % 2u64 == 0u64 { "i" } else { "a" })
+    }
+    // 90 'i' (3 pt) + 90 'a' (7 pt) = 900 pt before "WWWWWWWWWW" (10 * 10 pt = 100 pt).
+    long200.push("WWWWWWWWWW")
+    long200.push("iiiiiiiiii")
+    let pw = ui.Scene.open<Msg>(32, 1200.0, 80.0)
+    pw.prefer(.Instant)
+    let psh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let prop = PropSelectText {}
+    let _ = pw.step_with(long200, mut psh, prop, draw_single_wide_sel)
+    let rp = node_rect(pw, ui.key("root").child("wide"))
+    pw.input_with(mut long200, ui.Input.Down { x: rp.x + 900.0, y: rp.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+    pw.input_with(mut long200, ui.Input.Move { x: rp.x + 1000.0, y: rp.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+    pw.input_with(mut long200, ui.Input.Up { x: rp.x + 1000.0, y: rp.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+    assert pw.selected_text() == .Some("WWWWWWWWWW")
+
+    // 3. Live CoreText WindowHost verification (when native headless host opens):
+    //    - 200-char kerning-heavy line ("AVTo" * 50) hits exact CoreText char offsets with zero drift;
+    //    - RTL Arabic line selects logical start when clicking visual right and logical end at visual left;
+    //    - 4000-line node in 320 pt scroller culls offscreen stops, scrolls with 0 allocs & fast timing!
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(400.0, 320.0, "sel-coretext", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if win.is_open() {
+            let h = win.host_handle()
+            // 200-char kerning line ("AVTo" * 50) on live CoreText.
+            let kern200 = ""
+            for _k in 0..50u64 { kern200.push("AVTo") }
+            let kw = ui.Scene.open<Msg>(32, 2000.0, 80.0)
+            kw.prefer(.Instant)
+            let _ = kw.step_host_with(kern200, mut win, draw_single_wide_sel)
+            let rk = node_rect(kw, ui.key("root").child("wide"))
+            let probe_bytes: Vec<u64> = [180u64, 192u64]
+            let probe_xs: Vec<f32> = []
+            let got_n = ui.host_field_offsets(h, std.bytes.of_str(kern200), 13.0, 0u64, probe_bytes, mut probe_xs)
+            assert got_n == 2u64
+            kw.input_with(mut kern200, ui.Input.Down { x: rk.x + probe_xs[0u64], y: rk.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+            kw.input_with(mut kern200, ui.Input.Move { x: rk.x + probe_xs[1u64], y: rk.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+            kw.input_with(mut kern200, ui.Input.Up { x: rk.x + probe_xs[1u64], y: rk.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+            assert kw.selected_text() == .Some("AVToAVToAVTo")
+
+            // RTL Arabic line: visual right corresponds to logical start (first word), visual left to end.
+            let rtl = "مرحبا بالعالم"
+            let rw = ui.Scene.open<Msg>(32, 400.0, 80.0)
+            rw.prefer(.Instant)
+            let _ = rw.step_host_with(rtl, mut win, draw_single_wide_sel)
+            let rr = node_rect(rw, ui.key("root").child("wide"))
+            let rtl_b = std.bytes.of_str(rtl)
+            let rtl_len = rtl_b.len()
+            let rtl_stops: Vec<u64> = [0u64, 10u64, rtl_len]
+            let rtl_xs: Vec<f32> = []
+            let rgot = ui.host_field_offsets(h, rtl_b, 13.0, 0u64, rtl_stops, mut rtl_xs)
+            assert rgot == 3u64
+            // In RTL, logical byte 0 sits at the visual right (`rtl_xs[0] > rtl_xs[2]`).
+            assert rtl_xs[0u64] > rtl_xs[2u64]
+            // Drag from visual right (`rtl_xs[0]`) to the space after "مرحبا" (`rtl_xs[1]`): selects "مرحبا"!
+            rw.input_with(mut rtl, ui.Input.Down { x: rr.x + rtl_xs[0u64], y: rr.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+            rw.input_with(mut rtl, ui.Input.Move { x: rr.x + rtl_xs[1u64], y: rr.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+            rw.input_with(mut rtl, ui.Input.Up { x: rr.x + rtl_xs[1u64], y: rr.y + 8.0 }, draw_single_wide_sel) { _, move _, move c => c }
+            assert rw.selected_text() == .Some("مرحبا")
+
+            // 4000-line node in 320 pt scroller on live CoreText: keeps all 4000 line spans, emits stops
+            // ONLY for visible lines (<= 24), and scrolls to row ~2000 with 0 warm heap allocations & fast timing!
+            let doc4000 = ""
+            for i in 0..4000u64 {
+                if i > 0u64 { doc4000.push("\n") }
+                doc4000.push("row content line text")
+            }
+            let cw = ui.Scene.open<Msg>(32, 400.0, 320.0)
+            cw.prefer(.Instant)
+            let _ = cw.step_host_with(doc4000, mut win, draw_scrolled_400)
+            // One small scroll warms `a11y`'s rotating `curr`/`was` 88 KB text buffers.
+            cw.input_with(mut doc4000, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 16.0 }, draw_scrolled_400) { _, move _, move c => c }
+            let _ = cw.step_host_with(doc4000, mut win, draw_scrolled_400)
+            assert cw.slab.shown.select_lines.len() == 4000u64
+            assert count_lines_with_stops(cw.slab.shown.select_lines.view_of()) <= 24u64
+            // Warm scroll jumping 32000 pt (~row 2000): 0 heap allocs + reuses wrap cache without re-wrapping!
+            let ts0 = std.perf.now_ns()
+            warm_scroll_4000_zero_alloc(mut cw, mut doc4000, mut win)
+            let ts1 = std.perf.now_ns()
+            assert cw.slab.shown.select_lines.len() == 4000u64
+            assert count_lines_with_stops(cw.slab.shown.select_lines.view_of()) <= 24u64
+            // Scroll frame on 4000-line doc stays fast (~1.1 ms measured on live CoreText; 15 ms CI ceiling).
+            assert (ts1 - ts0) < 15_000_000u64
+            // Warm paint frame (unchanged layout) reuses cached stops directly.
+            cw.pending = ui.engine.FrameKind.Paint
+            let t2 = std.perf.now_ns()
+            let _ = cw.step_host_with(doc4000, mut win, draw_scrolled_400)
+            let t3 = std.perf.now_ns()
+            assert (t3 - t2) < 5_000_000u64
+        }
+        win.close()
+    }
+}
+
+priv fn draw_splitter_and_sel(_s: bool, mut v: ui.View<Msg>) {
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { v =>
+        v.col("split", ui.Box { w: .Fixed(20.0), h: .Fill }) { _ => () }
+        v.on_drag(|_ev| .Some(Msg.BtnClick))
+        v.selectable_text("sel", "Selectable text beside splitter", ui.SelectableSpec { w: .Fill, h: .Hug })
+    }
+}
+
+test "selectable_text never steals app cursor during active eph.drag and ShellCore preserves engine_cursor_owned" {
+    let dummy = false
+    let w = ui.Scene.open<Msg>(32, 320.0, 80.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(dummy, mut sh, text, draw_splitter_and_sel)
+
+    let rsplit = node_rect(w, ui.key("root").child("split"))
+    let rsel = node_rect(w, ui.key("root").child("sel"))
+
+    // Start splitter drag (`eph.drag is .Some(_)`), simulate app setting ResizeEW on ShellCore,
+    // then drag across selectable_text -> engine must NOT set cursor to .Text!
+    sh.core.engine_cursor_owned = false
+    sh.core.desired_cursor = ui.PointerCursor.ResizeEW
+    sh.core.cursor_dirty = false
+    w.input_with(mut dummy, ui.Input.Down { x: rsplit.x + 10.0, y: rsplit.y + 10.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+    w.input_with(mut dummy, ui.Input.Move { x: rsel.x + 30.0, y: rsel.y + 8.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+    let _ = w.step_with(dummy, mut sh, text, draw_splitter_and_sel)
+    assert !(w.eph.drag is .None)
+    assert w.pointer_cursor() == ui.PointerCursor.Default
+    assert !sh.core.engine_cursor_owned
+    assert sh.core.desired_cursor == ui.PointerCursor.ResizeEW
+    assert !sh.core.cursor_dirty
+
+    // End drag and hover selectable_text -> ShellCore claims engine_cursor_owned and requests .Text.
+    w.input_with(mut dummy, ui.Input.Up { x: rsel.x + 30.0, y: rsel.y + 8.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+    w.input_with(mut dummy, ui.Input.Move { x: rsel.x + 30.0, y: rsel.y + 8.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+    let _ = w.step_with(dummy, mut sh, text, draw_splitter_and_sel)
+    assert w.pointer_cursor() == ui.PointerCursor.Text
+    assert sh.core.engine_cursor_owned
+    assert sh.core.desired_cursor == ui.PointerCursor.Text
+    assert sh.core.cursor_dirty
+
+    // Leave selectable_text -> ShellCore releases engine_cursor_owned and resets desired_cursor to .Default.
+    w.input_with(mut dummy, ui.Input.Move { x: rsplit.x + 10.0, y: rsplit.y + 10.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+    let _ = w.step_with(dummy, mut sh, text, draw_splitter_and_sel)
+    assert w.pointer_cursor() == ui.PointerCursor.Default
+    assert !sh.core.engine_cursor_owned
+    assert sh.core.desired_cursor == ui.PointerCursor.Default
+
+    // Live headless Window.set_cursor + engine_cursor_owned + eph.drag integration check.
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(320.0, 80.0, "sel-cursor-drag", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if win.is_open() {
+            let lw = ui.Scene.open<Msg>(32, 320.0, 80.0)
+            lw.prefer(.Instant)
+            let k0 = lw.step_host_with(dummy, mut win, draw_splitter_and_sel)
+            let _ = win.flush(lw.slab.v.decl.bytes.view_of(), k0, false)
+            let r_sp = node_rect(lw, ui.key("root").child("split"))
+            let r_sl = node_rect(lw, ui.key("root").child("sel"))
+            assert win.set_cursor(ui.PointerCursor.ResizeEW)
+            assert win.cursor == ui.PointerCursor.ResizeEW && !win.core.engine_cursor_owned
+            lw.input_with(mut dummy, ui.Input.Down { x: r_sp.x + 10.0, y: r_sp.y + 10.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+            lw.input_with(mut dummy, ui.Input.Move { x: r_sl.x + 24.0, y: r_sl.y + 8.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+            let k1 = lw.step_host_with(dummy, mut win, draw_splitter_and_sel)
+            let _ = win.flush(lw.slab.v.decl.bytes.view_of(), k1, false)
+            assert win.cursor == ui.PointerCursor.ResizeEW && !win.core.engine_cursor_owned
+            lw.input_with(mut dummy, ui.Input.Up { x: r_sl.x + 24.0, y: r_sl.y + 8.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+            lw.input_with(mut dummy, ui.Input.Move { x: r_sl.x + 24.0, y: r_sl.y + 8.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+            let k2 = lw.step_host_with(dummy, mut win, draw_splitter_and_sel)
+            let _ = win.flush(lw.slab.v.decl.bytes.view_of(), k2, false)
+            assert win.cursor == ui.PointerCursor.Text && win.core.engine_cursor_owned && !win.core.cursor_dirty
+            lw.input_with(mut dummy, ui.Input.Move { x: r_sp.x + 10.0, y: r_sp.y + 10.0 }, draw_splitter_and_sel) { _, move _, move c => c }
+            let k3 = lw.step_host_with(dummy, mut win, draw_splitter_and_sel)
+            let _ = win.flush(lw.slab.v.decl.bytes.view_of(), k3, false)
+            assert win.cursor == ui.PointerCursor.Default && !win.core.engine_cursor_owned && !win.core.cursor_dirty
+        }
+        win.close()
+    }
+}
+
+test "selectable_text Scene.trim preserves zero-alloc first selection across 100-line, 128-line, and 75-CJK scenes and Routing.confirm clears submitted buffers" {
+    let text = ui.OutlineText {}
+
+    // 1. 100-line scene: trim -> warm Cmd+A selection allocates 0 bytes.
+    let s100 = ""
+    for i in 0..100u64 {
+        if i > 0u64 { s100.push("\n") }
+        s100.push("line")
+    }
+    let w100 = ui.Scene.open<Msg>(16, 200.0, 2000.0)
+    w100.prefer(.Instant)
+    let sh100 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w100.step_with(s100, mut sh100, text, draw_single_sel)
+    // Routing.confirm must have cleared `submitted` selectable buffers!
+    assert w100.routing.submitted.selectables.len() == 0u64
+    assert w100.routing.submitted.select_lines.len() == 0u64
+    assert w100.routing.submitted.select_stops.len() == 0u64
+    w100.trim()
+    let r100 = node_rect(w100, ui.key("root").child("big"))
+    warm_select_all_zero_alloc(mut w100, mut s100, mut sh100, r100)
+    assert field_mark_quads(sh100.core.fb).len() == 100u64
+
+    // 2. 128-line scene (power-of-two boundary where est_lines = 129 > 128): trim -> warm Cmd+A allocates 0 bytes!
+    let s128 = ""
+    for i in 0..128u64 {
+        if i > 0u64 { s128.push("\n") }
+        s128.push("row")
+    }
+    let w128 = ui.Scene.open<Msg>(16, 200.0, 2400.0)
+    w128.prefer(.Instant)
+    let sh128 = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w128.step_with(s128, mut sh128, text, draw_single_sel)
+    w128.trim()
+    let r128 = node_rect(w128, ui.key("root").child("big"))
+    warm_select_all_zero_alloc(mut w128, mut s128, mut sh128, r128)
+    assert field_mark_quads(sh128.core.fb).len() == 128u64
+
+    // 3. 75-CJK-char scene (225 UTF-8 bytes vs 76 cluster stops): trim -> warm Cmd+A allocates 0 bytes!
+    let s_cjk = ""
+    for _i in 0..75u64 { s_cjk.push("漢") }
+    let wc = ui.Scene.open<Msg>(16, 1200.0, 80.0)
+    wc.prefer(.Instant)
+    let shc = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = wc.step_with(s_cjk, mut shc, text, draw_single_sel)
+    wc.trim()
+    let rc = node_rect(wc, ui.key("root").child("big"))
+    warm_select_all_zero_alloc(mut wc, mut s_cjk, mut shc, rc)
+    assert field_mark_quads(shc.core.fb).len() == 1u64
+
+    // 4. Staged text change immediately invalidates Scene.text_selection() (matching Scene.selected_text()).
+    let app = SelApp { first: "Original text", second: "Other", wrapped: "Wrap" }
+    let ws = ui.Scene.open<Msg>(32, 320.0, 200.0)
+    ws.prefer(.Instant)
+    let shs = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = ws.step_with(app, mut shs, text, sel_app_draw)
+    let r1 = node_rect(ws, id_of("first"))
+    ws.input_with(mut app, ui.Input.Down { x: r1.x + 0.5, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    ws.input_with(mut app, ui.Input.Move { x: r1.x + 56.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    ws.input_with(mut app, ui.Input.Up { x: r1.x + 56.0, y: r1.y + 8.0 }, sel_app_draw, sel_app_on)
+    assert ws.text_selection() is .Some(_) && ws.selected_text() == .Some("Original")
+    // Dispatch mutation -> stages new draft with different text BEFORE step_with runs!
+    ui.dispatch_with(mut ws, mut app, Msg.BtnClick, sel_app_draw) { mut s, move _, move c =>
+        s.first = "Changed text"
+        c
+    }
+    assert ws.staged
+    assert ws.selected_text() is .None
+    assert ws.text_selection() is .None
+}
+
+test "selectable_text keyboard navigation across culled offscreen lines in 400-line scroller never jumps to document start or end" {
+    // Each row is exactly 21 bytes ("row content line text") + 1 byte "\n" = 22 bytes/row.
+    let doc400 = ""
+    for i in 0..400u64 {
+        if i > 0u64 { doc400.push("\n") }
+        doc400.push("row content line text")
+    }
+    let w = ui.Scene.open<Msg>(32, 320.0, 320.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(doc400, mut sh, text, draw_scrolled_400)
+
+    let id_doc = ui.key("root").child("sc").child("doc")
+    let rd = node_rect(w, id_doc)
+
+    // 1. Shift+Down on the last visible line (row 19, y = 19 * 16 + 8 = 312) moves 1 line to row 20, NOT text_len!
+    w.input_with(mut doc400, ui.Input.Down { x: rd.x + 14.0, y: rd.y + 19.0 * 16.0 + 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    w.input_with(mut doc400, ui.Input.Up { x: rd.x + 14.0, y: rd.y + 19.0 * 16.0 + 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    let s_before_down = w.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert s_before_down.focus == 19u32 * 22u32 + 2u32
+    w.input_with(mut doc400, shift_key(ui.KeyIn.Down), draw_scrolled_400) { _, move _, move c => c }
+    let s_after_down = w.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert s_after_down.focus == 20u32 * 22u32 + 2u32
+
+    // 2. Click caret on line 1 (row 1, byte 24), scroll down 1600 pt (~row 100), then Cmd+Shift+Right ends at line 1 end (byte 43), NOT row 100!
+    w.input_with(mut doc400, ui.Input.Down { x: rd.x + 14.0, y: rd.y + 16.0 + 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    w.input_with(mut doc400, ui.Input.Up { x: rd.x + 14.0, y: rd.y + 16.0 + 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    let s_line1 = w.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert s_line1.focus == 22u32 + 2u32
+    w.input_with(mut doc400, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 1600.0 }, draw_scrolled_400) { _, move _, move c => c }
+    let _ = w.step_with(doc400, mut sh, text, draw_scrolled_400)
+    w.input_with(mut doc400, cmd_shift_key(ui.KeyIn.Right), draw_scrolled_400) { _, move _, move c => c }
+    let s_line1_end = w.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert s_line1_end.focus == 22u32 + 21u32
+
+    // 3. Still scrolled to row 100: click first visible line (y = 8.0 in viewport -> row 100), Shift+Up moves 1 line to row 99, NOT byte 0!
+    w.input_with(mut doc400, ui.Input.Down { x: 14.0, y: 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    w.input_with(mut doc400, ui.Input.Up { x: 14.0, y: 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    let s_row100 = w.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert s_row100.focus == 100u32 * 22u32 + 2u32
+    w.input_with(mut doc400, shift_key(ui.KeyIn.Up), draw_scrolled_400) { _, move _, move c => c }
+    let s_row99 = w.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+    assert s_row99.focus == 99u32 * 22u32 + 2u32
+}
+
+test "selectable_text HostTextOps.cache_token distinguishes handle 0 vs 1 and fontset_rev without bit-0 collision" {
+    provide { ui.WindowHost } {
+        let t0 = provide { ui.engine.LiveHostText(ui.engine.HostText { handle: 0u64, fallback_adv: 7.8, fontset_rev: 0u64 }) } {
+            ui.engine.text_cache_token()
+        }
+        let t1 = provide { ui.engine.LiveHostText(ui.engine.HostText { handle: 1u64, fallback_adv: 7.8, fontset_rev: 0u64 }) } {
+            ui.engine.text_cache_token()
+        }
+        let t2 = provide { ui.engine.LiveHostText(ui.engine.HostText { handle: 2u64, fallback_adv: 7.8, fontset_rev: 0u64 }) } {
+            ui.engine.text_cache_token()
+        }
+        let t3 = provide { ui.engine.LiveHostText(ui.engine.HostText { handle: 3u64, fallback_adv: 7.8, fontset_rev: 0u64 }) } {
+            ui.engine.text_cache_token()
+        }
+        let t_rev = provide { ui.engine.LiveHostText(ui.engine.HostText { handle: 0u64, fallback_adv: 7.8, fontset_rev: 1u64 }) } {
+            ui.engine.text_cache_token()
+        }
+        let t_adv = provide { ui.engine.LiveHostText(ui.engine.HostText { handle: 0u64, fallback_adv: 9.0, fontset_rev: 0u64 }) } {
+            ui.engine.text_cache_token()
+        }
+        assert t0 != 0u64 && t1 != 0u64 && t2 != 0u64 && t3 != 0u64 && t_rev != 0u64 && t_adv != 0u64
+        assert t0 != t1
+        assert t2 != t3
+        assert t0 != t_rev
+        assert t0 != t_adv
+
+        // End-to-end cache invalidation when fontset_rev changes on the same scene/window.
+        let txt = "Hello world"
+        let w = ui.Scene.open<Msg>(16, 200.0, 60.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_host_with(txt, mut sh, draw_single_sel)
+        let tok_a = w.slab.shown.select_cache_token
+        sh.fontset_rev = sh.fontset_rev + 1u64
+        w.pending = ui.engine.FrameKind.Paint
+        let _ = w.step_host_with(txt, mut sh, draw_single_sel)
+        let tok_b = w.slab.shown.select_cache_token
+        assert tok_a != 0u64 && tok_b != 0u64 && tok_a != tok_b
+    }
+}
+
+test "selectable_text partial trim_sidecars and Shown.clear invalidate prev.select_cache safely" {
+    provide { ui.WindowHost } {
+        let big = ""
+        for i in 0..100u64 {
+            if i > 0u64 { big.push("\n") }
+            big.push("row content")
+        }
+        let w = ui.Scene.open<Msg>(16, 200.0, 2000.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        // Step twice so BOTH `shown` and `prev` hold populated `select_cache` & 100-line tables.
+        let _ = w.step_host_with(big, mut sh, draw_single_sel)
+        w.pending = ui.engine.FrameKind.Paint
+        let _ = w.step_host_with(big, mut sh, draw_single_sel)
+        assert w.slab.prev.select_cache.len() == 1u64
+        assert w.slab.prev.select_cache_token != 0u64
+
+        // Shrink text from 100 lines to 2 lines (node count stays 1, so `sel_caps.nodes` does NOT shrink,
+        // while `sel_caps.lines` and `sel_caps.stops` DO shrink during `Scene.trim()`!).
+        let small = "a\nb"
+        w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        let _ = w.step_host_with(small, mut sh, draw_single_sel)
+        assert w.slab.prev.select_cache.len() == 1u64
+        w.trim()
+        assert w.slab.prev.select_cache.len() == 0u64
+        assert w.slab.prev.select_cache_token == 0u64
+
+        // Next frame repaints cleanly without reading stale cache entries.
+        w.pending = ui.engine.FrameKind.Paint
+        let _ = w.step_host_with(small, mut sh, draw_single_sel)
+        assert w.slab.shown.select_lines.len() == 2u64
+
+        // Direct `Shown.clear` must reset `select_cache`, scratch buffers, and `select_cache_token`.
+        assert w.slab.shown.select_cache.len() > 0u64
+        assert w.slab.shown.select_cache_token != 0u64
+        ui.engine.Shown.clear(mut w.slab.shown)
+        assert w.slab.shown.select_cache.len() == 0u64
+        assert w.slab.shown.select_stop_bytes.len() == 0u64
+        assert w.slab.shown.select_stop_xs.len() == 0u64
+        assert w.slab.shown.select_cache_token == 0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_select_all_host_zero_alloc(
+    mut w: ui.Scene<Msg>,
+    mut doc: str,
+    mut win: ui.Window,
+    r: ui.Rect,
+) needs { ui.WindowHost } {
+    w.input_with(mut doc, ui.Input.Down { x: r.x + 4.0, y: r.y + 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    w.input_with(mut doc, ui.Input.Up { x: r.x + 4.0, y: r.y + 8.0 }, draw_scrolled_400) { _, move _, move c => c }
+    w.input_with(mut doc, cmd_key('a'), draw_scrolled_400) { _, move _, move c => c }
+    let _ = w.step_host_with(doc, mut win, draw_scrolled_400)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_scroll_step_host_zero_alloc(
+    mut w: ui.Scene<Msg>,
+    mut doc: str,
+    mut win: ui.Window,
+    dy: f32,
+) needs { ui.WindowHost } {
+    w.input_with(mut doc, ui.Input.Wheel { x: 40.0, y: 40.0, dy }, draw_scrolled_400) { _, move _, move c => c }
+    let _ = w.step_host_with(doc, mut win, draw_scrolled_400)
+}
+
+test "selectable_text culled RTL Arabic vertical moves mirror direction and CoreText 130-line/4200-line bounds stay zero-alloc" {
+    // 1. 200 identical RTL Arabic rows (51 bytes + "\n" = 52 bytes/row) in a 320 pt scroller.
+    let row_rtl = "مرحبا بالعالم مرحبا بالعالم"
+    let row_len = std.bytes.of_str(row_rtl).len().to_u32()
+    let row_stride = row_len + 1u32
+    assert row_len == 51u32
+    let doc_rtl = ""
+    for i in 0..200u64 {
+        if i > 0u64 { doc_rtl.push("\n") }
+        doc_rtl.push(row_rtl)
+    }
+
+    // Unconditional headless verification of fractional scroll-reuse zero-drift (`ny = tr.y + li * h`).
+    provide { ui.WindowHost } {
+        let drift_w = ui.Scene.open<Msg>(32, 400.0, 320.0)
+        drift_w.prefer(.Instant)
+        let drift_sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = drift_w.step_host_with(doc_rtl, mut drift_sh, draw_scrolled_400)
+        assert drift_w.slab.shown.select_lines.len() == 200u64
+        for _step in 0..20u64 {
+            drift_w.input_with(mut doc_rtl, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 0.3 }, draw_scrolled_400) { _, move _, move c => c }
+            let _ = drift_w.step_host_with(doc_rtl, mut drift_sh, draw_scrolled_400)
+        }
+        let ln_a = drift_w.slab.shown.select_lines[0u64]
+        let ln_b = drift_w.slab.shown.select_lines[100u64]
+        assert ((ln_b.y - ln_a.y) - 100.0 * ln_a.h).abs() < 0.001
+
+        let win = ui.Window.open(400.0, 320.0, "sel-rtl-bounds", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if win.is_open() {
+            let rw = ui.Scene.open<Msg>(32, 400.0, 320.0)
+            rw.prefer(.Instant)
+            let _ = rw.step_host_with(doc_rtl, mut win, draw_scrolled_400)
+            assert rw.slab.shown.select_lines.len() == 200u64
+            // Find the last visible measured row (largest index with `stop_count > 0`).
+            let last_vis: u64 = 0u64
+            for k in 0u64..rw.slab.shown.select_lines.len() {
+                if rw.slab.shown.select_lines[k].stop_count > 0u32 { last_vis = k }
+            }
+            assert last_vis > 0u64 && last_vis + 1u64 < 200u64
+            let ln_bot = rw.slab.shown.select_lines[last_vis]
+            // Case 1: Click visual right edge (`ln_bot.x + ln_bot.w`) -> logical col 0 (`byte_lo`),
+            // then Shift+Down -> moves 1 row to `byte_lo` of `last_vis + 1` (52 bytes, NOT 103 bytes / 2 rows!).
+            rw.input_with(mut doc_rtl, ui.Input.Down { x: ln_bot.x + ln_bot.w, y: ln_bot.y + ln_bot.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            rw.input_with(mut doc_rtl, ui.Input.Up { x: ln_bot.x + ln_bot.w, y: ln_bot.y + ln_bot.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            let sp0 = rw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+            assert sp0.focus == last_vis.to_u32() * row_stride
+            rw.input_with(mut doc_rtl, shift_key(ui.KeyIn.Down), draw_scrolled_400) { _, move _, move c => c }
+            let sp1 = rw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+            assert sp1.focus == (last_vis + 1u64).to_u32() * row_stride
+            assert sp1.hi - sp1.lo == row_stride
+
+            // Case 2: Place caret at col 0 of row 0, scroll row 0 just above the viewport so row 0 is
+            // culled (`stop_count == 0`) while row 1 is visible (`stop_count > 0`), then Shift+Down ->
+            // lands at col 0 of row 1 (`row_stride`), NOT col 51 (line end)!
+            let ln0 = rw.slab.shown.select_lines[0u64]
+            rw.input_with(mut doc_rtl, ui.Input.Down { x: ln0.x + ln0.w, y: ln0.y + ln0.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            rw.input_with(mut doc_rtl, ui.Input.Up { x: ln0.x + ln0.w, y: ln0.y + ln0.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            let sp_top = rw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+            assert sp_top.focus == 0u32
+            rw.input_with(mut doc_rtl, ui.Input.Wheel { x: 40.0, y: 40.0, dy: ln0.h + 1.0 }, draw_scrolled_400) { _, move _, move c => c }
+            let _ = rw.step_host_with(doc_rtl, mut win, draw_scrolled_400)
+            assert rw.slab.shown.select_lines[0u64].stop_count == 0u32
+            assert rw.slab.shown.select_lines[1u64].stop_count > 0u32
+            rw.input_with(mut doc_rtl, shift_key(ui.KeyIn.Down), draw_scrolled_400) { _, move _, move c => c }
+            let sp_row1 = rw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
+            assert sp_row1.focus == row_stride
+
+            // 2. Live CoreText 130-line doc (where 130 * 15.31 pt / 16 pt < 128!):
+            //    after warm-up and Scene.trim(), Cmd+A and scroll MUST allocate 0 bytes!
+            let doc130 = ""
+            for i in 0..130u64 {
+                if i > 0u64 { doc130.push("\n") }
+                doc130.push("row")
+            }
+            let w130 = ui.Scene.open<Msg>(16, 400.0, 320.0)
+            w130.prefer(.Instant)
+            let _ = w130.step_host_with(doc130, mut win, draw_scrolled_400)
+            // Warm a11y double buffer once, then trim() and verify zero-alloc scroll + Cmd+A!
+            w130.input_with(mut doc130, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 16.0 }, draw_scrolled_400) { _, move _, move c => c }
+            let _ = w130.step_host_with(doc130, mut win, draw_scrolled_400)
+            assert w130.slab.shown.select_lines.len() == 130u64
+            w130.trim()
+            warm_scroll_step_host_zero_alloc(mut w130, mut doc130, mut win, 32.0)
+            let r130 = node_rect(w130, ui.key("root").child("sc"))
+            warm_select_all_host_zero_alloc(mut w130, mut doc130, mut win, r130)
+
+            // 3. Live CoreText 4200-line doc (where 4200 * 15.31 pt / 16 pt < 4096!):
+            //    after warm-up and Scene.trim(), scrolling MUST allocate 0 bytes!
+            let doc4200 = ""
+            for i in 0..4200u64 {
+                if i > 0u64 { doc4200.push("\n") }
+                doc4200.push("row item")
+            }
+            let w4200 = ui.Scene.open<Msg>(16, 400.0, 320.0)
+            w4200.prefer(.Instant)
+            let _ = w4200.step_host_with(doc4200, mut win, draw_scrolled_400)
+            w4200.input_with(mut doc4200, ui.Input.Wheel { x: 40.0, y: 40.0, dy: 16.0 }, draw_scrolled_400) { _, move _, move c => c }
+            let _ = w4200.step_host_with(doc4200, mut win, draw_scrolled_400)
+            assert w4200.slab.shown.select_lines.len() == 4200u64
+            w4200.trim()
+            warm_scroll_step_host_zero_alloc(mut w4200, mut doc4200, mut win, 16000.0)
+            assert w4200.slab.shown.select_lines.len() == 4200u64
+        }
+        win.close()
+    }
+}
+
+test "selectable_text honors host click count and resets on right/inactive clicks" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let app = SelApp { first: "alpha beta gamma", second: "other", wrapped: "w" }
+    let w = ui.Scene.open<Msg>(16, 400.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, sel_app_draw)
+    let r = node_rect(w, ui.key("root").child("first"))
+    let x = r.x + 14.0
+    let y = r.y + r.h * 0.5
+    let hx = (x * 16.0).to_i32()
+    let hy = (y * 16.0).to_i32()
+
+    // 1. Slow double-click (600 ms > 400 ms fallback) with AppKit click_count = 2 selects word.
+    let m1 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+    let m2 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 2u8)
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: m1, t_ns: 100_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 120_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    assert (w.selected_text() ?? "") == ""
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: m2, t_ns: 700_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 720_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    assert (w.selected_text() ?? "") == "alpha"
+
+    // 2. Left, right, left within 400 ms with host click_count = 1 must NOT trigger double-click.
+    let mr = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 1u8)
+    let mr_up = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 0u8)
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: m1, t_ns: 2_000_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 2_010_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    assert (w.selected_text() ?? "") == ""
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: mr, t_ns: 2_100_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: mr_up, t_ns: 2_110_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: m1, t_ns: 2_200_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 2_210_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    assert (w.selected_text() ?? "") == ""
+
+    // 3. Swallowed inactive first-click resets timer-based double-click tracking too.
+    w.set_first_click(ui.FirstClick.Activates)
+    let minact = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, true, 0u8)
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: 0u32, t_ns: 4_000_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 4_010_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: minact, t_ns: 4_100_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 4_110_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: hx, b: hy, mods: 0u32, t_ns: 4_200_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    let _ = ui.engine.dispatch_host_event_with(
+        ui.engine.HostEvent { kind: ui.engine.EV_UP, a: hx, b: hy, mods: 0u32, t_ns: 4_210_000_000u64 },
+        mut w, mut app, sel_app_draw, sel_app_on,
+    )
+    assert (w.selected_text() ?? "") == ""
+}

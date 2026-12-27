@@ -3,7 +3,7 @@
 namespace ui.engine
 
 @derive(Eq, Copy)
-pub enum Action { Scope, Press, Field, Scroll, Shortcut }
+pub enum Action { Scope, Press, Field, Scroll, Shortcut, Selectable }
 
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -14,6 +14,7 @@ pub fn Action.to_u32(a: Action) -> u32 {
         .Field => 2u32
         .Scroll => 3u32
         .Shortcut => 4u32
+        .Selectable => 5u32
     }
 }
 
@@ -36,6 +37,7 @@ priv const MOUNT_BLOCKED: u8 = 4u8
 priv const MOUNT_KEPT: u8 = 8u8
 priv const MOUNT_DRAGGABLE: u8 = 16u8
 priv const MOUNT_INPUT_HANDLER: u8 = 32u8
+priv const MOUNT_SELECTABLE: u8 = 64u8
 
 /// Cold per-node mount state allocated only for nodes with non-default fields
 /// (an editor link, a kept parent, or a live mounted owner/target).
@@ -130,6 +132,8 @@ fn role_tag(d: Decl, i: u64) -> Action {
         if is_draggable_node(d, i) { .Press } else { .Field }
     } else if is_draggable_node(d, i) || is_input_handler_node(d, i) {
         .Press
+    } else if is_selectable_text_node(d, i) {
+        .Selectable
     } else {
         .Scope
     }
@@ -257,6 +261,7 @@ fn mark_paths(mut m: Membership, d: Decl, fields: [FieldBinding]) {
         if (mk.flags & ui.DISABLED) != 0 { m.flags[at] |= MOUNT_DISABLED }
         if mk.draggable { m.flags[at] |= MOUNT_WANTED | MOUNT_DRAGGABLE }
         if mk.input_handler { m.flags[at] |= MOUNT_WANTED | MOUNT_INPUT_HANDLER }
+        if mk.selectable_text { m.flags[at] |= MOUNT_WANTED | MOUNT_SELECTABLE }
     }
     for offset in 0..d.len() {
         let i = d.len() - offset - 1
@@ -581,12 +586,13 @@ pub fn node_occluded_by(d: Decl, s: Shown, i: u64, backdrops: [u32]) -> bool {
     false
 }
 
-/// Clears focus, caret, selection, and focus owner on `eph`.
+/// Clears focus, caret, selection, selectable-text selection, and focus owner on `eph`.
 @budget(max_heap_allocs: 0)
 fn clear_focus_state(mut eph: Ephemera) {
     let _ = eph.focus_to(ui.Id.none())
     eph.caret = .None
     eph.selection = .None
+    eph.text_sel = .None
     eph.focus_owner = .None
 }
 
@@ -639,6 +645,14 @@ pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
     }
     if !w.eph.hover.is_none() && w.control(w.eph.hover) is .None {
         if w.eph.hover_to(ui.Id.none()) { changed = true }
+    }
+    if w.eph.text_sel is .Some(ts) {
+        let sel_live = w.authority.right(ts.id.bits)
+        let ok = sel_live is .Some(r) && r.enabled && r.target.action == ui.engine.Action.Selectable.to_u32()
+        if !ok {
+            w.eph.text_sel = .None
+            changed = true
+        }
     }
     let id = w.eph.focus
     if id.is_none() { return changed }

@@ -24,6 +24,22 @@ priv const SURFACE_FLOOR: u64 = 8u64
 priv const FADE_TEXT_FLOOR: u64 = 64u64
 priv const FADE_ICON_FLOOR: u64 = 32u64
 priv const FADE_BYTE_FLOOR: u64 = 1024u64
+pub const SELECT_BG_FLOOR: u64 = 8u64
+pub const SELECT_NODE_FLOOR: u64 = 8u64
+pub const SELECT_LINE_FLOOR: u64 = 32u64
+pub const SELECT_STOP_FLOOR: u64 = 128u64
+
+/// Tracked reserved capacities for lazily-grown `View.selectable_text` buffers (`40` bytes).
+/// Starts at zero so scenes without selectable text allocate nothing; grows symmetrically across
+/// both rotating `Shown` buffers and all `Routing` `FrameData` buffers so warm frames stay at 0 allocs.
+@derive(Eq, Show, Copy)
+pub struct SelectableCaps {
+    bgs: u64 = 0u64
+    nodes: u64 = 0u64
+    lines: u64 = 0u64
+    stops: u64 = 0u64
+    paints: u64 = 0u64
+}
 
 /// Tracked reserved capacities for lazily-grown `Decl` and rotating `Shown` sidecar buffers.
 /// Because `std.Vec` exposes no `capacity()`, `Scene` maintains these explicit bounds so warm
@@ -150,6 +166,10 @@ fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
             l.ellipsis_bytes.push(0x80u8)
             l.ellipsis_bytes.push(0xA6u8)
         }
+    }
+    if cap > 0u64 && l.space_bytes.len() == 0u64 {
+        grow_vec(mut l.space_bytes, 1u64)
+        l.space_bytes.push(32u8)
     }
     let old_limit = l.memo.limit
     let limit = std.num.min<u64>(cap, 1024u64)
@@ -600,10 +620,14 @@ fn trim_sidecars(
     mut v_decl: ui.engine.Decl,
     mut d_decl: ui.engine.Decl,
     staged: bool,
+    laid: ui.engine.Laid,
+    fields_len: u64,
     mut shown: ui.engine.Shown,
     mut prev: ui.engine.Shown,
+    mut routing: ui.engine.Routing,
     ghost_cap: u64,
     mut caps: ui.engine.SidecarCaps,
+    mut sel_caps: ui.engine.SelectableCaps,
 ) {
     if !staged {
         d_decl.strokes.clear()
@@ -613,6 +637,7 @@ fn trim_sidecars(
         d_decl.tris.clear()
         d_decl.paints.clear()
         d_decl.paint_texts.clear()
+        d_decl.select_bgs.clear()
     }
     let d_strokes = if staged {
         std.num.max<u64>(d_decl.strokes.len(), std.num.max<u64>(d_decl.canvas_clip.len(), d_decl.drift.len()))
@@ -786,6 +811,130 @@ fn trim_sidecars(
         reset_vec(mut prev.ghost_payload, target_gp)
         prev.ghost_payload_cap = target_gp
     }
+
+    // Trim lazy `View.selectable_text` buffers back to active headroom (0 when no selectable_text
+    // is declared), aligned with `selectable_capacity_bounds` so `Scene.trim()` never shrinks
+    // below what the next warm `ensure_selectable_capacity` demands.
+    let has_sel = v_decl.has_selectable || (staged && d_decl.has_selectable)
+    if !routing.pointer_frozen {
+        routing.pointer_frame.selectables.clear()
+        routing.pointer_frame.select_lines.clear()
+        routing.pointer_frame.select_stops.clear()
+    }
+    let (v_bgs, v_nodes, v_lines, v_stops, v_paints) = selectable_capacity_bounds(v_decl, laid, fields_len)
+    let (d_bgs_b, d_nodes_b, d_lines_b, d_stops_b, d_paints_b) = if staged {
+        selectable_capacity_bounds(d_decl, laid, fields_len)
+    } else {
+        (0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let d_bgs = if staged { d_decl.select_bgs.len() } else { 0u64 }
+    let need_bgs = std.num.max<u64>(std.num.max<u64>(v_decl.select_bgs.len(), d_bgs), std.num.max<u64>(v_bgs, d_bgs_b))
+    let target_bgs = if need_bgs == 0u64 { 0u64 } else { next_pow2_from(SELECT_BG_FLOOR, need_bgs) }
+    if sel_caps.bgs > target_bgs {
+        shrink_copy_vec(mut v_decl.select_bgs, target_bgs)
+        if staged { shrink_copy_vec(mut d_decl.select_bgs, target_bgs) } else { reset_vec(mut d_decl.select_bgs, target_bgs) }
+        sel_caps.bgs = target_bgs
+    }
+    let pf_sn = if routing.pointer_frozen { routing.pointer_frame.selectables.len() } else { 0u64 }
+    let live_sn = std.num.max<u64>(
+        std.num.max<u64>(shown.select_nodes.len(), routing.displayed.selectables.len()),
+        std.num.max<u64>(routing.submitted.selectables.len(), pf_sn),
+    )
+    let need_sn = if has_sel {
+        std.num.max<u64>(std.num.max<u64>(v_nodes, d_nodes_b), live_sn)
+    } else {
+        live_sn
+    }
+    let target_sn = if !has_sel && need_sn == 0u64 { 0u64 } else { next_pow2_from(SELECT_NODE_FLOOR, std.num.max<u64>(1u64, need_sn)) }
+    if sel_caps.nodes > target_sn {
+        shrink_copy_vec(mut shown.select_nodes, target_sn)
+        reset_vec(mut prev.select_nodes, target_sn)
+        shrink_copy_vec(mut shown.select_cache, target_sn)
+        reset_vec(mut prev.select_cache, target_sn)
+        prev.select_cache_token = 0u64
+        shrink_copy_vec(mut routing.displayed.selectables, target_sn)
+        shrink_copy_vec(mut routing.submitted.selectables, target_sn)
+        reset_vec(mut routing.staged.selectables, target_sn)
+        if routing.pointer_frozen {
+            shrink_copy_vec(mut routing.pointer_frame.selectables, target_sn)
+        } else {
+            reset_vec(mut routing.pointer_frame.selectables, target_sn)
+        }
+        sel_caps.nodes = target_sn
+    }
+    let pf_sl = if routing.pointer_frozen { routing.pointer_frame.select_lines.len() } else { 0u64 }
+    let live_sl = std.num.max<u64>(
+        std.num.max<u64>(shown.select_lines.len(), routing.displayed.select_lines.len()),
+        std.num.max<u64>(routing.submitted.select_lines.len(), pf_sl),
+    )
+    let need_sl = if has_sel {
+        std.num.max<u64>(std.num.max<u64>(v_lines, d_lines_b), live_sl)
+    } else {
+        live_sl
+    }
+    let target_sl = if !has_sel && need_sl == 0u64 { 0u64 } else { next_pow2_from(SELECT_LINE_FLOOR, std.num.max<u64>(1u64, need_sl)) }
+    if sel_caps.lines > target_sl {
+        shrink_copy_vec(mut shown.select_lines, target_sl)
+        reset_vec(mut prev.select_lines, target_sl)
+        reset_vec(mut shown.select_wrap_scratch, target_sl)
+        reset_vec(mut prev.select_wrap_scratch, target_sl)
+        prev.select_cache.clear()
+        prev.select_cache_token = 0u64
+        shrink_copy_vec(mut routing.displayed.select_lines, target_sl)
+        shrink_copy_vec(mut routing.submitted.select_lines, target_sl)
+        reset_vec(mut routing.staged.select_lines, target_sl)
+        if routing.pointer_frozen {
+            shrink_copy_vec(mut routing.pointer_frame.select_lines, target_sl)
+        } else {
+            reset_vec(mut routing.pointer_frame.select_lines, target_sl)
+        }
+        sel_caps.lines = target_sl
+    }
+    let pf_ss = if routing.pointer_frozen { routing.pointer_frame.select_stops.len() } else { 0u64 }
+    let live_ss = std.num.max<u64>(
+        std.num.max<u64>(shown.select_stops.len(), routing.displayed.select_stops.len()),
+        std.num.max<u64>(routing.submitted.select_stops.len(), pf_ss),
+    )
+    let need_ss = if has_sel {
+        std.num.max<u64>(std.num.max<u64>(v_stops, d_stops_b), live_ss)
+    } else {
+        live_ss
+    }
+    let target_ss = if !has_sel && need_ss == 0u64 { 0u64 } else { next_pow2_from(SELECT_STOP_FLOOR, std.num.max<u64>(1u64, need_ss)) }
+    if sel_caps.stops > target_ss {
+        shrink_copy_vec(mut shown.select_stops, target_ss)
+        reset_vec(mut prev.select_stops, target_ss)
+        reset_vec(mut shown.select_stop_bytes, target_ss)
+        reset_vec(mut prev.select_stop_bytes, target_ss)
+        reset_vec(mut shown.select_stop_xs, target_ss)
+        reset_vec(mut prev.select_stop_xs, target_ss)
+        prev.select_cache.clear()
+        prev.select_cache_token = 0u64
+        shrink_copy_vec(mut routing.displayed.select_stops, target_ss)
+        shrink_copy_vec(mut routing.submitted.select_stops, target_ss)
+        reset_vec(mut routing.staged.select_stops, target_ss)
+        if routing.pointer_frozen {
+            shrink_copy_vec(mut routing.pointer_frame.select_stops, target_ss)
+        } else {
+            reset_vec(mut routing.pointer_frame.select_stops, target_ss)
+        }
+        sel_caps.stops = target_ss
+    }
+    let base_fp = reserve_floor(ghost_cap, 16u64, ghost_cap * 2u64)
+    let need_sp = std.num.max<u64>(
+        std.num.max<u64>(shown.field_paints.len(), need_sl),
+        std.num.max<u64>(v_paints, d_paints_b),
+    )
+    let target_sp = if !has_sel {
+        std.num.max<u64>(base_fp, shown.field_paints.len())
+    } else {
+        std.num.max<u64>(base_fp, next_pow2_from(SELECT_LINE_FLOOR, std.num.max<u64>(1u64, need_sp)))
+    }
+    if sel_caps.paints > target_sp || (!has_sel && sel_caps.paints > 0u64) {
+        shrink_copy_vec(mut shown.field_paints, target_sp)
+        reset_vec(mut prev.field_paints, target_sp)
+        sel_caps.paints = if has_sel { target_sp } else { 0u64 }
+    }
 }
 
 priv fn reserve_sem_tree(mut t: ui.engine.SemTree, cap: u64) {
@@ -879,14 +1028,23 @@ pub fn Scene.trim<Msg>(mut w: ui.Scene<Msg>) {
     ui.engine.trim_tracks(mut w.motion, ghost_cap == 0u64)
     w.slab.v.trim_memo(false)
     w.draft.trim_memo(w.staged)
+    let fields_len = if w.staged {
+        std.num.max<u64>(w.slab.v.fields.len(), w.draft.fields.len())
+    } else {
+        w.slab.v.fields.len()
+    }
     ui.engine.trim_sidecars(
         mut w.slab.v.decl,
         mut w.draft.decl,
         w.staged,
+        w.slab.laid,
+        fields_len,
         mut w.slab.shown,
         mut w.slab.prev,
+        mut w.routing,
         ghost_cap,
         mut w.sidecars,
+        mut w.select_caps,
     )
     ui.engine.trim_cut_scratch(mut w.slab.laid, w.slab.v.decl, w.draft.decl, w.staged, ghost_cap)
     w.note_trim()

@@ -232,6 +232,12 @@ pub struct ShellCore {
     text_context_dirty: bool = false
     /// Focused field `id` last successfully pushed to `WindowHost.set_text_context` (`0` when cleared/unsynced).
     last_synced_text_ctx_id: u64 = 0u64
+    /// Desired pointer cursor shape staged from `Shown.cursor` on engine-owned transitions.
+    desired_cursor: ui.PointerCursor = ui.PointerCursor.Default
+    cursor_dirty: bool = false
+    /// True while the engine itself set `.Text` for a hovered/dragged `selectable_text` node,
+    /// so leaving it restores `.Default` without clobbering an app-set cursor (e.g. a splitter).
+    engine_cursor_owned: bool = false
     a11y_updates: u64
     last_kind: ui.engine.FrameKind
     /// Flags passed to the most recent `WindowHost.present_frame` submission.
@@ -362,6 +368,17 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
             if tc_len > 0u64 { c.text_context_bytes.push_bytes(next_tc_bytes) }
         }
         c.text_context_dirty = true
+    }
+    if shown.cursor == ui.PointerCursor.Text {
+        if !c.engine_cursor_owned || c.desired_cursor != ui.PointerCursor.Text {
+            c.engine_cursor_owned = true
+            c.desired_cursor = ui.PointerCursor.Text
+            c.cursor_dirty = true
+        }
+    } else if c.engine_cursor_owned {
+        c.engine_cursor_owned = false
+        c.desired_cursor = ui.PointerCursor.Default
+        c.cursor_dirty = true
     }
     c.fb.ensure_for(decl, shown)
     ui.engine.encode_gpu(decl, shown, c.theme, mut c.fb)

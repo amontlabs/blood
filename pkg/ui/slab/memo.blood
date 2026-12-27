@@ -49,6 +49,7 @@ struct MemoStart {
     lists: u64 = 0
     shares: u64 = 0
     marks: u64 = 0
+    select_bgs: u64 = 0
     slides: u64 = 0
     live_boxes: u64 = 0
     paints: u64 = 0
@@ -146,7 +147,7 @@ fn memo_start<Msg>(v: ui.View<Msg>, start_ord: u32) -> MemoStart {
         slides: v.decl.slides.len(), live_boxes: v.decl.live_boxes.len()
         paints: v.decl.paints.len()
         paint_texts: v.decl.paint_texts.len()
-        marks: v.decl.marks.len(), images: v.decl.images.len(), icons: v.decl.icons.len()
+        marks: v.decl.marks.len(), select_bgs: v.decl.select_bgs.len(), images: v.decl.images.len(), icons: v.decl.icons.len()
         surfaces: v.decl.surfaces.len(), tris: v.decl.tris.len()
         keys: v.decl.keys.len(), sprung: v.decl.sprung.len()
         fields: v.fields.len(), canvases: v.decl.canvases.len()
@@ -479,6 +480,7 @@ priv fn has_extras(src: Decl, a: MemoStart) -> bool {
         || src.paints.len() > a.paints
         || src.paint_texts.len() > a.paint_texts
         || src.marks.len() > a.marks
+        || src.select_bgs.len() > a.select_bgs
         || src.shares.len() > a.shares
         || src.images.len() > a.images
         || src.icons.len() > a.icons
@@ -520,9 +522,10 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
     reserve_tail(src.marks.len(), a.marks, mut dst.marks)
     for i in a.marks..src.marks.len() {
         let m = src.marks[i]
-        if m.draggable || m.input_handler { dst.has_routes = true }
+        if m.draggable || m.input_handler || m.selectable_text { dst.has_routes = true }
         if m.first_click != 0u8 { dst.has_first_click = true }
-        let value_at = if m.is_switch || m.is_dialog || m.decorative || m.draggable || m.input_handler || m.first_click != 0u8
+        if m.selectable_text { dst.has_selectable = true }
+        let value_at = if m.is_switch || m.is_dialog || m.decorative || m.draggable || m.input_handler || m.first_click != 0u8 || m.selectable_text
             || (m.value_len == 0u32 && (m.a11y_id_len > 0u16 || m.a11y_label_len > 0u32 || m.value_at.to_u64() < a.bytes)) {
             0u32
         } else {
@@ -531,6 +534,11 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
         let a11y_id_at = if m.a11y_id_len == 0u16 { 0u32 } else { shifted_index(m.a11y_id_at, a.bytes, bytes) }
         let a11y_label_at = if m.a11y_label_len == 0u32 { 0u32 } else { shifted_index(m.a11y_label_at, a.bytes, bytes) }
         dst.marks.push(Mark { node: shifted_index(m.node, a.nodes, base), value_at, a11y_id_at, a11y_label_at, ..m })
+    }
+    reserve_tail(src.select_bgs.len(), a.select_bgs, mut dst.select_bgs)
+    for i in a.select_bgs..src.select_bgs.len() {
+        let sb = src.select_bgs[i]
+        dst.select_bgs.push(SelectableBgAt { node: shifted_index(sb.node, a.nodes, base), ..sb })
     }
     reserve_tail(src.shares.len(), a.shares, mut dst.shares)
     for i in a.shares..src.shares.len() {
@@ -616,6 +624,7 @@ fn memo_closed<Msg>(v: ui.View<Msg>, a: MemoStart) -> bool {
     if v.decl.paints.len() > a.paints && v.decl.paints[a.paints].node.to_u64() < a.nodes { return false }
     if v.decl.paint_texts.len() > a.paint_texts && v.decl.paint_texts[a.paint_texts].node.to_u64() < a.nodes { return false }
     if v.decl.marks.len() > a.marks && v.decl.marks[a.marks].node.to_u64() < a.nodes { return false }
+    if v.decl.select_bgs.len() > a.select_bgs && v.decl.select_bgs[a.select_bgs].node.to_u64() < a.nodes { return false }
     if v.decl.shares.len() > a.shares && v.decl.shares[a.shares].node.to_u64() < a.nodes { return false }
     if v.decl.sprung.len() > a.sprung && v.decl.sprung[a.sprung].to_u64() < a.nodes { return false }
     if v.decl.surfaces.len() > a.surfaces && v.decl.surfaces[a.surfaces].node.to_u64() < a.nodes { return false }

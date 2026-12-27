@@ -1328,8 +1328,9 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.a11y_id_len != 0u16 { 128u64 } else { 0u64 })
             | (if mark.a11y_label_len != 0u32 { 256u64 } else { 0u64 })
             | (if sem_extra != 0u64 { 512u64 } else { 0u64 })
+            | (if mark.selectable_text { 1024u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
-        h = (h ^ ((mark.flags.to_u64() << 10u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        h = (h ^ ((mark.flags.to_u64() << 11u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
         if sem_extra != 0u64 {
             h = (h ^ sem_extra).wrapping_mul(std.hash.FNV_PRIME)
         }

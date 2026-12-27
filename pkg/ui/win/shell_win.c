@@ -446,12 +446,20 @@ static bool push_core_locked(WinShell *s, HostEvent ev) {
             prev->t_ns = ev.t_ns;
             return true;
         }
+        if (ev.kind == UI_INBOX_EV_SCROLL && ui_inbox_coalesce_scroll_terminal(prev, ev)) {
+            return true;
+        }
     }
     uint32_t next = (s->tail + 1u) % INBOX_CAP;
     if (next == s->head) {
         if (ev.kind == EV_QUIT) return false;
-        if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->head, &s->tail)) return false;
+        bool evicted = false;
+        if (ui_inbox_is_never_drop(ev.kind)) {
+            evicted = ui_inbox_evict_one(s->inbox, INBOX_CAP, s->head, &s->tail);
+        } else if (ui_inbox_is_scroll_terminal(ev)) {
+            evicted = ui_inbox_evict_one_up_to(s->inbox, INBOX_CAP, s->head, &s->tail, UI_INBOX_PRIO_SCROLL_BEGAN);
+        }
+        if (!evicted) return false;
         next = (s->tail + 1u) % INBOX_CAP;
     }
     s->inbox[s->tail] = ev;

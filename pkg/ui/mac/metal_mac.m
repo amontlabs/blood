@@ -36,9 +36,9 @@
 #include "../ui_clips.h"
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
+#import <CommonCrypto/CommonDigest.h>
 #include "shaders_msl.h"
 #if TARGET_OS_OSX
-#import <CommonCrypto/CommonDigest.h>
 #include "shaders_metallib.inc"
 #endif
 
@@ -323,6 +323,13 @@ typedef struct UiMetalPipelines {
 typedef struct {
     id<MTLRenderPipelineState> state[UI_MAX_MATERIALS];
     bool any;
+    // Single-entry library cache (guarded by pso_mu) so registering multiple fragment
+    // entrypoints from one shared .metallib or MSL source builds the MTLLibrary once.
+    id<MTLLibrary> cached_lib;
+    unsigned char cached_hash[CC_SHA256_DIGEST_LENGTH];
+    size_t cached_len;
+    bool cached_is_metallib;
+    bool cached_valid;
 } UiMaterialPipelines;
 
 // One slot per in-flight submission. Only the slot whose permit the UI thread
@@ -445,6 +452,7 @@ struct UiMetal {
     bool                       test_glyph_budget_force;
     uint64_t                   test_drop_retry_base_ns;
     uint64_t                   test_frame_wait_ns;
+    uint64_t                   mat_lib_loads;
 #endif
     id<MTLTexture>             icon_atlas_tex;
     id<MTLTexture>             icon_atlas_prev; // Pending 1024->2048 copy source until frame commit.
@@ -2292,6 +2300,24 @@ bool ui_metal_test_atlas_state(UiMetal *m, uint32_t *out_usage, uint32_t *out_st
         *out_nonzero = nz;
     }
     return true;
+}
+uint64_t ui_metal_test_mat_lib_loads(UiMetal *m) {
+    if (!m) return 0uLL;
+    if (!m->pso_mu_init) return m->mat_lib_loads;
+    pthread_mutex_lock(&m->pso_mu);
+    uint64_t loads = m->mat_lib_loads;
+    pthread_mutex_unlock(&m->pso_mu);
+    return loads;
+}
+bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len) {
+#if TARGET_OS_OSX
+    if (out_data) *out_data = ui_metallib;
+    if (out_len) *out_len = sizeof(ui_metallib);
+    return true;
+#else
+    (void)out_data; (void)out_len;
+    return false;
+#endif
 }
 bool ui_metal_test_cached_frame_probe(UiMetal *m, double *out_trunc_w) {
     if (!m || !out_trunc_w) return false;
@@ -5003,6 +5029,96 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
     }
 }
 
+static void clear_material_slot(UiMetal *m, uint32_t slot) {
+    pthread_mutex_lock(&m->pso_mu);
+    m->materials.state[slot - 1u] = nil;
+    bool any = false;
+    for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) {
+        if (m->materials.state[i]) { any = true; break; }
+    }
+    m->materials.any = any;
+    if (!any) {
+        m->materials.cached_lib = nil;
+        m->materials.cached_len = 0u;
+        m->materials.cached_valid = false;
+    }
+    atomic_store(&m->offscreen_fresh, false);
+    pthread_mutex_unlock(&m->pso_mu);
+}
+
+static id<MTLLibrary> material_cache_lookup(
+    UiMetal *m, const unsigned char digest[CC_SHA256_DIGEST_LENGTH], size_t len, bool is_metallib
+) {
+    id<MTLLibrary> hit = nil;
+    pthread_mutex_lock(&m->pso_mu);
+    if (m->materials.cached_valid &&
+        m->materials.cached_is_metallib == is_metallib &&
+        m->materials.cached_len == len &&
+        memcmp(m->materials.cached_hash, digest, CC_SHA256_DIGEST_LENGTH) == 0) {
+        hit = m->materials.cached_lib;
+    }
+    pthread_mutex_unlock(&m->pso_mu);
+    return hit;
+}
+
+static void material_cache_store(
+    UiMetal *m, id<MTLLibrary> lib, const unsigned char digest[CC_SHA256_DIGEST_LENGTH], size_t len, bool is_metallib
+) {
+    pthread_mutex_lock(&m->pso_mu);
+    m->materials.cached_lib = lib;
+    memcpy(m->materials.cached_hash, digest, CC_SHA256_DIGEST_LENGTH);
+    m->materials.cached_len = len;
+    m->materials.cached_is_metallib = is_metallib;
+    m->materials.cached_valid = (lib != nil);
+#ifdef UI_METAL_TEST
+    if (lib != nil) m->mat_lib_loads++;
+#endif
+    pthread_mutex_unlock(&m->pso_mu);
+}
+
+static bool bind_material_library(
+    UiMetal *m, uint32_t slot, id<MTLLibrary> lib, NSString *entry, char *err_buf, size_t err_cap
+) {
+    id<MTLFunction> frag = [lib newFunctionWithName:entry];
+    if (!frag) {
+        copy_shader_diag("material fragment entrypoint not found", err_buf, err_cap);
+        return false;
+    }
+    id<MTLFunction> vert = [lib newFunctionWithName:@"quad_vs"];
+    if (!vert) {
+        pthread_mutex_lock(&m->pso_mu);
+        id<MTLLibrary> base_lib = m->pipelines.library;
+        pthread_mutex_unlock(&m->pso_mu);
+        if (base_lib) vert = [base_lib newFunctionWithName:@"quad_vs"];
+    }
+    if (!vert) {
+        copy_shader_diag("missing quad_vs vertex entrypoint for material", err_buf, err_cap);
+        return false;
+    }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = vert;
+    pd.fragmentFunction = frag;
+    MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
+    color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    color.blendingEnabled = YES;
+    color.sourceRGBBlendFactor = MTLBlendFactorOne;
+    color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+    color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso) {
+        copy_shader_diag(err.localizedDescription.UTF8String, err_buf, err_cap);
+        return false;
+    }
+    pthread_mutex_lock(&m->pso_mu);
+    m->materials.state[slot - 1u] = pso;
+    m->materials.any = true;
+    atomic_store(&m->offscreen_fresh, false);
+    pthread_mutex_unlock(&m->pso_mu);
+    return true;
+}
+
 bool ui_metal_register_material(
     UiMetal *m, uint32_t slot,
     const char *msl_src, size_t msl_len,
@@ -5015,15 +5131,7 @@ bool ui_metal_register_material(
         return false;
     }
     if (!msl_src || msl_len == 0) {
-        pthread_mutex_lock(&m->pso_mu);
-        m->materials.state[slot - 1u] = nil;
-        bool any = false;
-        for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) {
-            if (m->materials.state[i]) { any = true; break; }
-        }
-        m->materials.any = any;
-        atomic_store(&m->offscreen_fresh, false);
-        pthread_mutex_unlock(&m->pso_mu);
+        clear_material_slot(m, slot);
         return true;
     }
     if (msl_len > (8u << 20)) {
@@ -5040,64 +5148,81 @@ bool ui_metal_register_material(
             copy_shader_diag("invalid UTF-8 material function name", err_buf, err_cap);
             return false;
         }
-        bool standalone = memmem(msl_src, msl_len, "struct QuadInst", 15) != NULL;
-        id<MTLLibrary> lib = nil;
-        if (standalone) {
-            lib = source_library(m->device, msl_src, msl_len, err_buf, err_cap);
-        } else {
-            size_t base_len = sizeof(ui_shaders_msl) - 1;
-            size_t total = base_len + 1 + msl_len;
-            char *joined = malloc(total);
-            if (!joined) {
-                copy_shader_diag("out of memory compiling material shader", err_buf, err_cap);
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(msl_src, (CC_LONG)msl_len, digest);
+        id<MTLLibrary> lib = material_cache_lookup(m, digest, msl_len, false);
+        if (!lib) {
+            bool standalone = memmem(msl_src, msl_len, "struct QuadInst", 15) != NULL;
+            if (standalone) {
+                lib = source_library(m->device, msl_src, msl_len, err_buf, err_cap);
+            } else {
+                size_t base_len = sizeof(ui_shaders_msl) - 1;
+                size_t total = base_len + 1 + msl_len;
+                char *joined = malloc(total);
+                if (!joined) {
+                    copy_shader_diag("out of memory compiling material shader", err_buf, err_cap);
+                    return false;
+                }
+                memcpy(joined, ui_shaders_msl, base_len);
+                joined[base_len] = '\n';
+                memcpy(joined + base_len + 1, msl_src, msl_len);
+                lib = source_library(m->device, joined, total, err_buf, err_cap);
+                free(joined);
+            }
+            if (!lib) return false;
+            material_cache_store(m, lib, digest, msl_len, false);
+        }
+        return bind_material_library(m, slot, lib, entry, err_buf, err_cap);
+    }
+}
+
+bool ui_metal_register_material_metallib(
+    UiMetal *m, uint32_t slot,
+    const uint8_t *data, size_t len,
+    const char *fn_name, size_t fn_len,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!m || !m->device || !m->pso_mu_init || slot == 0u || slot > UI_MAX_MATERIALS) {
+        copy_shader_diag("invalid material slot or renderer unavailable", err_buf, err_cap);
+        return false;
+    }
+    if (!data || len == 0) {
+        clear_material_slot(m, slot);
+        return true;
+    }
+    if (len > (16u << 20)) {
+        copy_shader_diag("material metallib exceeds 16 MiB limit", err_buf, err_cap);
+        return false;
+    }
+    if (!fn_name || fn_len == 0 || fn_len > 1024u) {
+        copy_shader_diag("invalid material fragment function name", err_buf, err_cap);
+        return false;
+    }
+    @autoreleasepool {
+        NSString *entry = [[NSString alloc] initWithBytes:fn_name length:fn_len encoding:NSUTF8StringEncoding];
+        if (!entry) {
+            copy_shader_diag("invalid UTF-8 material function name", err_buf, err_cap);
+            return false;
+        }
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data, (CC_LONG)len, digest);
+        id<MTLLibrary> lib = material_cache_lookup(m, digest, len, true);
+        if (!lib) {
+            dispatch_data_t dd = dispatch_data_create(data, len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            if (!dd) {
+                copy_shader_diag("out of memory loading material metallib", err_buf, err_cap);
                 return false;
             }
-            memcpy(joined, ui_shaders_msl, base_len);
-            joined[base_len] = '\n';
-            memcpy(joined + base_len + 1, msl_src, msl_len);
-            lib = source_library(m->device, joined, total, err_buf, err_cap);
-            free(joined);
+            NSError *err = nil;
+            lib = [m->device newLibraryWithData:dd error:&err];
+            if (!lib) {
+                copy_shader_diag(err ? err.localizedDescription.UTF8String : "invalid material metallib", err_buf, err_cap);
+                return false;
+            }
+            material_cache_store(m, lib, digest, len, true);
         }
-        if (!lib) return false;
-
-        id<MTLFunction> frag = [lib newFunctionWithName:entry];
-        if (!frag) {
-            copy_shader_diag("material fragment entrypoint not found", err_buf, err_cap);
-            return false;
-        }
-        id<MTLFunction> vert = [lib newFunctionWithName:@"quad_vs"];
-        if (!vert) {
-            pthread_mutex_lock(&m->pso_mu);
-            id<MTLLibrary> base_lib = m->pipelines.library;
-            pthread_mutex_unlock(&m->pso_mu);
-            if (base_lib) vert = [base_lib newFunctionWithName:@"quad_vs"];
-        }
-        if (!vert) {
-            copy_shader_diag("missing quad_vs vertex entrypoint for material", err_buf, err_cap);
-            return false;
-        }
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = vert;
-        pd.fragmentFunction = frag;
-        MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
-        color.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
-        color.blendingEnabled = YES;
-        color.sourceRGBBlendFactor = MTLBlendFactorOne;
-        color.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
-        color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
-        NSError *err = nil;
-        id<MTLRenderPipelineState> pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!pso) {
-            copy_shader_diag(err.localizedDescription.UTF8String, err_buf, err_cap);
-            return false;
-        }
-        pthread_mutex_lock(&m->pso_mu);
-        m->materials.state[slot - 1u] = pso;
-        m->materials.any = true;
-        atomic_store(&m->offscreen_fresh, false);
-        pthread_mutex_unlock(&m->pso_mu);
-        return true;
+        return bind_material_library(m, slot, lib, entry, err_buf, err_cap);
     }
 }
 
@@ -7050,6 +7175,9 @@ void ui_metal_destroy(UiMetal *m) {
     m->pipelines = (UiMetalPipelines){0};
     for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) m->materials.state[i] = nil;
     m->materials.any = false;
+    m->materials.cached_lib = nil;
+    m->materials.cached_len = 0u;
+    m->materials.cached_valid = false;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;

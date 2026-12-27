@@ -49,6 +49,7 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 #define UI_QUAD_MATERIAL_BASE 64u
 #define UI_MAX_MATERIALS      8u
 uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);
+uint32_t blood_mac_register_material_metallib(uint64_t host, uint32_t slot, const uint8_t *data, size_t len, const char *frag_name, size_t frag_len);
 
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
 typedef struct UiMacA11y UiMacA11y;
@@ -119,6 +120,7 @@ void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx)
 void     ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx);
 void     ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
+bool     ui_metal_register_material_metallib(UiMetal *m, uint32_t slot, const uint8_t *data, size_t len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint64_t len);
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);

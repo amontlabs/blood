@@ -296,6 +296,11 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
         ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/docs/out.pdf"))
         ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/docs/second.pdf"))
 
+        let default_open = ui.desktop.OpenFileOptions {}
+        let default_save = ui.desktop.SaveFileOptions {}
+        assert default_open.parent == 0u64
+        assert default_save.parent == 0u64
+
         let req_open = ui.desktop.OpenFileOptions {
             title: .Some("Pick files"),
             prompt: .Some("Choose"),
@@ -304,6 +309,7 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
             can_choose_directories: false,
             allows_multiple: true,
             allowed_extensions: ["txt", "md"],
+            parent: 42u64,
         }
         assert ui.desktop.open_files(req_open.clone())? == .Some(["/docs/a.txt", "/docs/b.txt"])
         assert ui.desktop.open_files(ui.desktop.OpenFileOptions {})? == .Some(["/docs/c.txt"])
@@ -313,6 +319,7 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
             title: .Some("Export"),
             default_name: .Some("report.pdf"),
             allowed_extensions: ["pdf"],
+            parent: 99u64,
         }
         assert ui.desktop.save_file(req_save.clone())? == .Some("/docs/out.pdf")
         assert ui.desktop.save_file(ui.desktop.SaveFileOptions {})? == .Some("/docs/second.pdf")
@@ -320,10 +327,14 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
 
         let opens = ui.desktop.MemoryDesktopCtrl.open_calls()
         assert opens.len() == 4u64
+        assert opens[0u64].parent == 0u64
         assert opens[1u64] == req_open
+        assert opens[1u64].parent == 42u64
         let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
         assert saves.len() == 4u64
+        assert saves[0u64].parent == 0u64
         assert saves[1u64] == req_save
+        assert saves[1u64].parent == 99u64
 
         // Dock badge set, empty-clears, explicit clear.
         assert ui.desktop.MemoryDesktopCtrl.current_badge() is .None
@@ -906,17 +917,19 @@ test "Host.Live enforces headless macOS guards without UI or clipboard access" {
             let ext: str = bad_exts[i]
             let bs: [u8] = ext
             if !ext.is_empty() && std.bytes.find_byte_opt(bs, '\n') is .None {
-                assert ui.desktop.DesktopSys.open_files("", "", "", ext, 1u32, mut tok, mut n) == -3i32
+                assert ui.desktop.DesktopSys.open_files("", "", "", ext, 1u32, 0u64, mut tok, mut n) == -3i32
             }
         }
-        assert ui.desktop.DesktopSys.open_files("", "", "", "\n", 1u32, mut tok, mut n) == -3i32
-        assert ui.desktop.DesktopSys.open_files("", "", "", "\npng", 1u32, mut tok, mut n) == -3i32
-        assert ui.desktop.DesktopSys.open_files("", "", "", "png\n", 1u32, mut tok, mut n) == -3i32
-        assert ui.desktop.DesktopSys.open_files("", "", "", "png\n\ntxt", 1u32, mut tok, mut n) == -3i32
+        assert ui.desktop.DesktopSys.open_files("", "", "", "\n", 1u32, 0u64, mut tok, mut n) == -3i32
+        assert ui.desktop.DesktopSys.open_files("", "", "", "\npng", 1u32, 0u64, mut tok, mut n) == -3i32
+        assert ui.desktop.DesktopSys.open_files("", "", "", "png\n", 1u32, 0u64, mut tok, mut n) == -3i32
+        assert ui.desktop.DesktopSys.open_files("", "", "", "png\n\ntxt", 1u32, 0u64, mut tok, mut n) == -3i32
         let good_exts = shared_valid_exts()
         for i in 0..good_exts.len() {
-            assert ui.desktop.DesktopSys.open_files("", "", "", good_exts[i], 1u32, mut tok, mut n) == -5i32
+            assert ui.desktop.DesktopSys.open_files("", "", "", good_exts[i], 1u32, 0u64, mut tok, mut n) == -5i32
         }
+        assert ui.desktop.DesktopSys.open_files("", "", "", "png", 1u32, 42u64, mut tok, mut n) == -5i32
+        assert ui.desktop.DesktopSys.save_file("", "", "", "", "txt", 42u64, mut tok, mut n) == -5i32
 
         assert ui.desktop.DesktopSys.clipboard_write_files(empty_png) == -3i32
         assert ui.desktop.DesktopSys.clipboard_write_png(empty_png) == -3i32
@@ -974,9 +987,324 @@ test "macOS bridge enforces ARC and passes fake notification center denial/resto
         ])?
         assert built.status is std.sys.Exit.Code { code: 0 }
 
+        let stub = run_cmd([
+            "xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-fsyntax-only", "-Ipkg/ui/desktop", "pkg/ui/desktop/desktop_stub.c",
+        ])?
+        assert stub.status is std.sys.Exit.Code { code: 0 }
+
         let ran = run_cmd([bin])?
         assert ran.status is std.sys.Exit.Code { code: 0 }
         assert ran.stdout.contains("desktop_mac_tests=ok")
+    }
+}
+
+test "macOS weak blood_mac_nswindow links cleanly across object/archive orders under -O3 -dead_strip without live Finder panels" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_desktop_mac_sheet_link")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mpath: str = td.join("desktop_sheet_link.m")?
+        let m_src: str = """
+            #import <AppKit/AppKit.h>
+            #import <CoreFoundation/CoreFoundation.h>
+            #import <Foundation/Foundation.h>
+            #include <stdatomic.h>
+            #include <stdbool.h>
+            #include <stdint.h>
+            #include <stdio.h>
+            #include <string.h>
+            #include "desktop_abi.h"
+            #include "desktop_mac_test_hooks.h"
+            #include "pkg/ui/ui_host_abi.h"
+
+            #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\\n", (msg)); return 1; } } while (0)
+
+            /* Real NSPanel subclass attached via real `[sheetWindow beginSheet:self completionHandler:]`
+             * so real AppKit sheet attachment, filtered NSModalPanelRunLoopMode pump,
+             * NSWindowWillCloseNotification, NSWindowDidEndSheetNotification, and libdispatch
+             * main-queue draining run without launching OpenAndSavePanelService XPC. */
+            @interface FakeSheetPanel : NSPanel
+            @property (nonatomic, assign) BOOL canChooseFiles;
+            @property (nonatomic, assign) BOOL canChooseDirectories;
+            @property (nonatomic, assign) BOOL allowsMultipleSelection;
+            @property (nonatomic, assign) BOOL resolvesAliases;
+            @property (nonatomic, assign) BOOL canCreateDirectories;
+            @property (nonatomic, copy) NSString *prompt;
+            @property (nonatomic, strong) NSURL *directoryURL;
+            @property (nonatomic, copy) NSString *nameFieldStringValue;
+            @property (nonatomic, copy) NSArray *allowedContentTypes;
+            @property (nonatomic, strong) NSArray<NSURL *> *URLs;
+            @property (nonatomic, strong) NSURL *URL;
+            @property (nonatomic, assign) NSModalResponse nextResponse;
+            @property (nonatomic, assign) BOOL asyncComplete;
+            @property (nonatomic, assign) BOOL closeParentOnSheet;
+            @property (nonatomic, assign) int runModalCalls;
+            @property (nonatomic, assign) int beginSheetCalls;
+            @property (nonatomic, assign) int cancelCalls;
+            @property (nonatomic, assign) int orderOutCalls;
+            @property (nonatomic, assign) BOOL sawRealSheetAttached;
+            @property (nonatomic, weak) NSWindow *lastSheetParent;
+            - (NSModalResponse)runModal;
+            - (void)beginSheetModalForWindow:(NSWindow *)sheetWindow completionHandler:(void (^)(NSModalResponse))handler;
+            - (void)cancel:(id)sender;
+            @end
+
+            @implementation FakeSheetPanel
+            - (instancetype)init {
+                self = [super initWithContentRect:NSMakeRect(-10000, -10000, 120, 80)
+                                        styleMask:NSWindowStyleMaskTitled
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+                if (self != nil) {
+                    self.alphaValue = 0.0;
+                    self.preventsApplicationTerminationWhenModal = YES;
+                    _nextResponse = NSModalResponseCancel;
+                }
+                return self;
+            }
+
+            - (NSModalResponse)runModal {
+                self.runModalCalls += 1;
+                return self.nextResponse;
+            }
+
+            - (void)beginSheetModalForWindow:(NSWindow *)sheetWindow completionHandler:(void (^)(NSModalResponse))handler {
+                self.beginSheetCalls += 1;
+                self.lastSheetParent = sheetWindow;
+                [sheetWindow beginSheet:self completionHandler:handler];
+                self.sawRealSheetAttached = (sheetWindow.attachedSheet == self && self.isSheet && self.sheetParent == sheetWindow);
+                if (self.closeParentOnSheet) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [sheetWindow close];
+                    });
+                } else if (self.asyncComplete) {
+                    NSModalResponse code = self.nextResponse;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [sheetWindow endSheet:self returnCode:code];
+                    });
+                } else {
+                    [sheetWindow endSheet:self returnCode:self.nextResponse];
+                }
+            }
+
+            - (void)cancel:(__unused id)sender {
+                self.cancelCalls += 1;
+            }
+
+            - (void)orderOut:(id)sender {
+                self.orderOutCalls += 1;
+                [super orderOut:sender];
+            }
+            @end
+
+            static NSString *copy_and_free_utf8(uint64_t tok, uint64_t len) {
+                NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)len];
+                uint64_t got = blood_ui_desktop_result_copy(tok, (uint8_t *)buf.mutableBytes, len);
+                blood_ui_desktop_result_free(tok);
+                if (got != len) return nil;
+                return [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
+            }
+
+            int main(void) {
+                @autoreleasepool {
+                    /* Intentionally leave g_test_window_resolver == nil and sheet pump hooks == nil,
+                     * and NEVER reference blood_mac_nswindow directly from main(), so resolution relies
+                     * strictly on shell_mac.m overriding desktop_mac.m's weak symbol under -O3 -dead_strip. */
+                    blood_ui_desktop_test_reset();
+
+                    /* Set Accessory activation policy before blood_ui_open so the headless test never
+                     * activates or flashes a Dock icon. */
+                    [NSApplication sharedApplication];
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+                    __block FakeSheetPanel *nextOpen = nil;
+                    __block FakeSheetPanel *nextSave = nil;
+                    blood_ui_desktop_test_set_open_panel_factory(^id { return nextOpen; });
+                    blood_ui_desktop_test_set_save_panel_factory(^id { return nextSave; });
+
+                    const char *title = "sheet-link-probe";
+                    uint64_t host = blood_ui_open(320u, 220u, (const uint8_t *)title, strlen(title),
+                        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+                    CHECK(host != 0u, "blood_ui_open standard window");
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+                    NSWindow *win = nil;
+                    for (NSWindow *cand in [NSApp windows]) {
+                        if ([cand.title isEqualToString:@"sheet-link-probe"]) {
+                            win = cand;
+                            break;
+                        }
+                    }
+                    CHECK(win != nil && !win.isVisible, "located real hidden Blood NSWindow via NSApp.windows");
+
+                    uint64_t tok = 0u, len = 0u;
+
+                    // 1. Hidden real Blood window falls back to runModal.
+                    nextOpen = [[FakeSheetPanel alloc] init];
+                    nextOpen.nextResponse = NSModalResponseCancel;
+                    int32_t rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                        BLOOD_DESKTOP_OPEN_FILES, host, &tok, &len);
+                    CHECK(rc == BLOOD_DESKTOP_CANCELLED && tok == 0u && len == 0u, "hidden open cancelled");
+                    CHECK(nextOpen.runModalCalls == 1 && nextOpen.beginSheetCalls == 0, "hidden window fell back to runModal");
+
+                    // 2. Make real Blood window visible transparently (alpha 0, no screen flash).
+                    win.alphaValue = 0.0;
+                    [win orderFrontRegardless];
+                    CHECK(win.isVisible, "Blood NSWindow is visible");
+
+                    // 3. Visible Blood window attaches async open panel as a real AppKit sheet via strong blood_mac_nswindow.
+                    nextOpen = [[FakeSheetPanel alloc] init];
+                    nextOpen.asyncComplete = YES;
+                    nextOpen.nextResponse = NSModalResponseOK;
+                    nextOpen.URLs = @[[NSURL fileURLWithPath:@"/tmp/real_link_open.txt"]];
+                    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                        BLOOD_DESKTOP_OPEN_FILES, host, &tok, &len);
+                    CHECK(rc == BLOOD_DESKTOP_OK && tok != 0u && len > 0u, "visible open sheet OK");
+                    CHECK(nextOpen.beginSheetCalls == 1 && nextOpen.runModalCalls == 0 && nextOpen.sawRealSheetAttached,
+                          "visible open attached as real AppKit sheet");
+                    CHECK(nextOpen.preventsApplicationTerminationWhenModal == NO && nextOpen.cancelCalls == 0,
+                          "open sheet cleared preventsApplicationTerminationWhenModal without redundant cancel");
+                    CHECK(nextOpen.lastSheetParent == win && win.attachedSheet == nil && nextOpen.orderOutCalls >= 1,
+                          "desktop_mac.m resolved real shell_mac.m NSWindow, detached sheet, and ordered out");
+                    CHECK([copy_and_free_utf8(tok, len) isEqualToString:@"/tmp/real_link_open.txt"], "open sheet path");
+
+                    // 4. Off-main-thread async save sheet completes via dispatch_async(main_queue) on real NSRunLoop + filtered pump.
+                    nextSave = [[FakeSheetPanel alloc] init];
+                    nextSave.asyncComplete = YES;
+                    nextSave.nextResponse = NSModalResponseOK;
+                    nextSave.URL = [NSURL fileURLWithPath:@"/tmp/real_link_bg_save.md"];
+                    __block _Atomic bool bgDone = false;
+                    __block int32_t bgRc = BLOOD_DESKTOP_ERR_FAILED;
+                    __block uint64_t bgTok = 0u, bgLen = 0u;
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                        bgRc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                            host, &bgTok, &bgLen);
+                        atomic_store_explicit(&bgDone, true, memory_order_release);
+                    });
+                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+                    while (!atomic_load_explicit(&bgDone, memory_order_acquire)) {
+                        CHECK([deadline timeIntervalSinceNow] > 0.0, "off-main real NSRunLoop save sheet timed out");
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+                    }
+                    CHECK(bgRc == BLOOD_DESKTOP_OK && bgTok != 0u && bgLen > 0u, "off-main save sheet OK");
+                    CHECK(nextSave.beginSheetCalls == 1 && nextSave.sawRealSheetAttached && nextSave.lastSheetParent == win,
+                          "off-main save attached as real AppKit sheet to real NSWindow");
+                    CHECK(nextSave.preventsApplicationTerminationWhenModal == NO && win.attachedSheet == nil,
+                          "off-main save cleared preventsApplicationTerminationWhenModal and detached");
+                    CHECK([copy_and_free_utf8(bgTok, bgLen) isEqualToString:@"/tmp/real_link_bg_save.md"], "off-main save path");
+
+                    // 5. parent == 0 falls back to runModal.
+                    nextOpen = [[FakeSheetPanel alloc] init];
+                    nextOpen.nextResponse = NSModalResponseCancel;
+                    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                        BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len);
+                    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextOpen.runModalCalls == 1 && nextOpen.beginSheetCalls == 0,
+                          "parent==0 fell back to runModal");
+
+                    // 6. Real NSWindow closing mid-sheet fires real NSWindowWillCloseNotification and cancels cleanly.
+                    nextSave = [[FakeSheetPanel alloc] init];
+                    nextSave.closeParentOnSheet = YES;
+                    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                        host, &tok, &len);
+                    CHECK(rc == BLOOD_DESKTOP_CANCELLED && tok == 0u && len == 0u, "parent close cancelled real sheet");
+                    CHECK(nextSave.beginSheetCalls == 1 && nextSave.sawRealSheetAttached &&
+                          nextSave.lastSheetParent == win && nextSave.cancelCalls == 1 && !win.isVisible && win.attachedSheet == nil,
+                          "parent close observed on real NSWindow, cancelled panel, and detached sheet");
+
+                    // 7. Headless Blood window handle resolves to NULL and falls back cleanly.
+                    uint64_t headless = blood_ui_open(128u, 128u, (const uint8_t *)title, strlen(title),
+                        UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+                    CHECK(headless != 0u, "headless blood_ui_open");
+                    nextSave = [[FakeSheetPanel alloc] init];
+                    nextSave.nextResponse = NSModalResponseCancel;
+                    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                        headless, &tok, &len);
+                    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+                          "headless handle fell back to runModal");
+
+                    // 8. Closed/stale Blood handle resolves to NULL (ABA-safe) and falls back cleanly.
+                    blood_ui_close(host);
+                    nextOpen = [[FakeSheetPanel alloc] init];
+                    nextOpen.nextResponse = NSModalResponseCancel;
+                    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                        BLOOD_DESKTOP_OPEN_FILES, host, &tok, &len);
+                    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextOpen.runModalCalls == 1 && nextOpen.beginSheetCalls == 0,
+                          "closed stale handle fell back to runModal");
+
+                    blood_ui_close(headless);
+                    blood_ui_desktop_test_reset();
+                }
+                printf("desktop_sheet_link=ok\\n");
+                return 0;
+            }
+            """
+        std.sys.write_text(mpath, m_src)?
+
+        let main_o: str = td.join("main.o")?
+        let desktop_o: str = td.join("desktop_mac.o")?
+        let shell_o: str = td.join("shell_mac.o")?
+        let metal_o: str = td.join("metal_mac.o")?
+        let a11y_o: str = td.join("a11y_mac.o")?
+        let lib_desktop: str = td.join("libdesktop.a")?
+        let lib_ui: str = td.join("libui.a")?
+
+        for pair in [
+            (mpath, main_o.clone(), true),
+            ("pkg/ui/desktop/mac/desktop_mac.m", desktop_o.clone(), true),
+            ("pkg/ui/mac/shell_mac.m", shell_o.clone(), false),
+            ("pkg/ui/mac/metal_mac.m", metal_o.clone(), false),
+            ("pkg/ui/mac/a11y_mac.m", a11y_o.clone(), false),
+        ] {
+            let argv: Vec<str> = [
+                "xcrun", "clang", "-O3", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/desktop", "-Ipkg/ui/desktop/mac",
+            ]
+            if pair.2 {
+                argv.push("-DBLOOD_UI_DESKTOP_TESTING")
+            }
+            argv.push("-c")
+            argv.push(pair.0.clone())
+            argv.push("-o")
+            argv.push(pair.1.clone())
+            let compiled = run_cmd(argv)?
+            assert compiled.status is std.sys.Exit.Code { code: 0 }
+        }
+
+        let ar1 = run_cmd(["xcrun", "libtool", "-static", "-o", lib_desktop.clone(), desktop_o.clone()])?
+        assert ar1.status is std.sys.Exit.Code { code: 0 }
+        let ar2 = run_cmd(["xcrun", "libtool", "-static", "-o", lib_ui.clone(), shell_o.clone(), metal_o.clone(), a11y_o.clone()])?
+        assert ar2.status is std.sys.Exit.Code { code: 0 }
+
+        let link_orders: Vec<(str, Vec<str>)> = [
+            ("obj_desktop_first", [main_o.clone(), desktop_o.clone(), shell_o.clone(), metal_o.clone(), a11y_o.clone()]),
+            ("obj_shell_first", [main_o.clone(), shell_o.clone(), metal_o.clone(), a11y_o.clone(), desktop_o]),
+            ("lib_desktop_first", [main_o.clone(), lib_desktop.clone(), lib_ui.clone()]),
+            ("lib_ui_first", [main_o, lib_ui, lib_desktop]),
+        ]
+        for entry in link_orders {
+            let bin: str = td.join(entry.0)?
+            let argv: Vec<str> = ["xcrun", "clang", "-O3", "-fobjc-arc", "-Wl,-dead_strip"]
+            for inp in entry.1 {
+                argv.push(inp.clone())
+            }
+            for fw in [
+                "Cocoa", "Metal", "QuartzCore", "CoreText", "ImageIO",
+                "UniformTypeIdentifiers", "UserNotifications", "Carbon", "CoreVideo", "IOSurface",
+            ] {
+                argv.push("-framework")
+                argv.push(fw.clone())
+            }
+            argv.push("-o")
+            argv.push(bin.clone())
+            let linked = run_cmd(argv)?
+            assert linked.status is std.sys.Exit.Code { code: 0 }
+            let ran = run_cmd([bin])?
+            assert ran.status is std.sys.Exit.Code { code: 0 }
+            assert ran.stdout.contains("desktop_sheet_link=ok")
+        }
     }
 }
 

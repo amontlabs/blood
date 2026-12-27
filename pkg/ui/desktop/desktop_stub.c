@@ -14,6 +14,7 @@ int32_t blood_ui_desktop_open_files(
     const uint8_t *dir, uint64_t dir_len,
     const uint8_t *exts_nl, uint64_t exts_nl_len,
     uint32_t flags,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
@@ -22,6 +23,7 @@ int32_t blood_ui_desktop_open_files(
     (void)dir; (void)dir_len;
     (void)exts_nl; (void)exts_nl_len;
     (void)flags;
+    (void)parent;
     stub_clear_out(out_token, out_len);
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
@@ -32,6 +34,7 @@ int32_t blood_ui_desktop_save_file(
     const uint8_t *dir, uint64_t dir_len,
     const uint8_t *default_name, uint64_t default_name_len,
     const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
@@ -40,6 +43,7 @@ int32_t blood_ui_desktop_save_file(
     (void)dir; (void)dir_len;
     (void)default_name; (void)default_name_len;
     (void)exts_nl; (void)exts_nl_len;
+    (void)parent;
     stub_clear_out(out_token, out_len);
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }

@@ -816,9 +816,11 @@ int32_t blood_ui_desktop_open_files(
     const uint8_t *dir, uint64_t dir_len,
     const uint8_t *exts_nl, uint64_t exts_nl_len,
     uint32_t flags,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
+    (void)parent;
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
@@ -944,9 +946,11 @@ int32_t blood_ui_desktop_save_file(
     const uint8_t *dir, uint64_t dir_len,
     const uint8_t *default_name, uint64_t default_name_len,
     const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
+    (void)parent;
     if (out_token == NULL || out_len == NULL || out_token == out_len) {
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }

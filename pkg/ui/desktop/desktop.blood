@@ -52,6 +52,12 @@ pub struct OpenFileOptions {
     allows_multiple: bool = false,
     /// Allowed bare filename extensions without `.`, whitespace, controls, or path separators (empty allows any type).
     allowed_extensions: Vec<str> = [],
+    /// Optional parent window handle (`ui.Window.host_handle()` / `ui.app.Runner.window_handle()`).
+    /// On macOS, a non-zero handle attaches the panel as a native sheet to that window while
+    /// keeping the call synchronous (the rest of the app stays modal until dismissed); falls back
+    /// to a standalone modal panel when `0`, unresolvable, hidden, miniaturized, headless, or
+    /// already presenting a sheet. Ignored on Windows and Linux.
+    parent: u64 = 0,
 }
 
 /// Options for `save_file`.
@@ -67,6 +73,12 @@ pub struct SaveFileOptions {
     default_name: Option<str> = .None,
     /// Allowed bare filename extensions without `.`, whitespace, controls, or path separators (empty allows any type).
     allowed_extensions: Vec<str> = [],
+    /// Optional parent window handle (`ui.Window.host_handle()` / `ui.app.Runner.window_handle()`).
+    /// On macOS, a non-zero handle attaches the panel as a native sheet to that window while
+    /// keeping the call synchronous (the rest of the app stays modal until dismissed); falls back
+    /// to a standalone modal panel when `0`, unresolvable, hidden, miniaturized, headless, or
+    /// already presenting a sheet. Ignored on Windows and Linux.
+    parent: u64 = 0,
 }
 
 /// Content for a local desktop notification.

@@ -41,14 +41,23 @@ extern "C" {
 /* Opens a modal file/directory picker.
  *
  * `exts_nl` is an optional newline-separated list of bare filename extensions
- * (without `.`, ASCII whitespace/controls, or path separators). `out_token` and `out_len` must be non-NULL and
- * distinct. On `BLOOD_DESKTOP_OK`, `*out_token` and `*out_len` describe a
- * NUL-separated UTF-8 path buffer held by the host until released with
+ * (without `.`, ASCII whitespace/controls, or path separators). `parent` is an
+ * optional `pkg/ui` window host handle (`0` for a standalone modal panel); on
+ * macOS, when `parent != 0` resolves to a visible, non-miniaturized `NSWindow`
+ * without an attached sheet, the panel attaches as a native sheet to that
+ * window while keeping the call synchronous (the rest of the app stays modal
+ * until dismissed), and falls back to a standalone modal panel when `0`,
+ * unresolvable, hidden, miniaturized, headless, or already presenting a sheet.
+ * Ignored on Windows and Linux.
+ * `out_token` and `out_len` must be non-NULL and distinct. On
+ * `BLOOD_DESKTOP_OK`, `*out_token` and `*out_len` describe a NUL-separated
+ * UTF-8 path buffer held by the host until released with
  * `blood_ui_desktop_result_free(*out_token)` (`0` when empty).
  *
  * Threading (macOS): returns `BLOOD_DESKTOP_ERR_NO_APP` before synchronizing if
- * `NSApp` is nil. Once `NSApp` exists, off-main-thread calls synchronize with
- * the main queue and require an actively drained main run loop (the main thread
+ * `NSApp` is nil. Once `NSApp` exists, off-main-thread calls execute on the
+ * main run loop (`NSDefaultRunLoopMode`) without holding libdispatch's serial
+ * main queue, requiring an actively drained main run loop (the main thread
  * must not block joining the calling worker thread).
  */
 int32_t blood_ui_desktop_open_files(
@@ -57,15 +66,18 @@ int32_t blood_ui_desktop_open_files(
     const uint8_t *dir, uint64_t dir_len,
     const uint8_t *exts_nl, uint64_t exts_nl_len,
     uint32_t flags,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 );
 
 /* Opens a modal save-file dialog.
  *
- * `out_token` and `out_len` must be non-NULL and distinct. On
- * `BLOOD_DESKTOP_OK`, `*out_token` and `*out_len` describe a single UTF-8
- * destination path held by the host until `blood_ui_desktop_result_free`.
+ * `parent` follows the same native-sheet / app-modal fallback contract as
+ * `blood_ui_desktop_open_files`. `out_token` and `out_len` must be non-NULL
+ * and distinct. On `BLOOD_DESKTOP_OK`, `*out_token` and `*out_len` describe a
+ * single UTF-8 destination path held by the host until
+ * `blood_ui_desktop_result_free`.
  *
  * Threading (macOS): same main-run-loop contract as `blood_ui_desktop_open_files`.
  */
@@ -75,6 +87,7 @@ int32_t blood_ui_desktop_save_file(
     const uint8_t *dir, uint64_t dir_len,
     const uint8_t *default_name, uint64_t default_name_len,
     const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 );

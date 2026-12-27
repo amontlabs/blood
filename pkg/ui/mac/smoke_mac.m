@@ -328,7 +328,9 @@ extern void ui_metal_test_reset_icon_atlas_idle(UiMetal *);
 extern bool ui_metal_test_budget_active_for_live(UiMetal *);
 extern void ui_metal_test_set_offscreen_size(UiMetal *, uint32_t pw, uint32_t ph);
 extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero);
+extern uint64_t ui_metal_test_mat_lib_loads(UiMetal *);
 extern uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *);
+extern bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len);
 extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
@@ -1845,6 +1847,58 @@ static bool verify_glyph_atlas_clear(void) {
     ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0uLL &&
          ui_metal_dropped_frames(m) == 0uLL;
 
+    ui_metal_destroy(m);
+    return ok;
+}
+
+static bool verify_material_metallib(void) {
+    const uint8_t *ml_data = NULL;
+    size_t ml_len = 0u;
+    if (!ui_metal_test_embedded_metallib(&ml_data, &ml_len) || !ml_data || ml_len == 0u) return false;
+    UiMetal *m = ui_metal_create(NULL, 64, 64, 1.0f, true);
+    if (!m) return false;
+    char diag[256] = { 0 };
+    const char fn_quad[] = "quad_fs";
+    const char fn_miss[] = "no_such_frag_fn";
+    const uint8_t bad_ml[16] = { 'B', 'A', 'D', 'M', 0, 1, 2, 3 };
+    bool ok = true;
+    // Invalid slot, bad metallib bytes, and missing entrypoint fail closed without loading.
+    ok = ok && !ui_metal_register_material_metallib(m, 0u, ml_data, ml_len, fn_quad, sizeof(fn_quad) - 1, diag, sizeof(diag));
+    ok = ok && !ui_metal_register_material_metallib(m, UI_MAX_MATERIALS + 1u, ml_data, ml_len, fn_quad, sizeof(fn_quad) - 1, diag, sizeof(diag));
+    ok = ok && !ui_metal_register_material_metallib(m, 1u, bad_ml, sizeof(bad_ml), fn_quad, sizeof(fn_quad) - 1, diag, sizeof(diag));
+    ok = ok && ui_metal_test_mat_lib_loads(m) == 0uLL;
+    // Registering two slots from the same precompiled .metallib loads the MTLLibrary only ONCE.
+    ok = ok && ui_metal_register_material_metallib(m, 1u, ml_data, ml_len, fn_quad, sizeof(fn_quad) - 1, diag, sizeof(diag));
+    ok = ok && ui_metal_register_material_metallib(m, 2u, ml_data, ml_len, fn_quad, sizeof(fn_quad) - 1, diag, sizeof(diag));
+    ok = ok && ui_metal_test_mat_lib_loads(m) == 1uLL;
+    // Missing entrypoint against cached library fails without reloading.
+    ok = ok && !ui_metal_register_material_metallib(m, 3u, ml_data, ml_len, fn_miss, sizeof(fn_miss) - 1, diag, sizeof(diag));
+    ok = ok && ui_metal_test_mat_lib_loads(m) == 1uLL;
+    // Render a cyan quad through precompiled material slot 1 (UI_QUAD_MATERIAL_BASE + 1).
+    QuadInst qs[2];
+    qs[0] = quad(0, 0, 64, 64, 0.0f, 0.0f, 0.0f);
+    qs[1] = quad(16, 16, 32, 32, 0.0f, 1.0f, 1.0f);
+    qs[1].kind = UI_QUAD_MATERIAL_BASE + 1u;
+    uint8_t px[64 * 64 * 4] = { 0 };
+    size_t ctr = (32u * 64u + 32u) * 4u;
+    ok = ok && ui_metal_render(m, qs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0
+        && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px)
+        && px[ctr + 0] > 200 && px[ctr + 1] > 200 && px[ctr + 2] < 40;
+    // Source-compiled material deduplicates identical MSL across two slots too.
+    const char src[] =
+        "fragment QuadFOut mat_a(QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]]) {\n"
+        "    (void)in; (void)quads; return quad_over(float4(1.0f, 0.0f, 1.0f, 1.0f));\n"
+        "}\n"
+        "fragment QuadFOut mat_b(QuadVOut in [[stage_in]], device const QuadInst *quads [[buffer(0)]]) {\n"
+        "    (void)in; (void)quads; return quad_over(float4(1.0f, 1.0f, 0.0f, 1.0f));\n"
+        "}\n";
+    ok = ok && ui_metal_register_material(m, 3u, src, sizeof(src) - 1, "mat_a", 5u, diag, sizeof(diag));
+    ok = ok && ui_metal_register_material(m, 4u, src, sizeof(src) - 1, "mat_b", 5u, diag, sizeof(diag));
+    ok = ok && ui_metal_test_mat_lib_loads(m) == 2uLL;
+    // Clearing all slots succeeds.
+    for (uint32_t s = 1u; s <= 4u; s++) {
+        ok = ok && ui_metal_register_material_metallib(m, s, NULL, 0u, NULL, 0u, NULL, 0u);
+    }
     ui_metal_destroy(m);
     return ok;
 }
@@ -4207,6 +4261,20 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
         // BGRA8: cyan is B>200, G>200, R<40.
         ok = ok && mread == sizeof(mpx) && mpx[center_off + 0] > 200 && mpx[center_off + 1] > 200 && mpx[center_off + 2] < 40;
         ok = ok && blood_mac_register_material(hmat, 1u, NULL, 0uLL, NULL, 0uLL) == 1u;
+#ifdef UI_METAL_TEST
+        const uint8_t *emb_ml = NULL;
+        size_t emb_len = 0u;
+        ok = ok && ui_metal_test_embedded_metallib(&emb_ml, &emb_len) && emb_ml && emb_len > 0u;
+        ok = ok && blood_mac_register_material_metallib(hmat, 0u, emb_ml, emb_len, "quad_fs", 7u) == 0u;
+        ok = ok && blood_mac_register_material_metallib(hmat, 2u, emb_ml, emb_len, "quad_fs", 7u) == 2u;
+        mqs[1] = quad(16, 16, 32, 32, 0.0f, 1.0f, 1.0f);
+        mqs[1].kind = UI_QUAD_MATERIAL_BASE + 2u;
+        smoke_present_basic(hmat, mqs, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 2u | UI_PRESENT_OFFSCREEN, 0);
+        memset(mpx, 0, sizeof(mpx));
+        mread = blood_ui_read_pixels(hmat, mpx, sizeof(mpx));
+        ok = ok && mread == sizeof(mpx) && mpx[center_off + 0] > 200 && mpx[center_off + 1] > 200 && mpx[center_off + 2] < 40;
+        ok = ok && blood_mac_register_material_metallib(hmat, 2u, NULL, 0u, NULL, 0u) == 2u;
+#endif
     } else {
         ok = false;
     }
@@ -4423,6 +4491,7 @@ int main(int argc, char **argv) {
             bool icon_clip = verify_icon_clip_zero();
             bool img_replay = verify_offscreen_image_invalidation();
             bool atlas_clear = verify_glyph_atlas_clear();
+            bool mat_metallib = verify_material_metallib();
             bool glyph_budget = verify_glyph_budget_and_atlas_wake();
             int ov_alloc = 0;
             bool overlay = verify_overlay_layer_lifecycle(&ov_alloc);
@@ -4433,15 +4502,16 @@ int main(int argc, char **argv) {
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
-                   atlas_clear ? "ok" : "FAILED", overlay ? "ok" : "FAILED", ov_alloc,
+                   atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
+                   overlay ? "ok" : "FAILED", ov_alloc,
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
         }
     }
 #endif

@@ -4794,6 +4794,19 @@ uint32_t blood_mac_register_material(
     ) ? slot : 0u;
 }
 
+uint32_t blood_mac_register_material_metallib(
+    uint64_t host, uint32_t slot,
+    const uint8_t *data, size_t len,
+    const char *frag_name, size_t frag_len
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal) return 0u;
+    if (len > (16u << 20) || frag_len > 1024u) return 0u;
+    return ui_metal_register_material_metallib(
+        s->metal, slot, data, len, frag_name, frag_len, NULL, 0
+    ) ? slot : 0u;
+}
+
 static void finish_close_shell(MacShell *s) {
     if (!s) return;
     if (s->headless && !s->headless_daemon) {

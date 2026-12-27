@@ -29,6 +29,7 @@ pub extern service DesktopSys {
         dir: [u8],
         exts_nl: [u8],
         flags: u32,
+        parent: u64,
         mut out_token: u64,
         mut out_len: u64,
     ) -> i32 = "blood_ui_desktop_open_files"
@@ -40,6 +41,7 @@ pub extern service DesktopSys {
         dir: [u8],
         default_name: [u8],
         exts_nl: [u8],
+        parent: u64,
         mut out_token: u64,
         mut out_len: u64,
     ) -> i32 = "blood_ui_desktop_save_file"
@@ -225,7 +227,7 @@ pub layer Host.Live: Host needs { DesktopSys } {
             | (if opts.allows_multiple { OPEN_FLAG_MULTI } else { 0u32 })
         let token: u64 = 0u64
         let n: u64 = 0u64
-        let rc: i32 = DesktopSys.open_files(title, prompt, dir, exts, flags, mut token, mut n)
+        let rc: i32 = DesktopSys.open_files(title, prompt, dir, exts, flags, opts.parent, mut token, mut n)
         defer DesktopSys.result_free(token)
         if rc == DESKTOP_CANCELLED { return .None }
         if rc != DESKTOP_OK { fail status_to_error(rc) }
@@ -253,7 +255,7 @@ pub layer Host.Live: Host needs { DesktopSys } {
         let default_name: view str = opt_to_str_view(opts.default_name)
         let token: u64 = 0u64
         let n: u64 = 0u64
-        let rc: i32 = DesktopSys.save_file(title, prompt, dir, default_name, exts, mut token, mut n)
+        let rc: i32 = DesktopSys.save_file(title, prompt, dir, default_name, exts, opts.parent, mut token, mut n)
         defer DesktopSys.result_free(token)
         if rc == DESKTOP_CANCELLED { return .None }
         if rc != DESKTOP_OK { fail status_to_error(rc) }

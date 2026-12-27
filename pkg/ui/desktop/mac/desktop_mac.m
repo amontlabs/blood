@@ -1,5 +1,5 @@
 /* macOS desktop integration for `pkg/ui_desktop` (ARC only):
- * - Modal NSOpenPanel / NSSavePanel
+ * - Modal and parent-window sheet NSOpenPanel / NSSavePanel
  * - NSApp.dockTile.badgeLabel
  * - NSWorkspace openURL: with strict https/http/mailto scheme validation
  * - UNUserNotificationCenter guarded against missing .app bundle identifiers, plus click FIFO
@@ -30,6 +30,7 @@ static bool g_test_use_notif_center = false;
 static id g_test_notif_center = nil;
 static _Atomic int g_test_has_bundle = -1;
 static _Atomic int g_test_has_app = -1;
+static _Atomic int g_test_app_hidden = -1;
 static _Atomic int64_t g_test_install_timeout_ns = -1;
 static _Atomic uint64_t g_test_install_dispatches = 0;
 static _Atomic uint64_t g_test_install_epoch = 0;
@@ -37,7 +38,25 @@ static bool g_test_use_pasteboard = false;
 static id g_test_pasteboard = nil;
 static BOOL (^g_test_url_opener)(NSURL *url) = nil;
 static void (^g_test_file_revealer)(NSURL *url) = nil;
+static id (^g_test_open_panel_factory)(void) = nil;
+static id (^g_test_save_panel_factory)(void) = nil;
+static id (^g_test_window_resolver)(uint64_t host) = nil;
+static NSEvent *(^g_test_next_modal_event)(void) = nil;
+static void (^g_test_send_modal_event)(NSEvent *ev) = nil;
+static void (^g_test_update_windows)(void) = nil;
+static void (^g_test_post_modal_wakeup)(void) = nil;
+static void (^g_test_repost_modal_event)(NSEvent *ev) = nil;
+static void (^g_test_beep)(void) = nil;
 #endif
+
+/* Weak fallback so standalone `ui.desktop` builds compile and link without `pkg/ui`.
+ * When `pkg/ui/mac/shell_mac.m` is linked into the same binary, its strong definition of
+ * `blood_mac_nswindow` overrides this fallback and direct reference preserves it under
+ * `-Wl,-dead_strip`. */
+__attribute__((weak)) void *blood_mac_nswindow(uint64_t host) {
+    (void)host;
+    return NULL;
+}
 
 static bool desktop_copy_utf8(
     const uint8_t *ptr,
@@ -582,12 +601,465 @@ void blood_ui_desktop_result_free(uint64_t token) {
 
 /* ---- File dialogs ---- */
 
+#define BLOOD_DESKTOP_WAKEUP_SUBTYPE ((short)0x4244)
+
+@interface BloodDesktopMainBlock : NSObject
+@property (nonatomic, copy) dispatch_block_t block;
+- (void)run;
+@end
+
+@implementation BloodDesktopMainBlock
+- (void)run {
+    if (self.block != nil) {
+        self.block();
+    }
+}
+@end
+
+/* Runs `blk` synchronously on the main thread via the main run loop (`NSDefaultRunLoopMode`)
+ * rather than `dispatch_sync(dispatch_get_main_queue(), ...)`. Holding libdispatch's serial
+ * main queue across a modal loop would deadlock XPC panel completions and wakeup dispatches
+ * targeting `dispatch_get_main_queue()`, and restricting to `NSDefaultRunLoopMode` serializes
+ * concurrent off-main dialog requests outside any active modal loop. */
+static void desktop_run_on_main_runloop_sync(dispatch_block_t blk) {
+    if ([NSThread isMainThread]) {
+        blk();
+        return;
+    }
+    BloodDesktopMainBlock *runner = [[BloodDesktopMainBlock alloc] init];
+    runner.block = blk;
+    [runner performSelectorOnMainThread:@selector(run)
+                             withObject:nil
+                          waitUntilDone:YES
+                                  modes:@[NSDefaultRunLoopMode]];
+}
+
+/* Must run exclusively on the main queue/thread. */
+static NSOpenPanel *desktop_open_panel_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_open_panel_factory != nil) {
+        return (NSOpenPanel *)g_test_open_panel_factory();
+    }
+#endif
+    return [NSOpenPanel openPanel];
+}
+
+/* Must run exclusively on the main queue/thread. */
+static NSSavePanel *desktop_save_panel_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_save_panel_factory != nil) {
+        return (NSSavePanel *)g_test_save_panel_factory();
+    }
+#endif
+    return [NSSavePanel savePanel];
+}
+
+/* Must run exclusively on the main queue/thread. */
+static bool desktop_app_is_hidden_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    int override = atomic_load_explicit(&g_test_app_hidden, memory_order_acquire);
+    if (override >= 0) return override != 0;
+#endif
+    return NSApp != nil && [NSApp isHidden];
+}
+
+/* Must run exclusively on the main queue/thread inside an `@autoreleasepool`. */
+static NSWindow *desktop_parent_window_on_main(uint64_t parent) {
+    if (parent == 0u) return nil;
+    if (desktop_app_is_hidden_on_main()) return nil;
+    NSWindow *win = nil;
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_window_resolver != nil) {
+        win = (NSWindow *)g_test_window_resolver(parent);
+    } else
+#endif
+    {
+        void *raw = blood_mac_nswindow(parent);
+        if (raw != NULL) {
+            win = (__bridge NSWindow *)raw;
+        }
+    }
+    if (win == nil || ![win isKindOfClass:[NSWindow class]]) return nil;
+    if (!win.isVisible || win.isMiniaturized || win.attachedSheet != nil) {
+        return nil;
+    }
+    if ([win respondsToSelector:@selector(isSheet)] && win.isSheet) {
+        return nil;
+    }
+    if ([win respondsToSelector:@selector(sheets)] && win.sheets.count > 0) {
+        return nil;
+    }
+    return win;
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_post_modal_wakeup_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_post_modal_wakeup != nil) {
+        g_test_post_modal_wakeup();
+        return;
+    }
+#endif
+    if (NSApp == nil) return;
+    NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                     location:NSZeroPoint
+                                modifierFlags:0
+                                    timestamp:0
+                                 windowNumber:0
+                                      context:nil
+                                      subtype:BLOOD_DESKTOP_WAKEUP_SUBTYPE
+                                        data1:0
+                                        data2:0];
+    if (ev != nil) {
+        [NSApp postEvent:ev atStart:YES];
+    }
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_drain_modal_wakeup_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_next_modal_event != nil) {
+        return;
+    }
+#endif
+    if (NSApp == nil) return;
+    NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskApplicationDefined
+                                     untilDate:[NSDate distantPast]
+                                        inMode:NSModalPanelRunLoopMode
+                                       dequeue:NO];
+    if (ev != nil &&
+        ev.type == NSEventTypeApplicationDefined &&
+        ev.subtype == BLOOD_DESKTOP_WAKEUP_SUBTYPE) {
+        (void)[NSApp nextEventMatchingMask:NSEventMaskApplicationDefined
+                                 untilDate:[NSDate distantPast]
+                                    inMode:NSModalPanelRunLoopMode
+                                   dequeue:YES];
+    }
+}
+
+/* Must run exclusively on the main queue/thread. */
+static NSEvent *desktop_next_modal_event_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_next_modal_event != nil) {
+        return g_test_next_modal_event();
+    }
+#endif
+    return [NSApp nextEventMatchingMask:NSEventMaskAny
+                              untilDate:[NSDate distantFuture]
+                                 inMode:NSModalPanelRunLoopMode
+                                dequeue:YES];
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_send_modal_event_on_main(NSEvent *ev) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_send_modal_event != nil) {
+        g_test_send_modal_event(ev);
+        return;
+    }
+#endif
+    [NSApp sendEvent:ev];
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_update_windows_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_update_windows != nil) {
+        g_test_update_windows();
+        return;
+    }
+#endif
+    [NSApp updateWindows];
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_repost_modal_event_on_main(NSEvent *ev) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_repost_modal_event != nil) {
+        g_test_repost_modal_event(ev);
+        return;
+    }
+#endif
+    if (NSApp != nil && ev != nil) {
+        [NSApp postEvent:ev atStart:YES];
+    }
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_beep_on_main(void) {
+#ifdef BLOOD_UI_DESKTOP_TESTING
+    if (g_test_beep != nil) {
+        g_test_beep();
+        return;
+    }
+    if (NSApp == nil) return;
+#endif
+    NSBeep();
+}
+
+static bool desktop_is_modal_filtered_input_event(NSEventType type) {
+    switch (type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeLeftMouseUp:
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeRightMouseUp:
+        case NSEventTypeLeftMouseDragged:
+        case NSEventTypeRightMouseDragged:
+        case NSEventTypeKeyDown:
+        case NSEventTypeKeyUp:
+        case NSEventTypeFlagsChanged:
+        case NSEventTypeScrollWheel:
+        case NSEventTypeTabletPoint:
+        case NSEventTypeTabletProximity:
+        case NSEventTypeOtherMouseDown:
+        case NSEventTypeOtherMouseUp:
+        case NSEventTypeOtherMouseDragged:
+        case NSEventTypeGesture:
+        case NSEventTypeMagnify:
+        case NSEventTypeSwipe:
+        case NSEventTypeRotate:
+        case NSEventTypeBeginGesture:
+        case NSEventTypeEndGesture:
+        case NSEventTypeSmartMagnify:
+        case NSEventTypePressure:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool desktop_is_beep_event(NSEventType type) {
+    return type == NSEventTypeLeftMouseDown ||
+           type == NSEventTypeRightMouseDown ||
+           type == NSEventTypeOtherMouseDown ||
+           type == NSEventTypeKeyDown;
+}
+
+static bool desktop_window_allowed_for_sheet(NSWindow *win, NSWindow *panel) {
+    if (win == nil) return true;
+    NSWindow *cur = win;
+    for (int depth = 0; depth < 16 && cur != nil; depth++) {
+        if (cur == panel) return true;
+        if ([cur respondsToSelector:@selector(worksWhenModal)] && cur.worksWhenModal) {
+            return true;
+        }
+        NSWindow *next = nil;
+        if ([cur respondsToSelector:@selector(sheetParent)]) {
+            next = cur.sheetParent;
+        }
+        if (next == nil && [cur respondsToSelector:@selector(parentWindow)]) {
+            next = cur.parentWindow;
+        }
+        if (next == cur) break;
+        cur = next;
+    }
+    return false;
+}
+
+static bool desktop_should_forward_sheet_event(NSEvent *ev, NSWindow *panel) {
+    if (ev == nil) return false;
+    if (!desktop_is_modal_filtered_input_event(ev.type)) {
+        return true;
+    }
+    return desktop_window_allowed_for_sheet(ev.window, panel);
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_cancel_panel_on_main(NSSavePanel *panel) {
+    if (panel == nil) return;
+    @try {
+        if ([panel respondsToSelector:@selector(cancel:)]) {
+            [panel cancel:nil];
+        }
+    } @catch (__unused NSException *ex) {
+    }
+}
+
+/* Must run exclusively on the main queue/thread. */
+static void desktop_end_sheet_if_attached_on_main(NSWindow *parent, NSSavePanel *panel) {
+    if (parent == nil || panel == nil) return;
+    @try {
+        BOOL attached = (parent.attachedSheet == panel);
+        if (!attached && [parent respondsToSelector:@selector(sheets)]) {
+            attached = [parent.sheets containsObject:panel];
+        }
+        if (attached) {
+            [parent endSheet:panel returnCode:NSModalResponseCancel];
+        }
+    } @catch (__unused NSException *ex) {
+    }
+}
+
+/* Presents `panel` as a native sheet on `parent` when non-nil while keeping the FFI call
+ * synchronous via a filtered `NSModalPanelRunLoopMode` pump (without calling
+ * `beginModalSessionForWindow:` on the sheet panel, which triggers `NSSavePanel`'s KVO on
+ * `NSApp.modalWindow`, converts it to an app-modal panel, and disrupts nested alerts).
+ * Falls back to `[panel runModal]` when `parent` is nil. Catches Objective-C exceptions
+ * internally and reports via `*out_failed` so ARC always frees all locals and `__block`
+ * storage along the normal return path (compiled without `-fobjc-arc-exceptions`).
+ * Must run exclusively on the main queue/thread inside an `@autoreleasepool`. */
+static NSModalResponse desktop_run_panel_on_main(
+    NSSavePanel *panel,
+    NSWindow *parent,
+    bool *out_failed
+) {
+    *out_failed = false;
+    if (parent == nil) {
+        NSModalResponse resp = NSModalResponseCancel;
+        @try {
+            resp = [panel runModal];
+        } @catch (__unused NSException *ex) {
+            *out_failed = true;
+            return NSModalResponseCancel;
+        }
+        return resp;
+    }
+
+    __block BOOL done = NO;
+    __block BOOL completedByHandler = NO;
+    __block BOOL cancelledPanel = NO;
+    __block BOOL waiting = NO;
+    __block BOOL postedWakeup = NO;
+    __block NSModalResponse response = NSModalResponseCancel;
+
+    void (^cancelOnce)(void) = ^{
+        if (!completedByHandler && !cancelledPanel) {
+            cancelledPanel = YES;
+            desktop_cancel_panel_on_main(panel);
+        }
+    };
+
+    void (^finish)(NSModalResponse) = ^(NSModalResponse code) {
+        if (!done) {
+            done = YES;
+            response = code;
+            if (waiting) {
+                postedWakeup = YES;
+                desktop_post_modal_wakeup_on_main();
+            }
+        }
+    };
+
+    /* Keep ARC-owned observers outside `@try` and catch exceptions inside this function so
+     * control always exits through the normal return path (no `-fobjc-arc-exceptions`). */
+    id closeObs = nil;
+    id endSheetObs = nil;
+    id termObs = nil;
+    bool failed = false;
+
+    @try {
+        closeObs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSWindowWillCloseNotification
+                        object:parent
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        if (!done) {
+                            cancelOnce();
+                            desktop_end_sheet_if_attached_on_main(parent, panel);
+                            finish(NSModalResponseCancel);
+                        }
+                    }];
+
+        endSheetObs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSWindowDidEndSheetNotification
+                        object:parent
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        if (!done) {
+                            finish(NSModalResponseCancel);
+                        }
+                    }];
+
+        termObs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationWillTerminateNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+                        if (!done) {
+                            cancelOnce();
+                            desktop_end_sheet_if_attached_on_main(parent, panel);
+                            finish(NSModalResponseCancel);
+                        }
+                    }];
+
+        if ([panel respondsToSelector:@selector(setPreventsApplicationTerminationWhenModal:)]) {
+            panel.preventsApplicationTerminationWhenModal = NO;
+        }
+
+        [panel beginSheetModalForWindow:parent completionHandler:^(NSModalResponse result) {
+            completedByHandler = YES;
+            finish(result);
+        }];
+
+        while (!done) {
+            @autoreleasepool {
+                waiting = YES;
+                NSEvent *ev = desktop_next_modal_event_on_main();
+                waiting = NO;
+                if (ev == nil) {
+                    continue;
+                }
+                if (ev.type == NSEventTypeApplicationDefined &&
+                    ev.subtype == BLOOD_DESKTOP_WAKEUP_SUBTYPE) {
+                    postedWakeup = NO;
+                    continue;
+                }
+                if (done) {
+                    desktop_repost_modal_event_on_main(ev);
+                    break;
+                }
+                if (desktop_should_forward_sheet_event(ev, panel)) {
+                    desktop_send_modal_event_on_main(ev);
+                    desktop_update_windows_on_main();
+                } else if (desktop_is_beep_event(ev.type)) {
+                    desktop_beep_on_main();
+                }
+            }
+        }
+    } @catch (__unused NSException *ex) {
+        failed = true;
+    } @finally {
+        done = YES;
+        waiting = NO;
+        if (postedWakeup) {
+            desktop_drain_modal_wakeup_on_main();
+            postedWakeup = NO;
+        }
+        if (closeObs != nil) {
+            [[NSNotificationCenter defaultCenter] removeObserver:closeObs];
+            closeObs = nil;
+        }
+        if (endSheetObs != nil) {
+            [[NSNotificationCenter defaultCenter] removeObserver:endSheetObs];
+            endSheetObs = nil;
+        }
+        if (termObs != nil) {
+            [[NSNotificationCenter defaultCenter] removeObserver:termObs];
+            termObs = nil;
+        }
+        cancelOnce();
+        desktop_end_sheet_if_attached_on_main(parent, panel);
+        @try {
+            if ([panel respondsToSelector:@selector(orderOut:)]) {
+                [panel orderOut:nil];
+            }
+        } @catch (__unused NSException *ex) {
+        }
+    }
+
+    cancelOnce = nil;
+    finish = nil;
+    *out_failed = failed;
+    return failed ? NSModalResponseCancel : response;
+}
+
 int32_t blood_ui_desktop_open_files(
     const uint8_t *title_ptr, uint64_t title_len,
     const uint8_t *prompt_ptr, uint64_t prompt_len,
     const uint8_t *dir_ptr, uint64_t dir_len,
     const uint8_t *exts_ptr, uint64_t exts_len,
     uint32_t flags,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
@@ -611,58 +1083,84 @@ int32_t blood_ui_desktop_open_files(
             !desktop_parse_extensions(exts_ptr, exts_len, &types)) {
             return BLOOD_DESKTOP_ERR_INVALID_ARG;
         }
-        /* Guard before allocating the block or synchronizing with the main queue so headless
-         * callers fail fast and never deadlock waiting on an unpumped main queue. */
-        if (NSApp == nil) return BLOOD_DESKTOP_ERR_NO_APP;
-        BOOL is_main = [NSThread isMainThread];
+        /* Guard before allocating the block or synchronizing with the main run loop so
+         * headless callers fail fast and never block on an unpumped main run loop. */
+        if (!desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
 
         __block int32_t status = BLOOD_DESKTOP_ERR_FAILED;
         __block uint64_t tok = 0;
         __block uint64_t total_len = 0;
         dispatch_block_t blk = ^{
             @autoreleasepool {
-                if (NSApp == nil) {
+                if (!desktop_has_app()) {
                     status = BLOOD_DESKTOP_ERR_NO_APP;
                     return;
                 }
-                NSOpenPanel *panel = [NSOpenPanel openPanel];
-                if (panel == nil) {
+                /* Keep ARC-owned locals outside `@try` so ARC releases them cleanly along
+                 * the normal return path (compiled without `-fobjc-arc-exceptions`). */
+                NSOpenPanel *panel = nil;
+                NSWindow *parentWin = nil;
+                NSMutableData *encoded = nil;
+                NSModalResponse resp = NSModalResponseCancel;
+                bool panel_ready = false;
+                @try {
+                    panel = desktop_open_panel_on_main();
+                    if (panel != nil) {
+                        panel.canChooseFiles = (flags & BLOOD_DESKTOP_OPEN_FILES) != 0u ? YES : NO;
+                        panel.canChooseDirectories = (flags & BLOOD_DESKTOP_OPEN_DIRS) != 0u ? YES : NO;
+                        panel.allowsMultipleSelection = (flags & BLOOD_DESKTOP_OPEN_MULTI) != 0u ? YES : NO;
+                        panel.resolvesAliases = YES;
+                        if (title != nil) panel.title = title;
+                        if (prompt != nil) panel.prompt = prompt;
+                        if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+                        if (types != nil && types.count > 0) panel.allowedContentTypes = types;
+                        parentWin = desktop_parent_window_on_main(parent);
+                        panel_ready = true;
+                    }
+                } @catch (__unused NSException *ex) {
+                    panel_ready = false;
+                }
+                if (!panel_ready) {
                     status = BLOOD_DESKTOP_ERR_FAILED;
                     return;
                 }
-                panel.canChooseFiles = (flags & BLOOD_DESKTOP_OPEN_FILES) != 0u ? YES : NO;
-                panel.canChooseDirectories = (flags & BLOOD_DESKTOP_OPEN_DIRS) != 0u ? YES : NO;
-                panel.allowsMultipleSelection = (flags & BLOOD_DESKTOP_OPEN_MULTI) != 0u ? YES : NO;
-                panel.resolvesAliases = YES;
-                if (title != nil) panel.title = title;
-                if (prompt != nil) panel.prompt = prompt;
-                if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
-                if (types != nil && types.count > 0) panel.allowedContentTypes = types;
-
-                NSModalResponse resp = [panel runModal];
+                bool run_failed = false;
+                resp = desktop_run_panel_on_main(panel, parentWin, &run_failed);
+                if (run_failed) {
+                    status = BLOOD_DESKTOP_ERR_FAILED;
+                    return;
+                }
                 if (resp != NSModalResponseOK) {
                     status = BLOOD_DESKTOP_CANCELLED;
                     return;
                 }
-                NSMutableData *encoded = [NSMutableData data];
-                for (NSURL *u in panel.URLs) {
-                    if (!desktop_append_file_url_path(encoded, u)) {
+                @try {
+                    encoded = [NSMutableData data];
+                    bool all_ok = true;
+                    for (NSURL *u in panel.URLs) {
+                        if (!desktop_append_file_url_path(encoded, u)) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if (!all_ok) {
+                        encoded = nil;
                         status = BLOOD_DESKTOP_ERR_FAILED;
-                        return;
+                    } else {
+                        status = BLOOD_DESKTOP_OK;
+                    }
+                } @catch (__unused NSException *ex) {
+                    encoded = nil;
+                    status = BLOOD_DESKTOP_ERR_FAILED;
+                }
+                if (status == BLOOD_DESKTOP_OK) {
+                    if (!desktop_slot_store_bounded(encoded.bytes, encoded.length, BLOOD_DESKTOP_MAX_RESULT_BYTES, &tok, &total_len)) {
+                        status = BLOOD_DESKTOP_ERR_FAILED;
                     }
                 }
-                if (!desktop_slot_store_bounded(encoded.bytes, encoded.length, BLOOD_DESKTOP_MAX_RESULT_BYTES, &tok, &total_len)) {
-                    status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
-                }
-                status = BLOOD_DESKTOP_OK;
             }
         };
-        if (is_main) {
-            blk();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), blk);
-        }
+        desktop_run_on_main_runloop_sync(blk);
         *out_token = tok;
         *out_len = total_len;
         return status;
@@ -675,6 +1173,7 @@ int32_t blood_ui_desktop_save_file(
     const uint8_t *dir_ptr, uint64_t dir_len,
     const uint8_t *default_name_ptr, uint64_t default_name_len,
     const uint8_t *exts_ptr, uint64_t exts_len,
+    uint64_t parent,
     uint64_t *out_token,
     uint64_t *out_len
 ) {
@@ -694,64 +1193,80 @@ int32_t blood_ui_desktop_save_file(
             !desktop_parse_extensions(exts_ptr, exts_len, &types)) {
             return BLOOD_DESKTOP_ERR_INVALID_ARG;
         }
-        /* Guard before allocating the block or synchronizing with the main queue so headless
-         * callers fail fast and never deadlock waiting on an unpumped main queue. */
-        if (NSApp == nil) return BLOOD_DESKTOP_ERR_NO_APP;
-        BOOL is_main = [NSThread isMainThread];
+        /* Guard before allocating the block or synchronizing with the main run loop so
+         * headless callers fail fast and never block on an unpumped main run loop. */
+        if (!desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
 
         __block int32_t status = BLOOD_DESKTOP_ERR_FAILED;
         __block uint64_t tok = 0;
         __block uint64_t total_len = 0;
         dispatch_block_t blk = ^{
             @autoreleasepool {
-                if (NSApp == nil) {
+                if (!desktop_has_app()) {
                     status = BLOOD_DESKTOP_ERR_NO_APP;
                     return;
                 }
-                NSSavePanel *panel = [NSSavePanel savePanel];
-                if (panel == nil) {
+                NSSavePanel *panel = nil;
+                NSWindow *parentWin = nil;
+                NSURL *u = nil;
+                NSString *path = nil;
+                NSData *d = nil;
+                bool panel_ready = false;
+                @try {
+                    panel = desktop_save_panel_on_main();
+                    if (panel != nil) {
+                        panel.canCreateDirectories = YES;
+                        if (title != nil) panel.title = title;
+                        if (prompt != nil) panel.prompt = prompt;
+                        if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+                        if (defaultName != nil) panel.nameFieldStringValue = defaultName;
+                        if (types != nil && types.count > 0) panel.allowedContentTypes = types;
+                        parentWin = desktop_parent_window_on_main(parent);
+                        panel_ready = true;
+                    }
+                } @catch (__unused NSException *ex) {
+                    panel_ready = false;
+                }
+                if (!panel_ready) {
                     status = BLOOD_DESKTOP_ERR_FAILED;
                     return;
                 }
-                panel.canCreateDirectories = YES;
-                if (title != nil) panel.title = title;
-                if (prompt != nil) panel.prompt = prompt;
-                if (dir != nil) panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
-                if (defaultName != nil) panel.nameFieldStringValue = defaultName;
-                if (types != nil && types.count > 0) panel.allowedContentTypes = types;
-
-                NSModalResponse resp = [panel runModal];
+                bool run_failed = false;
+                NSModalResponse resp = desktop_run_panel_on_main(panel, parentWin, &run_failed);
+                if (run_failed) {
+                    status = BLOOD_DESKTOP_ERR_FAILED;
+                    return;
+                }
                 if (resp != NSModalResponseOK) {
                     status = BLOOD_DESKTOP_CANCELLED;
                     return;
                 }
-                NSURL *u = panel.URL;
-                if (u == nil || !u.isFileURL) {
+                @try {
+                    u = panel.URL;
+                    if (u != nil && u.isFileURL) {
+                        path = u.path;
+                        if (path != nil && path.length > 0) {
+                            d = [path dataUsingEncoding:NSUTF8StringEncoding];
+                        }
+                    }
+                    if (d == nil || d.length == 0 || memchr(d.bytes, 0, d.length) != NULL) {
+                        d = nil;
+                        status = BLOOD_DESKTOP_ERR_FAILED;
+                    } else {
+                        status = BLOOD_DESKTOP_OK;
+                    }
+                } @catch (__unused NSException *ex) {
+                    d = nil;
                     status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
                 }
-                NSString *path = u.path;
-                if (path == nil || path.length == 0) {
-                    status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
+                if (status == BLOOD_DESKTOP_OK) {
+                    if (!desktop_slot_store_bounded(d.bytes, d.length, BLOOD_DESKTOP_MAX_RESULT_BYTES, &tok, &total_len)) {
+                        status = BLOOD_DESKTOP_ERR_FAILED;
+                    }
                 }
-                NSData *d = [path dataUsingEncoding:NSUTF8StringEncoding];
-                if (d == nil || d.length == 0 || memchr(d.bytes, 0, d.length) != NULL) {
-                    status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
-                }
-                if (!desktop_slot_store_bounded(d.bytes, d.length, BLOOD_DESKTOP_MAX_RESULT_BYTES, &tok, &total_len)) {
-                    status = BLOOD_DESKTOP_ERR_FAILED;
-                    return;
-                }
-                status = BLOOD_DESKTOP_OK;
             }
         };
-        if (is_main) {
-            blk();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), blk);
-        }
+        desktop_run_on_main_runloop_sync(blk);
         *out_token = tok;
         *out_len = total_len;
         return status;
@@ -1390,6 +1905,10 @@ void blood_ui_desktop_test_set_has_app(int state) {
     atomic_store_explicit(&g_test_has_app, state, memory_order_release);
 }
 
+void blood_ui_desktop_test_set_app_hidden(int state) {
+    atomic_store_explicit(&g_test_app_hidden, state, memory_order_release);
+}
+
 void blood_ui_desktop_test_set_delegate_install_timeout_ns(int64_t timeout_ns) {
     atomic_store_explicit(&g_test_install_timeout_ns, timeout_ns, memory_order_release);
 }
@@ -1409,6 +1928,34 @@ void blood_ui_desktop_test_set_url_opener(BOOL (^ _Nullable opener)(NSURL * _Non
 
 void blood_ui_desktop_test_set_file_revealer(void (^ _Nullable revealer)(NSURL * _Nonnull url)) {
     g_test_file_revealer = [revealer copy];
+}
+
+void blood_ui_desktop_test_set_open_panel_factory(id _Nullable (^ _Nullable factory)(void)) {
+    g_test_open_panel_factory = [factory copy];
+}
+
+void blood_ui_desktop_test_set_save_panel_factory(id _Nullable (^ _Nullable factory)(void)) {
+    g_test_save_panel_factory = [factory copy];
+}
+
+void blood_ui_desktop_test_set_window_resolver(id _Nullable (^ _Nullable resolver)(uint64_t host)) {
+    g_test_window_resolver = [resolver copy];
+}
+
+void blood_ui_desktop_test_set_sheet_pump_hooks(
+    NSEvent * _Nullable (^ _Nullable next_event)(void),
+    void (^ _Nullable send_event)(NSEvent * _Nonnull ev),
+    void (^ _Nullable update_windows)(void),
+    void (^ _Nullable post_wakeup)(void),
+    void (^ _Nullable repost_event)(NSEvent * _Nonnull ev),
+    void (^ _Nullable beep)(void)
+) {
+    g_test_next_modal_event = [next_event copy];
+    g_test_send_modal_event = [send_event copy];
+    g_test_update_windows = [update_windows copy];
+    g_test_post_modal_wakeup = [post_wakeup copy];
+    g_test_repost_modal_event = [repost_event copy];
+    g_test_beep = [beep copy];
 }
 
 void blood_ui_desktop_test_reset(void) {
@@ -1437,12 +1984,22 @@ void blood_ui_desktop_test_reset(void) {
     g_test_notif_center = nil;
     atomic_store_explicit(&g_test_has_bundle, -1, memory_order_release);
     atomic_store_explicit(&g_test_has_app, -1, memory_order_release);
+    atomic_store_explicit(&g_test_app_hidden, -1, memory_order_release);
     atomic_store_explicit(&g_test_install_timeout_ns, -1, memory_order_release);
     atomic_store_explicit(&g_test_install_dispatches, 0u, memory_order_release);
     g_test_use_pasteboard = false;
     g_test_pasteboard = nil;
     g_test_url_opener = nil;
     g_test_file_revealer = nil;
+    g_test_open_panel_factory = nil;
+    g_test_save_panel_factory = nil;
+    g_test_window_resolver = nil;
+    g_test_next_modal_event = nil;
+    g_test_send_modal_event = nil;
+    g_test_update_windows = nil;
+    g_test_post_modal_wakeup = nil;
+    g_test_repost_modal_event = nil;
+    g_test_beep = nil;
 }
 #endif
 

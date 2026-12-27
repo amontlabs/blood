@@ -997,32 +997,32 @@ static void test_dialogs_badge_and_shared_extension_vectors(void) {
     uint64_t len = 0;
 
     /* Invalid out-params, flags, and text args fail before NSApp check. */
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, NULL, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, NULL, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open NULL tok");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, NULL) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, NULL) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open NULL len");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open aliased out");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0u, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open empty flags");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, 8u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, 8u, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open unknown flag");
-    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0u, &tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "save aliased out");
 
     const uint8_t nulTxt[] = { 'a', 0u, 'b' };
     const uint8_t badUtf8[] = { 0xffu, 0xfeu };
-    CHECK(blood_ui_desktop_open_files(nulTxt, sizeof(nulTxt), NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(nulTxt, sizeof(nulTxt), NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 42u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open title NUL");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, badUtf8, sizeof(badUtf8), NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, badUtf8, sizeof(badUtf8), NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open prompt bad UTF-8");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open dir NUL");
-    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), NULL, 0, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), NULL, 0, 42u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "save default_name NUL");
-    CHECK(blood_ui_desktop_open_files(NULL, 1, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 1, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open NULL nonzero title");
-    CHECK(blood_ui_desktop_open_files((const uint8_t *)"x", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files((const uint8_t *)"x", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "open oversized title");
 
     /* Kept in lockstep with `shared_valid_exts` / `shared_invalid_exts` in `desktop_tests.blood`. */
@@ -1041,16 +1041,20 @@ static void test_dialogs_badge_and_shared_extension_vectors(void) {
         tok = 0xdeadULL; len = 0xbeefULL;
         int32_t orc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0,
                                                   (const uint8_t *)validExts[i], strlen(validExts[i]),
-                                                  BLOOD_DESKTOP_OPEN_FILES, &tok, &len);
+                                                  BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len);
         CHECK(orc == BLOOD_DESKTOP_ERR_NO_APP && tok == 0 && len == 0, validExts[i]);
         tok = 0xdeadULL; len = 0xbeefULL;
         int32_t src = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
                                                  (const uint8_t *)validExts[i], strlen(validExts[i]),
-                                                 &tok, &len);
+                                                 0u, &tok, &len);
         CHECK(src == BLOOD_DESKTOP_ERR_NO_APP && tok == 0 && len == 0, validExts[i]);
     }
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_NO_APP,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_NO_APP,
           "empty extension list reaches NO_APP");
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, 42u, &tok, &len) == BLOOD_DESKTOP_ERR_NO_APP,
+          "nonzero parent reaches NO_APP when headless");
+    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 42u, &tok, &len) == BLOOD_DESKTOP_ERR_NO_APP,
+          "nonzero parent save reaches NO_APP when headless");
 
     const char *invalidExts[] = {
         ".png",
@@ -1075,21 +1079,21 @@ static void test_dialogs_badge_and_shared_extension_vectors(void) {
         tok = 0xdeadULL; len = 0xbeefULL;
         int32_t orc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0,
                                                   (const uint8_t *)invalidExts[i], strlen(invalidExts[i]),
-                                                  BLOOD_DESKTOP_OPEN_FILES, &tok, &len);
+                                                  BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len);
         CHECK(orc == BLOOD_DESKTOP_ERR_INVALID_ARG && tok == 0 && len == 0, invalidExts[i]);
         tok = 0xdeadULL; len = 0xbeefULL;
         int32_t src = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
                                                  (const uint8_t *)invalidExts[i], strlen(invalidExts[i]),
-                                                 &tok, &len);
+                                                 0u, &tok, &len);
         CHECK(src == BLOOD_DESKTOP_ERR_INVALID_ARG && tok == 0 && len == 0, invalidExts[i]);
     }
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "ext NUL");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, badUtf8, sizeof(badUtf8), BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, badUtf8, sizeof(badUtf8), BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "ext bad UTF-8");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 3, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 3, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "ext NULL nonzero");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, (const uint8_t *)"a", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
+    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, (const uint8_t *)"a", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
           "ext over cap");
 
     /* Dock badge validation & headless NO_APP on main thread. */
@@ -1840,6 +1844,551 @@ static void test_reveal_file_and_dismiss_notification(void) {
     CHECK([c.removedDeliveredIds.lastObject isEqualToString:@"d4"], "bg dismiss removed delivered on main");
 }
 
+@interface FakeParentWindow : NSObject
+@property (nonatomic, assign, getter=isVisible) BOOL visible;
+@property (nonatomic, assign, getter=isMiniaturized) BOOL miniaturized;
+@property (nonatomic, assign, getter=isSheet) BOOL sheet;
+@property (nonatomic, assign) BOOL worksWhenModal;
+@property (nonatomic, weak) id sheetParent;
+@property (nonatomic, weak) id parentWindow;
+@property (nonatomic, strong) id attachedSheet;
+@property (nonatomic, strong) id lingeringSheet;
+@property (nonatomic, assign) int endSheetCalls;
+@property (nonatomic, assign) NSModalResponse lastEndSheetCode;
+@property (nonatomic, assign) BOOL invokeCompletionOnEndSheet;
+@property (nonatomic, assign) BOOL throwOnEndSheet;
+@property (nonatomic, copy) void (^pendingCompletion)(NSModalResponse);
+- (NSArray *)sheets;
+- (void)endSheet:(id)sheetWindow returnCode:(NSModalResponse)returnCode;
+@end
+
+@implementation FakeParentWindow
+- (BOOL)isKindOfClass:(Class)aClass {
+    return aClass == [NSWindow class] || [super isKindOfClass:aClass];
+}
+
+- (NSArray *)sheets {
+    NSMutableArray *list = [NSMutableArray array];
+    if (self.attachedSheet != nil) [list addObject:self.attachedSheet];
+    if (self.lingeringSheet != nil && self.lingeringSheet != self.attachedSheet) {
+        [list addObject:self.lingeringSheet];
+    }
+    return list;
+}
+
+- (void)endSheet:(id)sheetWindow returnCode:(NSModalResponse)returnCode {
+    CHECK([NSThread isMainThread], "endSheet must run on main thread");
+    self.endSheetCalls += 1;
+    self.lastEndSheetCode = returnCode;
+    if (self.throwOnEndSheet) {
+        @throw [NSException exceptionWithName:@"FakeWindowError" reason:@"endSheet" userInfo:nil];
+    }
+    if (self.attachedSheet == sheetWindow) {
+        self.attachedSheet = nil;
+    }
+    if (self.lingeringSheet == sheetWindow) {
+        self.lingeringSheet = nil;
+    }
+    if (self.invokeCompletionOnEndSheet && self.pendingCompletion != nil) {
+        void (^cb)(NSModalResponse) = self.pendingCompletion;
+        self.pendingCompletion = nil;
+        cb(returnCode);
+    }
+}
+@end
+
+@interface FakePumpEvent : NSObject
+@property (nonatomic, assign) NSEventType type;
+@property (nonatomic, assign) short subtype;
+@property (nonatomic, strong) id window;
+@end
+
+@implementation FakePumpEvent
+@end
+
+@interface FakeDialogPanel : NSObject
+@property (nonatomic, assign) BOOL canChooseFiles;
+@property (nonatomic, assign) BOOL canChooseDirectories;
+@property (nonatomic, assign) BOOL allowsMultipleSelection;
+@property (nonatomic, assign) BOOL resolvesAliases;
+@property (nonatomic, assign) BOOL canCreateDirectories;
+@property (nonatomic, assign) BOOL preventsApplicationTerminationWhenModal;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *prompt;
+@property (nonatomic, strong) NSURL *directoryURL;
+@property (nonatomic, copy) NSString *nameFieldStringValue;
+@property (nonatomic, copy) NSArray *allowedContentTypes;
+@property (nonatomic, strong) NSArray<NSURL *> *URLs;
+@property (nonatomic, strong) NSURL *URL;
+@property (nonatomic, assign) NSModalResponse nextResponse;
+@property (nonatomic, assign) BOOL syncCompleteSheet;
+@property (nonatomic, assign) BOOL throwOnBeginSheet;
+@property (nonatomic, assign) BOOL throwOnRunModal;
+@property (nonatomic, assign) BOOL throwOnCancel;
+@property (nonatomic, assign) int runModalCalls;
+@property (nonatomic, assign) int beginSheetCalls;
+@property (nonatomic, assign) int cancelCalls;
+@property (nonatomic, assign) int orderOutCalls;
+@property (nonatomic, weak) FakeParentWindow *lastSheetParent;
+@property (nonatomic, copy) void (^savedCompletion)(NSModalResponse);
+- (NSModalResponse)runModal;
+- (void)beginSheetModalForWindow:(id)sheetWindow completionHandler:(void (^)(NSModalResponse))handler;
+- (void)cancel:(id)sender;
+- (void)orderOut:(id)sender;
+@end
+
+@implementation FakeDialogPanel
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        /* Mirrors AppKit's NSSavePanel default (`YES`), so tests verify desktop_mac.m sets `NO`. */
+        _preventsApplicationTerminationWhenModal = YES;
+    }
+    return self;
+}
+
+- (NSModalResponse)runModal {
+    CHECK([NSThread isMainThread], "runModal must run on main thread");
+    self.runModalCalls += 1;
+    if (self.throwOnRunModal) {
+        @throw [NSException exceptionWithName:@"FakePanelError" reason:@"runModal" userInfo:nil];
+    }
+    return self.nextResponse;
+}
+
+- (void)beginSheetModalForWindow:(id)sheetWindow completionHandler:(void (^)(NSModalResponse))handler {
+    CHECK([NSThread isMainThread], "beginSheetModalForWindow must run on main thread");
+    self.beginSheetCalls += 1;
+    if (self.throwOnBeginSheet) {
+        @throw [NSException exceptionWithName:@"FakePanelError" reason:@"beginSheet" userInfo:nil];
+    }
+    FakeParentWindow *pw = (FakeParentWindow *)sheetWindow;
+    self.lastSheetParent = pw;
+    pw.attachedSheet = self;
+    self.savedCompletion = handler;
+    pw.pendingCompletion = handler;
+    if (self.syncCompleteSheet) {
+        pw.attachedSheet = nil;
+        pw.pendingCompletion = nil;
+        self.savedCompletion = nil;
+        handler(self.nextResponse);
+    }
+}
+
+- (void)cancel:(__unused id)sender {
+    CHECK([NSThread isMainThread], "cancel must run on main thread");
+    self.cancelCalls += 1;
+    if (self.throwOnCancel) {
+        @throw [NSException exceptionWithName:@"FakePanelError" reason:@"cancel" userInfo:nil];
+    }
+}
+
+- (void)orderOut:(__unused id)sender {
+    CHECK([NSThread isMainThread], "orderOut must run on main thread");
+    self.orderOutCalls += 1;
+}
+@end
+
+static FakePumpEvent *make_fake_event(NSEventType type, short subtype, id win) {
+    FakePumpEvent *e = [[FakePumpEvent alloc] init];
+    e.type = type;
+    e.subtype = subtype;
+    e.window = win;
+    return e;
+}
+
+static void test_panel_sheet_attachment_and_fallbacks(void) {
+    blood_ui_desktop_test_reset();
+    blood_ui_desktop_test_set_has_app(1);
+    blood_ui_desktop_test_set_app_hidden(0);
+
+    __block FakeDialogPanel *nextOpen = nil;
+    __block FakeDialogPanel *nextSave = nil;
+    __block id resolvedWin = nil;
+    __block uint64_t lastResolvedHandle = 0u;
+    __block int nextEventCalls = 0;
+    __block int sendEventCalls = 0;
+    __block int updateWindowsCalls = 0;
+    __block int wakeupCalls = 0;
+    __block int repostCalls = 0;
+    __block int beepCalls = 0;
+    __block NSEvent *lastRepostedEvent = nil;
+    __block NSMutableArray *sentEvents = [NSMutableArray array];
+    __block NSEvent *(^onNextEvent)(void) = nil;
+    __block void (^onSendEvent)(NSEvent *ev) = nil;
+
+    blood_ui_desktop_test_set_open_panel_factory(^id { return nextOpen; });
+    blood_ui_desktop_test_set_save_panel_factory(^id { return nextSave; });
+    blood_ui_desktop_test_set_sheet_pump_hooks(
+        ^NSEvent *{
+            CHECK([NSThread isMainThread], "nextModalEvent must run on main thread");
+            nextEventCalls += 1;
+            return (onNextEvent != nil) ? onNextEvent() : nil;
+        },
+        ^(NSEvent *ev) {
+            CHECK([NSThread isMainThread], "sendModalEvent must run on main thread");
+            sendEventCalls += 1;
+            [sentEvents addObject:ev];
+            if (onSendEvent != nil) {
+                onSendEvent(ev);
+            }
+        },
+        ^{
+            CHECK([NSThread isMainThread], "updateWindows must run on main thread");
+            updateWindowsCalls += 1;
+        },
+        ^{
+            CHECK([NSThread isMainThread], "postModalWakeup must run on main thread");
+            wakeupCalls += 1;
+        },
+        ^(NSEvent *ev) {
+            CHECK([NSThread isMainThread], "repostModalEvent must run on main thread");
+            repostCalls += 1;
+            lastRepostedEvent = ev;
+        },
+        ^{
+            CHECK([NSThread isMainThread], "beep must run on main thread");
+            beepCalls += 1;
+        }
+    );
+
+    uint64_t tok = 0u;
+    uint64_t len = 0u;
+
+    /* 1. Standalone weak fallback (g_test_window_resolver == nil) with parent != 0 returns NULL
+     *    from weak blood_mac_nswindow and falls back cleanly to [panel runModal]. */
+    nextOpen = [[FakeDialogPanel alloc] init];
+    nextOpen.nextResponse = NSModalResponseOK;
+    nextOpen.URLs = @[[NSURL fileURLWithPath:@"/tmp/weak_fallback.txt"]];
+    int32_t rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                             BLOOD_DESKTOP_OPEN_FILES, 42u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_OK && tok != 0u && len > 0u, "standalone weak fallback open OK");
+    CHECK(nextOpen.runModalCalls == 1 && nextOpen.beginSheetCalls == 0 && nextEventCalls == 0,
+          "standalone weak fallback used runModal");
+    blood_ui_desktop_result_free(tok);
+
+    /* Now install the window resolver hook for controlled window-state tests. */
+    blood_ui_desktop_test_set_window_resolver(^id(uint64_t host) {
+        CHECK([NSThread isMainThread], "window resolver must run on main thread");
+        lastResolvedHandle = host;
+        return resolvedWin;
+    });
+
+    /* 2. parent == 0 uses [panel runModal] without calling resolver or pump hooks. */
+    nextOpen = [[FakeDialogPanel alloc] init];
+    nextOpen.nextResponse = NSModalResponseOK;
+    nextOpen.URLs = @[[NSURL fileURLWithPath:@"/tmp/a.txt"], [NSURL fileURLWithPath:@"/tmp/b.txt"]];
+    lastResolvedHandle = 999u;
+    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                     BLOOD_DESKTOP_OPEN_FILES | BLOOD_DESKTOP_OPEN_MULTI,
+                                     0u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_OK && tok != 0u && len > 0u, "parent==0 open OK");
+    CHECK(nextOpen.runModalCalls == 1 && nextOpen.beginSheetCalls == 0, "parent==0 used runModal");
+    CHECK(lastResolvedHandle == 999u && nextEventCalls == 0, "parent==0 skipped resolver and pump");
+    NSData *openBytes = copy_and_free_token(tok, len);
+    const char expectedOpen[] = "/tmp/a.txt\0/tmp/b.txt";
+    CHECK(openBytes.length == sizeof(expectedOpen) - 1u &&
+          memcmp(openBytes.bytes, expectedOpen, sizeof(expectedOpen) - 1u) == 0,
+          "parent==0 open multi-URL payload matches");
+
+    /* 3. parent != 0 fallback checks: NSApp.isHidden, nil, non-NSWindow, !isVisible,
+     *    isMiniaturized, attachedSheet != nil, isSheet, and sheets.count > 0. */
+    FakeParentWindow *pw = [[FakeParentWindow alloc] init];
+    pw.visible = YES;
+    resolvedWin = pw;
+
+    blood_ui_desktop_test_set_app_hidden(1);
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    lastResolvedHandle = 555u;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 76u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0 && lastResolvedHandle == 555u,
+          "NSApp.isHidden fell back to runModal before resolving");
+    blood_ui_desktop_test_set_app_hidden(0);
+
+    resolvedWin = nil;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 77u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && tok == 0u && len == 0u, "nil resolved save cancelled");
+    CHECK(lastResolvedHandle == 77u && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "nil resolved window fell back to runModal");
+
+    resolvedWin = @"not-an-nswindow";
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 78u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "non-NSWindow resolved value fell back to runModal");
+
+    resolvedWin = pw;
+    pw.visible = NO;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 88u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "hidden parent fell back to runModal");
+
+    pw.visible = YES;
+    pw.miniaturized = YES;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 89u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "miniaturized parent fell back to runModal");
+
+    FakeDialogPanel *otherSheet = [[FakeDialogPanel alloc] init];
+    pw.miniaturized = NO;
+    pw.attachedSheet = otherSheet;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 90u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "parent with attachedSheet fell back to runModal");
+    pw.attachedSheet = nil;
+
+    pw.sheet = YES;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 91u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "sheet parent (win.isSheet) fell back to runModal");
+    pw.sheet = NO;
+
+    pw.lingeringSheet = otherSheet;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.nextResponse = NSModalResponseCancel;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 92u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && nextSave.runModalCalls == 1 && nextSave.beginSheetCalls == 0,
+          "parent with win.sheets.count > 0 fell back to runModal");
+    pw.lingeringSheet = nil;
+
+    /* 4. Visible parent attaches sheet, sets preventsApplicationTerminationWhenModal = NO,
+     *    filters events properly (forwards panel/child/subsheet/worksWhenModal/system,
+     *    beeps blocked mousedown/keydown, swallows blocked mouseup/scroll), orders out on exit,
+     *    and never calls [panel cancel:nil] on normal completionHandler. */
+    nextEventCalls = 0; sendEventCalls = 0; updateWindowsCalls = 0; wakeupCalls = 0; repostCalls = 0; beepCalls = 0;
+    [sentEvents removeAllObjects];
+    nextOpen = [[FakeDialogPanel alloc] init];
+    nextOpen.URLs = @[[NSURL fileURLWithPath:@"/tmp/sheet_open.txt"]];
+
+    FakeParentWindow *otherAppWin = [[FakeParentWindow alloc] init];
+    FakeParentWindow *alertWin = [[FakeParentWindow alloc] init];
+    alertWin.worksWhenModal = YES;
+    FakeParentWindow *subSheetWin = [[FakeParentWindow alloc] init];
+    subSheetWin.sheetParent = nextOpen;
+    FakeParentWindow *childPopoverWin = [[FakeParentWindow alloc] init];
+    childPopoverWin.parentWindow = nextOpen;
+
+    NSArray *scriptedEvents = @[
+        make_fake_event(NSEventTypeLeftMouseDown, 0, nextOpen),       /* forwarded (panel) */
+        make_fake_event(NSEventTypeKeyDown, 0, subSheetWin),          /* forwarded (sheetParent == panel) */
+        make_fake_event(NSEventTypeLeftMouseDown, 0, childPopoverWin),/* forwarded (parentWindow == panel) */
+        make_fake_event(NSEventTypeKeyDown, 0, alertWin),             /* forwarded (worksWhenModal) */
+        make_fake_event(NSEventTypeAppKitDefined, 0, otherAppWin),    /* forwarded (non-input system event) */
+        make_fake_event(NSEventTypeLeftMouseDown, 0, otherAppWin),    /* blocked + beep */
+        make_fake_event(NSEventTypeKeyDown, 0, otherAppWin),          /* blocked + beep */
+        make_fake_event(NSEventTypeLeftMouseUp, 0, otherAppWin),      /* blocked, silent */
+        make_fake_event(NSEventTypeScrollWheel, 0, otherAppWin),      /* blocked, silent */
+    ];
+    __block NSUInteger evIdx = 0;
+    onSendEvent = nil;
+    onNextEvent = ^NSEvent *{
+        if (evIdx < scriptedEvents.count) {
+            return (NSEvent *)scriptedEvents[evIdx++];
+        }
+        /* Complete while waiting == YES -> posts exactly one 0x4244 wakeup. */
+        pw.attachedSheet = nil;
+        void (^cb)(NSModalResponse) = nextOpen.savedCompletion;
+        nextOpen.savedCompletion = nil;
+        cb(NSModalResponseOK);
+        return (NSEvent *)make_fake_event(NSEventTypeApplicationDefined, (short)0x4244, nil);
+    };
+    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                     BLOOD_DESKTOP_OPEN_FILES, 101u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_OK && tok != 0u && len > 0u, "sheet open OK");
+    CHECK(nextOpen.preventsApplicationTerminationWhenModal == NO, "open sheet clears preventsApplicationTerminationWhenModal");
+    CHECK(nextOpen.beginSheetCalls == 1 && nextOpen.runModalCalls == 0 && nextOpen.lastSheetParent == pw,
+          "sheet open used beginSheetModalForWindow");
+    CHECK(sendEventCalls == 5 && updateWindowsCalls == 5 && beepCalls == 2 &&
+          wakeupCalls == 1 && repostCalls == 0 && nextOpen.cancelCalls == 0 && nextOpen.orderOutCalls == 1,
+          "filtered pump forwarded 5 allowed events, beeped 2, posted 1 wakeup, no redundant cancel, ordered out");
+    NSData *sheetOpenData = copy_and_free_token(tok, len);
+    NSString *sheetOpenStr = [[NSString alloc] initWithData:sheetOpenData encoding:NSUTF8StringEncoding];
+    CHECK([sheetOpenStr isEqualToString:@"/tmp/sheet_open.txt"], "sheet open path matches");
+
+    /* Back-to-back save panel: verify preventsApplicationTerminationWhenModal == NO & clean OK. */
+    nextEventCalls = 0; sendEventCalls = 0; wakeupCalls = 0; repostCalls = 0;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.URL = [NSURL fileURLWithPath:@"/tmp/sheet_save.md"];
+    FakePumpEvent *extraRealEvent = make_fake_event(NSEventTypeMouseMoved, 0, nextSave);
+    onNextEvent = ^NSEvent *{
+        /* Complete while waiting == YES, but simulate a real event returning before 0x4244 -> must repost real event! */
+        pw.attachedSheet = nil;
+        void (^cb)(NSModalResponse) = nextSave.savedCompletion;
+        nextSave.savedCompletion = nil;
+        cb(NSModalResponseOK);
+        return (NSEvent *)extraRealEvent;
+    };
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0,
+                                    (const uint8_t *)"out.md", 6,
+                                    (const uint8_t *)"md", 2,
+                                    102u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_OK && tok != 0u && len > 0u, "sheet save OK");
+    CHECK(nextSave.preventsApplicationTerminationWhenModal == NO, "save sheet clears preventsApplicationTerminationWhenModal");
+    CHECK(repostCalls == 1 && lastRepostedEvent == (NSEvent *)extraRealEvent && sendEventCalls == 0 &&
+          nextSave.cancelCalls == 0 && nextSave.orderOutCalls == 1,
+          "non-wakeup event after done reposted at start without dispatching");
+    NSData *sheetSaveData = copy_and_free_token(tok, len);
+    NSString *sheetSaveStr = [[NSString alloc] initWithData:sheetSaveData encoding:NSUTF8StringEncoding];
+    CHECK([sheetSaveStr isEqualToString:@"/tmp/sheet_save.md"], "sheet save path matches");
+
+    /* 5. Synchronous completion inside beginSheetModalForWindow: ZERO pump calls, ZERO wakeups! */
+    nextEventCalls = 0; sendEventCalls = 0; wakeupCalls = 0;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.syncCompleteSheet = YES;
+    nextSave.nextResponse = NSModalResponseOK;
+    nextSave.URL = [NSURL fileURLWithPath:@"/tmp/sync_sheet.txt"];
+    onNextEvent = nil;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 103u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_OK && tok != 0u && len > 0u, "sync sheet save OK");
+    CHECK(nextSave.beginSheetCalls == 1 && nextEventCalls == 0 && wakeupCalls == 0 &&
+          nextSave.cancelCalls == 0 && nextSave.orderOutCalls == 1,
+          "sync completion posts zero wakeups, skips pump, and orders out");
+    blood_ui_desktop_result_free(tok);
+
+    /* 6. Nested modal (NSAlert inside sendEvent while waiting == NO): parent closes mid-alert ->
+     *    ZERO wakeups posted (waiting == NO!), inner alert finishes intact, [panel cancel:nil] called
+     *    once, outer loop exits immediately, and late completion posts ZERO wakeups! */
+    nextEventCalls = 0; sendEventCalls = 0; wakeupCalls = 0;
+    pw.endSheetCalls = 0;
+    pw.invokeCompletionOnEndSheet = NO;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.URL = [NSURL fileURLWithPath:@"/tmp/nested_modal.txt"];
+    __block BOOL innerModalCompletedNormally = NO;
+    __block void (^lateCompletion)(NSModalResponse) = nil;
+    onNextEvent = ^NSEvent *{
+        return (NSEvent *)make_fake_event(NSEventTypeLeftMouseDown, 0, nextSave);
+    };
+    onSendEvent = ^(__unused NSEvent *ev) {
+        /* Inside sendEvent, waiting == NO (simulates nested NSAlert running). */
+        lateCompletion = nextSave.savedCompletion;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowWillCloseNotification object:pw];
+        innerModalCompletedNormally = YES;
+    };
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 104u, &tok, &len);
+    onSendEvent = nil;
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && tok == 0u && len == 0u, "nested modal parent close cancels outer sheet");
+    CHECK(innerModalCompletedNormally && nextEventCalls == 1 && sendEventCalls == 1,
+          "inner modal finished intact and outer loop exited immediately");
+    CHECK(wakeupCalls == 0, "non-waiting completion must post zero 0x4244 wakeups");
+    CHECK(nextSave.cancelCalls == 1 && pw.endSheetCalls == 1 && pw.lastEndSheetCode == NSModalResponseCancel,
+          "parent close cancelled panel once and ended attached sheet");
+    CHECK(lateCompletion != nil, "captured late completion handler");
+    lateCompletion(NSModalResponseOK);
+    CHECK(wakeupCalls == 0, "late completion after done must post zero 0x4244 wakeups");
+
+    /* 7. Mid-sheet NSWindowDidEndSheetNotification (e.g. parent orderOut: / external end without
+     *    completionHandler): finishes cleanly AND calls [panel cancel:nil] once in @finally! */
+    wakeupCalls = 0; nextEventCalls = 0;
+    pw.endSheetCalls = 0;
+    nextOpen = [[FakeDialogPanel alloc] init];
+    onNextEvent = ^NSEvent *{
+        pw.attachedSheet = nil;
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidEndSheetNotification object:pw];
+        return (NSEvent *)make_fake_event(NSEventTypeApplicationDefined, (short)0x4244, nil);
+    };
+    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                     BLOOD_DESKTOP_OPEN_FILES, 105u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && tok == 0u && len == 0u, "DidEndSheet cancels sheet cleanly");
+    CHECK(wakeupCalls == 1 && nextOpen.cancelCalls == 1 && nextOpen.orderOutCalls == 1,
+          "DidEndSheet woke pump, called cancel once in @finally (handler never ran), and ordered out");
+
+    /* 8. NSApplicationWillTerminateNotification cancels cleanly even when cancel:/endSheet: throw. */
+    wakeupCalls = 0;
+    pw.endSheetCalls = 0;
+    pw.throwOnEndSheet = YES;
+    nextOpen = [[FakeDialogPanel alloc] init];
+    nextOpen.throwOnCancel = YES;
+    onNextEvent = ^NSEvent *{
+        [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationWillTerminateNotification object:nil];
+        return (NSEvent *)make_fake_event(NSEventTypeApplicationDefined, (short)0x4244, nil);
+    };
+    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                     BLOOD_DESKTOP_OPEN_FILES, 106u, &tok, &len);
+    pw.throwOnEndSheet = NO;
+    pw.attachedSheet = nil;
+    CHECK(rc == BLOOD_DESKTOP_CANCELLED && tok == 0u && len == 0u, "app terminate cancels sheet even if cancel/endSheet throw");
+    CHECK(nextOpen.cancelCalls == 1 && pw.endSheetCalls >= 1 && wakeupCalls == 1 && nextOpen.orderOutCalls == 1,
+          "app terminate attempted cancel once, ended sheet, woke pump, and ordered out");
+
+    /* 9. Failure paths: beginSheet throw, runModal throw; all 3 observers removed cleanly. */
+    pw.endSheetCalls = 0;
+    wakeupCalls = 0;
+    nextSave = [[FakeDialogPanel alloc] init];
+    nextSave.throwOnBeginSheet = YES;
+    rc = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 108u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_ERR_FAILED && tok == 0u && len == 0u, "beginSheet exception returns ERR_FAILED");
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowWillCloseNotification object:pw];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidEndSheetNotification object:pw];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSApplicationWillTerminateNotification object:nil];
+    CHECK(pw.endSheetCalls == 0 && wakeupCalls == 0, "all 3 observers removed cleanly on exception");
+
+    nextOpen = [[FakeDialogPanel alloc] init];
+    nextOpen.throwOnRunModal = YES;
+    rc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                     BLOOD_DESKTOP_OPEN_FILES, 0u, &tok, &len);
+    CHECK(rc == BLOOD_DESKTOP_ERR_FAILED && tok == 0u && len == 0u, "runModal exception returns ERR_FAILED");
+
+    /* 10. Off-main-thread async sheet completion via dispatch_async(dispatch_get_main_queue(), ...)
+     *     with syncCompleteSheet = NO: proves desktop_run_on_main_runloop_sync does NOT hold
+     *     libdispatch's serial main queue while the modal pump runs! */
+    wakeupCalls = 0;
+    nextOpen = [[FakeDialogPanel alloc] init];
+    nextOpen.syncCompleteSheet = NO;
+    nextOpen.URLs = @[[NSURL fileURLWithPath:@"/tmp/bg_async_sheet.txt"]];
+    __block BOOL queuedMainCompletion = NO;
+    __block BOOL ranMainCompletion = NO;
+    onNextEvent = ^NSEvent *{
+        if (!queuedMainCompletion) {
+            queuedMainCompletion = YES;
+            FakeDialogPanel *p = nextOpen;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CHECK([NSThread isMainThread], "async completion runs on main queue");
+                ranMainCompletion = YES;
+                pw.attachedSheet = nil;
+                void (^cb)(NSModalResponse) = p.savedCompletion;
+                p.savedCompletion = nil;
+                cb(NSModalResponseOK);
+            });
+        }
+        /* Pump the main CFRunLoop once; if the dialog were running inside
+         * dispatch_sync(dispatch_get_main_queue(), ...), the queued main-queue completion
+         * would never fire and this loop would deadlock! */
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        return (NSEvent *)make_fake_event(NSEventTypeApplicationDefined, (short)0x4244, nil);
+    };
+    __block _Atomic bool bgDone = false;
+    __block int32_t bgRc = BLOOD_DESKTOP_ERR_FAILED;
+    __block uint64_t bgTok = 0u;
+    __block uint64_t bgLen = 0u;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        bgRc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                                           BLOOD_DESKTOP_OPEN_FILES, 109u, &bgTok, &bgLen);
+        atomic_store_explicit(&bgDone, true, memory_order_release);
+    });
+    pump_main_until(^BOOL { return atomic_load_explicit(&bgDone, memory_order_acquire); },
+                    2.0, "off-main async sheet open without main-queue deadlock");
+    CHECK(ranMainCompletion, "dispatch_async(main_queue) drained during off-main sheet modal pump");
+    CHECK(bgRc == BLOOD_DESKTOP_OK && bgTok != 0u && bgLen > 0u, "off-main async sheet open OK");
+    CHECK(nextOpen.beginSheetCalls == 1 && nextOpen.lastSheetParent == pw &&
+          wakeupCalls == 1 && nextOpen.cancelCalls == 0,
+          "off-main async sheet ran filtered pump on main thread");
+    NSData *bgData = copy_and_free_token(bgTok, bgLen);
+    NSString *bgStr = [[NSString alloc] initWithData:bgData encoding:NSUTF8StringEncoding];
+    CHECK([bgStr isEqualToString:@"/tmp/bg_async_sheet.txt"], "off-main async sheet path matches");
+}
+
 int main(void) {
     @autoreleasepool {
         test_bundle_guard_and_nil_center();
@@ -1856,6 +2405,7 @@ int main(void) {
         test_clipboard_files_and_png();
         test_shared_url_vectors_and_opener();
         test_dialogs_badge_and_shared_extension_vectors();
+        test_panel_sheet_attachment_and_fallbacks();
         blood_ui_desktop_test_reset();
     }
     printf("desktop_mac_tests=ok\n");

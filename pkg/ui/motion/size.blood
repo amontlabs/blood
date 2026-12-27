@@ -36,7 +36,10 @@ fn Tracks.axis(mut t: Tracks, id: ui.Id, p: ui.Prop, dim: ui.Sizing, x: f32, vel
 pub fn Tracks.start_sizes(mut t: Tracks, d: Decl, prev: Shown, now: u64,
     kind: FrameKind, mut out: SizeInputs) {
     if t.morph.pending { t.morph.match_rows(d) }
-    if !t.sizing && (!(t.pref is .Full) || (d.sprung.len() == 0 && !t.morph.pending)) { return }
+    if !t.sizing && (!(t.pref is .Full) || (d.sprung.len() == 0 && !t.morph.pending)) {
+        if t.morph.pending && !(t.pref is .Instant) { refresh_dups(mut t, d.id) }
+        return
+    }
     t.was.fill(prev.id)
     refresh_dups(mut t, d.id)
     out.active.clear()

@@ -56,4 +56,4 @@ Applies only to `amontlabs/blood` on `ravine`. Before cutting a `pr/*` branch, r
 - Rebase `ravine` linearly onto upstream release tags (for example, `v0.0.22`); never merge `upstream` into `ravine`.
 - Cut every `pr/<topic>` branch from `upstream/dev` with one coherent change per branch; follow [`UPSTREAMING.md`](UPSTREAMING.md).
 - Update [`RAVINE.md`](RAVINE.md) in its own commit on `ravine` so code commits cherry-pick cleanly to `pr/*`.
-- Run `sh tools/kaizen-check --strict`, `blood check pkg/ui/ pkg/ui/app/`, `blood lint pkg/ui/ pkg/ui/app/`, and affected tests (including `mac_smoke_tests.blood` on macOS changes) before tagging `ravine-v<upstream>-r<N>`.
+- Run `sh tools/kaizen-check --strict`, `blood check pkg/ui/ pkg/ui/app/ std/rt/`, `blood lint pkg/ui/ pkg/ui/app/ std/rt/`, and affected tests (including `mac_smoke_tests.blood` on macOS changes) before tagging `ravine-v<upstream>-r<N>`.

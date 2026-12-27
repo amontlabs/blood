@@ -6,7 +6,7 @@ For upstream's own rules, also read [`AGENTS.md`](AGENTS.md), [`docs/blood-style
 
 ## 1. What to upstream vs. keep outside the fork
 
-- **Upstream** general bug fixes, idle/CPU wins, and clean layout-compatible platform parity fixes in `pkg/ui`, `pkg/ui/app`, and `std/rt` (preserving existing wire/binary struct sizes; additive host entrypoints and repurposed struct padding fields are allowed).
+- **Upstream** general bug fixes, idle/CPU wins, and clean layout-compatible platform parity fixes in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and `std/rt` (preserving existing wire/binary struct sizes; additive host entrypoints and repurposed struct padding fields are allowed).
 - **Keep outside the fork (in Ravine's own macOS shim)** anything application-specific or macOS-shell opinionated (custom `NSMenu`, `NSStatusItem`, `WKWebView` preview windows, hosted `NSSecureTextField`, `NSTextView` panes, custom Metal material shaders — while generic precompiled `.metallib` registration APIs are allowed).
 - **Confront gaps from first principles before patching `pkg/ui`.** Never patch Blood to imitate another toolkit's pattern when an idiomatic Blood solution already exists with zero fork diff.
 - **One coherent change per PR and per commit.** Keep diffs surgical and minimal; update matching `///` doc comments and `pkg/ui/AGENTS.md` in the same commit.

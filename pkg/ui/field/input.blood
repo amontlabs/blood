@@ -72,13 +72,22 @@ fn FieldPointer.repeated(p: FieldPointer, x: f32, ns: u64) -> bool {
 
 /// `at` is a byte offset returned by `hit`. Double-click then drag extends
 /// by whole words in either direction. Triple-click selects the entire line.
-pub fn TextField.press(mut f: TextField, at: u64, x: f32, extend: bool, ns: u64) {
+/// When `click_count > 0` (for example AppKit `[NSEvent clickCount]`), honors
+/// the host click count directly; `0` falls back to the 450 ms / 4 pt timer.
+pub fn TextField.press(mut f: TextField, at: u64, x: f32, extend: bool, ns: u64, click_count: u8 = 0u8) {
     let p = f.pointer
-    let again = !extend && p.repeated(x, ns)
-    let clicks = if again { p.clicks % 3 + 1 } else { 1u32 }
+    let clicks: u32 = if extend {
+        1u32
+    } else if click_count > 0u8 {
+        ((click_count.to_u32() - 1u32) % 3u32) + 1u32
+    } else if p.repeated(x, ns) {
+        p.clicks % 3u32 + 1u32
+    } else {
+        1u32
+    }
     let caret = field_boundary(f.value, at, false)
-    let span = if clicks == 3 { FieldSelection { anchor: 0, caret: f.value.len } }
-        else if clicks == 2 { field_run(f.value, caret) }
+    let span = if clicks == 3u32 { FieldSelection { anchor: 0, caret: f.value.len } }
+        else if clicks == 2u32 { field_run(f.value, caret) }
         else { FieldSelection { anchor: if extend { f.selection.anchor } else { caret }, caret } }
     field_place(mut f, span.anchor, span.caret)
     f.pointer = FieldPointer { down: true, time: ns, x, clicks, origin: span }

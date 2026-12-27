@@ -52,9 +52,17 @@ pub const WHEEL_PHASE_MASK: u32 = 0x00070000u32
 pub const WHEEL_MOMENTUM_MASK: u32 = 0x00380000u32
 pub const WHEEL_PRECISE: u32 = 0x00400000u32
 
-/// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle).
+/// `EV_DOWN` / `EV_UP` `mods` packing (bits 16..17; `0` = Left, `1` = Right, `2` = Middle;
+/// matches `UI_BUTTON_SHIFT`/`UI_BUTTON_MASK` in `pkg/ui/ui_host_abi.h`).
 pub const BUTTON_SHIFT: u32 = 16u32
 pub const BUTTON_MASK: u32 = 0x00030000u32
+/// `EV_DOWN` `mods` bit 18 (`UI_MOD_INACTIVE` in `pkg/ui/ui_host_abi.h`): set when the press
+/// arrived while the window or application was inactive.
+pub const MOD_INACTIVE: u32 = 0x00040000u32
+/// `EV_DOWN` `mods` bits 19..22 (`UI_MOD_CLICK_COUNT_*` in `pkg/ui/ui_host_abi.h`): host
+/// multi-click count clamped to `0..=15` (`0` = unspecified, fall back to the engine timer).
+pub const MOD_CLICK_COUNT_SHIFT: u32 = 19u32
+pub const MOD_CLICK_COUNT_MASK: u32 = 0x00780000u32
 
 /// Decodes the pointer button from `EV_DOWN` / `EV_UP` `HostEvent.mods`.
 @budget(max_heap_allocs: 0)
@@ -66,11 +74,41 @@ pub fn button_from_mods(bits: u32) -> ui.Button {
     }
 }
 
+/// Whether an `EV_DOWN` `HostEvent.mods` reports a press delivered to an inactive window.
+@budget(max_heap_allocs: 0)
+pub fn inactive_from_mods(bits: u32) -> bool {
+    (bits & MOD_INACTIVE) != 0u32
+}
+
+/// Decodes the host click count (`0..=15`, `0` = unspecified) from `EV_DOWN` `HostEvent.mods`.
+@budget(max_heap_allocs: 0)
+pub fn click_count_from_mods(bits: u32) -> u8 {
+    ((bits & MOD_CLICK_COUNT_MASK) >> MOD_CLICK_COUNT_SHIFT).to_u8()
+}
+
+/// Packs modifier keys, pointer button, inactive-window flag, and clamped host click count
+/// (`0..=15`) into `EV_DOWN` `HostEvent.mods`.
+@budget(max_heap_allocs: 0)
+pub fn pack_down_mods(mods: ui.Mods, button: ui.Button, inactive: bool, click_count: u8) -> u32 {
+    let btn: u32 = match button {
+        ui.Button.Left => 0u32
+        ui.Button.Right => 1u32
+        ui.Button.Middle => 2u32
+    }
+    let cc: u32 = if click_count > 15u8 { 15u32 } else { click_count.to_u32() }
+    ui.engine.mac_mod_bits(mods)
+        | (btn << BUTTON_SHIFT)
+        | (if inactive { MOD_INACTIVE } else { 0u32 })
+        | (cc << MOD_CLICK_COUNT_SHIFT)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn input_meta_from_host(ev: HostEvent, now_ns: u64) -> InputMeta {
     let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { now_ns }
     if ev.kind == EV_DOWN || ev.kind == EV_UP {
-        InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns }
+        let inactive = ev.kind == EV_DOWN && inactive_from_mods(ev.mods)
+        let click_count = if ev.kind == EV_DOWN { click_count_from_mods(ev.mods) } else { 0u8 }
+        InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns, inactive, click_count }
     } else if ev.kind == EV_MOVE || ev.kind == EV_SCROLL {
         InputMeta { mods: mac_mods(ev.mods), time_ns }
     } else if ev.kind == EV_KEY {
@@ -484,7 +522,14 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
     } else if ev.kind == ui.engine.EV_MOVE {
         Option<ui.Input>.Some { value: ui.Input.Move { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
     } else if ev.kind == ui.engine.EV_DOWN {
-        Option<ui.Input>.Some { value: ui.Input.Down { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
+        Option<ui.Input>.Some {
+            value: ui.Input.Down {
+                x: ev.a.to_f32() / 16.0
+                y: ev.b.to_f32() / 16.0
+                inactive: ui.engine.inactive_from_mods(ev.mods)
+                click_count: ui.engine.click_count_from_mods(ev.mods)
+            }
+        }
     } else if ev.kind == ui.engine.EV_UP {
         Option<ui.Input>.Some { value: ui.Input.Up { x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0 } }
     } else if ev.kind == ui.engine.EV_SCROLL {
@@ -647,6 +692,10 @@ priv fn begin_host_dispatch<Msg: std.Clone>(
     ev: HostEvent,
     decoded: Option<ui.Input>,
 ) -> (bool, InputDriver, Pump<Msg>) {
+    if ev.kind == EV_FOCUS {
+        w.eph.swallowed_buttons = 0u8
+        return (false, InputDriver {}, .Done)
+    }
     if ev.kind == EV_KEY_UP {
         if ev.a <= 0 { return (false, InputDriver {}, .Done) }
         let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { w.now_ns }
@@ -1274,7 +1323,8 @@ pub fn mac_key(code: i32) -> ui.KeyIn {
 }
 
 /// `HostEvent.mods`: bit 0 Cmd, 1 Shift, 2 Option, 3 Ctrl (upper bits such as `EV_SCROLL`'s
-/// `WHEEL_*` bits 16..22 are ignored). Linux and Windows map Ctrl to Cmd and Super/Win to Ctrl,
+/// `WHEEL_*` bits 16..22 and `EV_DOWN`'s `BUTTON_*`/`MOD_INACTIVE`/`MOD_CLICK_COUNT_*` bits
+/// 16..22 are ignored). Linux and Windows map Ctrl to Cmd and Super/Win to Ctrl,
 /// so one binding table serves all three hosts.
 pub fn mac_mods(bits: u32) -> ui.Mods {
     ui.Mods { cmd: (bits & 1u32) != 0u32, shift: (bits & 2u32) != 0u32, opt: (bits & 4u32) != 0u32, ctrl: (bits & 8u32) != 0u32 }

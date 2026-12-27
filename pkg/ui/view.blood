@@ -1883,6 +1883,42 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
 }
 
+/// Returns the explicit `FirstClick` override attached directly to `node` (last mark wins), or `.None`.
+@budget(max_heap_allocs: 0)
+priv fn direct_first_click(d: ui.engine.Decl, node: u64) -> Option<ui.FirstClick> {
+    let n = d.marks.len()
+    if n == 0u64 || node > std.u32.MAX.to_u64() { return .None }
+    let target = node.to_u32()
+    let i = mark_lower_bound(d, target)
+    let found = 0u8
+    loop {
+        if i >= n || d.marks[i].node != target { break () }
+        let fc = d.marks[i].first_click
+        if fc != 0u8 { found = fc }
+        i = i + 1u64
+    }
+    if found == MARK_FIRST_CLICK_ACTS { .Some(ui.FirstClick.Acts) }
+    else if found == MARK_FIRST_CLICK_ACTIVATES { .Some(ui.FirstClick.Activates) }
+    else { .None }
+}
+
+/// Resolves the nearest explicit `View.first_click` override on `node` or any ancestor (`.None`
+/// inherits the window/scene default). O(depth * log M) only when `d.has_first_click` is true.
+@budget(max_heap_allocs: 0)
+fn node_first_click(d: ui.engine.Decl, node: u64) -> Option<ui.FirstClick> {
+    if !d.has_first_click || node >= d.len() { return .None }
+    let cur = node
+    let steps = 0u64
+    let limit = d.len()
+    loop {
+        if direct_first_click(d, cur) is .Some(mode) { return .Some(mode) }
+        let p = d.parent[cur]
+        if p == ui.NO_NODE || p.to_u64() >= limit || steps >= limit { return .None }
+        cur = p.to_u64()
+        steps = steps + 1u64
+    }
+}
+
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
 /// appending at the back, keeping declaration order among marks on the same `node`).
 pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {
@@ -2966,10 +3002,28 @@ pub fn View.on_key<Msg>(mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, move 
     v.memo_edit(node.to_u64())
 }
 
+namespace ui
+
+/// Policy for a pointer press delivered while the window or application was inactive.
+/// `Acts` delivers the press normally (default on `Scene` and `WindowSpec`); `Activates`
+/// swallows the inactive press and its drag/release sequence so clicking an inactive window
+/// activates it without firing controls, while individual nodes or subtrees can override via
+/// `View.first_click`.
+@derive(Copy, Eq, Hash, Show)
+pub enum FirstClick {
+    Acts
+    Activates
+}
+
 namespace ui.engine
 
-/// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
-/// of `Decl.bytes` from `value_at`.
+/// Encoded `Mark.first_click` states (`0` = inherit, `1` = `Acts`, `2` = `Activates`).
+pub const MARK_FIRST_CLICK_INHERIT: u8 = 0u8
+pub const MARK_FIRST_CLICK_ACTS: u8 = 1u8
+pub const MARK_FIRST_CLICK_ACTIVATES: u8 = 2u8
+
+/// What `View.describe` / `View.first_click` said about node `node`: its flags, optional value
+/// (`value_len` bytes of `Decl.bytes` from `value_at`), and optional inactive-click override.
 @derive(Copy)
 pub struct Mark {
     node: u32
@@ -2984,10 +3038,27 @@ pub struct Mark {
     flags: u8
     value_at: u32
     value_len: u32
+    first_click: u8 = 0u8
 }
 
 namespace ui
 
+/// Overrides the window's inactive-window first-click policy on the target node (open container,
+/// just-closed container, or leaf) and its descendants: `.Acts` lets an inactive click fire this
+/// control or row even in a `.Activates` window, while `.Activates` swallows inactive clicks even
+/// inside a `.Acts` window or ancestor.
+pub fn View.first_click<Msg>(mut v: ui.View<Msg>, mode: ui.FirstClick) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let code = match mode {
+        ui.FirstClick.Acts => ui.engine.MARK_FIRST_CLICK_ACTS
+        ui.FirstClick.Activates => ui.engine.MARK_FIRST_CLICK_ACTIVATES
+    }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, flags: 0u8, value_at: 0u32, value_len: 0u32, first_click: code,
+    })
+    v.decl.has_first_click = true
+    v.memo_edit(node.to_u64())
+}
 /// Omit the target node (open container, just-closed container, or leaf) and its paint-only
 /// subtree from accessibility hit testing and `lint_layout` pill-padding and sibling-overlap checks.
 /// Use for ornaments over a control that already owns the name and action.

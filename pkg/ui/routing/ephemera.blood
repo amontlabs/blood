@@ -94,24 +94,40 @@ pub struct InputClickTracker {
     last_y: f32 = 0.0
     last_ns: u64 = 0u64
     count: u32 = 0u32
+    /// Offset subtracted from host `click_count` when a rapid click sequence switches onto a new target.
+    host_base: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
-pub fn InputClickTracker.record(mut t: InputClickTracker, owner: ui.authority.Owner, epoch: u64, button: ui.Button, x: f32, y: f32, now_ns: u64) -> u32 {
+pub fn InputClickTracker.record(mut t: InputClickTracker, owner: ui.authority.Owner, epoch: u64, button: ui.Button, x: f32, y: f32, now_ns: u64, host_clicks: u8 = 0u8) -> u32 {
     let finite = std.f32.is_finite(x) && std.f32.is_finite(y)
     let same = t.has_last && t.last_owner == owner && t.last_epoch == epoch && t.last_button == button
-    let in_time = now_ns >= t.last_ns && (now_ns - t.last_ns) <= INPUT_CLICK_WINDOW_NS
-    let in_radius = if same && finite && std.f32.is_finite(t.last_x) && std.f32.is_finite(t.last_y) {
-        let dx = x - t.last_x
-        let dy = y - t.last_y
-        dx * dx + dy * dy <= INPUT_CLICK_RADIUS_SQ
+    let next: u32 = if host_clicks > 0u8 {
+        let hc = host_clicks.to_u32()
+        if hc <= 1u32 {
+            t.host_base = 0u32
+            1u32
+        } else if !same || hc <= t.host_base {
+            t.host_base = hc - 1u32
+            1u32
+        } else {
+            hc - t.host_base
+        }
     } else {
-        false
-    }
-    let next: u32 = if same && in_time && in_radius {
-        if t.count == std.u32.MAX { std.u32.MAX } else { t.count + 1u32 }
-    } else {
-        1u32
+        t.host_base = 0u32
+        let in_time = now_ns >= t.last_ns && (now_ns - t.last_ns) <= INPUT_CLICK_WINDOW_NS
+        let in_radius = if same && finite && std.f32.is_finite(t.last_x) && std.f32.is_finite(t.last_y) {
+            let dx = x - t.last_x
+            let dy = y - t.last_y
+            dx * dx + dy * dy <= INPUT_CLICK_RADIUS_SQ
+        } else {
+            false
+        }
+        if same && in_time && in_radius {
+            if t.count == std.u32.MAX { std.u32.MAX } else { t.count + 1u32 }
+        } else {
+            1u32
+        }
     }
     t.has_last = finite
     t.last_owner = owner
@@ -128,6 +144,7 @@ pub fn InputClickTracker.record(mut t: InputClickTracker, owner: ui.authority.Ow
 pub fn InputClickTracker.reset(mut t: InputClickTracker) {
     t.has_last = false
     t.count = 0u32
+    t.host_base = 0u32
 }
 
 pub struct Ephemera {
@@ -150,6 +167,18 @@ pub struct Ephemera {
     /// and reattached key cannot inherit focus while it is offscreen.
     focus_owner: Option<ui.authority.Owner> = .None
     pointer_focus: bool = false
+    /// Window-level default policy for pointer presses delivered while the window was inactive.
+    first_click: ui.FirstClick = ui.FirstClick.Acts
+    /// Bitmask of pointer buttons (`1` = Left, `2` = Right, `4` = Middle) whose inactive press
+    /// was swallowed under `FirstClick.Activates`, suppressing follow-up `Move`/`Up` until release
+    /// or `Input.Cancel`.
+    swallowed_buttons: u8 = 0u8
+    /// Multi-click state for declarative single-line fields (timer fallback + host click-count rebasing).
+    field_click_id: ui.Id = ui.Id.none()
+    field_click_x: f32 = 0.0
+    field_click_ns: u64 = 0u64
+    field_clicks: u32 = 0u32
+    field_click_base: u32 = 0u32
     /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
     voice: ui.Id
     pointer_x: f32
@@ -281,6 +310,10 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_focused = .None
     e.input_focused_rect = ui.Rect.zero()
     e.input_clicks.reset()
+    e.swallowed_buttons = 0u8
+    e.field_click_id = ui.Id.none()
+    e.field_clicks = 0u32
+    e.field_click_base = 0u32
     if e.held_field_tap is .Some(_) {
         e.held_field_tap = .None
         if e.pointer is .Touches { .. } { e.pointer = .Away }

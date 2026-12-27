@@ -1,0 +1,595 @@
+/// Headless tests for key auto-repeat filtering (`ui.repeat_acts`, `ui.repeat_acts_on`,
+/// button/shortcut repeat suppression, bound `Cmd+Backspace`/`Cmd+Delete` guards, multiline and
+/// read-only field classification, and `sync_field_clipboard_in` pasteboard write suppression).
+namespace ui.key_repeat_tests
+
+priv enum Msg {
+    Activate
+    StepDown
+    Close
+    NewItem
+    OwnedEnter
+    Refresh
+    BackShortcut
+    CmdBack
+    CmdDel
+    CtrlHShortcut
+    EditorBack
+    EditorUndo
+    ReadOnlyUndo
+    ButtonBack
+    SetText { value: str }
+    FieldChanged { change: ui.FieldChange }
+    RawRepeat
+}
+
+priv fn set_text(move value: str) -> Msg { Msg.SetText { value: move value } }
+priv fn field_changed(move change: ui.FieldChange) -> Msg { Msg.FieldChanged { change: move change } }
+
+priv struct RepeatApp {
+    activates: u64 = 0u64
+    steps: u64 = 0u64
+    closes: u64 = 0u64
+    news: u64 = 0u64
+    owned_enters: u64 = 0u64
+    refreshes: u64 = 0u64
+    back_shortcuts: u64 = 0u64
+    cmd_backs: u64 = 0u64
+    cmd_dels: u64 = 0u64
+    ctrl_h_shortcuts: u64 = 0u64
+    editor_backs: u64 = 0u64
+    editor_undos: u64 = 0u64
+    ro_undos: u64 = 0u64
+    btn_backs: u64 = 0u64
+    raw_repeats: u64 = 0u64
+    bind_cmd_delete: bool = false
+    text: str = "01234567890123456789012345"
+    editable: ui.TextField = ui.TextField {}
+    locked: ui.TextField = ui.TextField { read_only: true }
+}
+
+priv fn repeat_app_draw(s: RepeatApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.button("act", "Allow", Msg.Activate)
+        v.button("owned", "Owned", Msg.Activate)
+        v.on_key(.Enter, ui.Mods {}, Msg.OwnedEnter)
+        v.on_key(.Backspace, ui.Mods {}, Msg.ButtonBack)
+        v.field("inp", "Name", s.text, ui.FieldSpec {}, set_text)
+        v.text_field("ed_tf", "Clip", s.editable, ui.FieldSpec {}, field_changed)
+        v.text_field("ro", "Locked", s.locked, ui.FieldSpec {}, field_changed)
+        v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true }, Msg.ReadOnlyUndo)
+        v.key(.Down, ui.Mods {}, Msg.StepDown)
+        v.key(.Escape, ui.Mods {}, Msg.Close)
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.NewItem)
+        v.key(.Char { ch: 'r' }, ui.Mods {}, Msg.Refresh)
+        if s.bind_cmd_delete {
+            v.key(.Backspace, ui.Mods { cmd: true }, Msg.CmdBack)
+            v.key(.Delete, ui.Mods { cmd: true }, Msg.CmdDel)
+            v.key(.Char { ch: 'h' }, ui.Mods { ctrl: true }, Msg.CtrlHShortcut)
+        }
+    }
+}
+
+priv fn shortcut_only_draw(_s: RepeatApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.button("act", "Allow", Msg.Activate)
+        v.key(.Char { ch: 'r' }, ui.Mods {}, Msg.Refresh)
+        v.key(.Backspace, ui.Mods {}, Msg.BackShortcut)
+    }
+}
+
+priv struct EditorRepeatApp {
+    doc: ui.SharedDocument
+    owner: ui.authority.Owner
+    editor_backs: u64 = 0u64
+    editor_undos: u64 = 0u64
+    btn_backs: u64 = 0u64
+}
+
+priv fn editor_app_draw(s: EditorRepeatApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.button("btn", "Run", Msg.Activate)
+        v.on_key(.Backspace, ui.Mods {}, Msg.ButtonBack)
+        v.editor("ed", "Notes", s.doc, s.owner)
+        v.on_key(.Backspace, ui.Mods {}, Msg.EditorBack)
+        v.on_key(.Char { ch: 'z' }, ui.Mods { cmd: true }, Msg.EditorUndo)
+    }
+}
+
+priv fn editor_app_on(mut s: EditorRepeatApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .EditorBack => { s.editor_backs += 1u64 }
+        .EditorUndo => { s.editor_undos += 1u64 }
+        .ButtonBack => { s.btn_backs += 1u64 }
+        _ => ()
+    }
+    cmds
+}
+
+priv fn repeat_app_on(mut s: RepeatApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Activate => { s.activates += 1u64 }
+        .StepDown => { s.steps += 1u64 }
+        .Close => { s.closes += 1u64 }
+        .NewItem => { s.news += 1u64 }
+        .OwnedEnter => { s.owned_enters += 1u64 }
+        .Refresh => { s.refreshes += 1u64 }
+        .BackShortcut => { s.back_shortcuts += 1u64 }
+        .CmdBack => { s.cmd_backs += 1u64 }
+        .CmdDel => { s.cmd_dels += 1u64 }
+        .CtrlHShortcut => { s.ctrl_h_shortcuts += 1u64 }
+        .EditorBack => { s.editor_backs += 1u64 }
+        .EditorUndo => { s.editor_undos += 1u64 }
+        .ReadOnlyUndo => { s.ro_undos += 1u64 }
+        .ButtonBack => { s.btn_backs += 1u64 }
+        .SetText { value } => { s.text = move value }
+        .FieldChanged { change } => { let _ = s.editable.apply_change(change) }
+        .RawRepeat => { s.raw_repeats += 1u64 }
+    }
+    cmds
+}
+
+priv fn raw_input_draw(_s: RepeatApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.rect("pad", ui.Box { w: .Fixed(80.0), h: .Fixed(30.0) })
+        v.on_input { move e => match e.kind {
+            .Key { key: .Enter, repeat: true } => .Send(Msg.RawRepeat)
+            _ => .Pass
+        } }
+    }
+}
+
+priv fn send_host_key(
+    mut w: ui.Scene<Msg>,
+    mut app: RepeatApp,
+    mut sh: ui.FakeShell,
+    text: ui.OutlineText,
+    key_code: i32,
+    mods: u32,
+) {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY
+        mods
+        a: key_code
+        b: 0
+        t_ns: 0u64
+    }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn repeat_acts_zero_alloc() -> bool {
+    let plain = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    ui.repeat_acts(.Down, plain, false)
+        && !ui.repeat_acts(.Enter, plain, false)
+        && ui.repeat_acts(.Char { ch: 'z' }, cmd, true)
+        && !ui.repeat_acts(.Char { ch: 'q' }, cmd, true)
+        && ui.repeat_acts_on(.Left, cmd, true, false)
+        && !ui.repeat_acts_on(.Left, cmd, true, true)
+}
+
+test "repeat_acts_on classifies navigation, typing, activations, macOS and Linux/Windows chords" {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let opt = ui.Mods { opt: true }
+    let ctrl = ui.Mods { ctrl: true }
+    let ctrl_shift = ui.Mods { ctrl: true, shift: true }
+    let ctrl_opt = ui.Mods { ctrl: true, opt: true }
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let cmd_opt = ui.Mods { cmd: true, opt: true }
+
+    // Navigation keys repeat both inside and outside fields on every platform.
+    let nav_keys = [
+        ui.KeyIn.Tab, ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Up, ui.KeyIn.Down,
+        ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown,
+    ]
+    for key in nav_keys {
+        for mac in [true, false] {
+            assert ui.repeat_acts_on(key, plain, false, mac)
+            assert ui.repeat_acts_on(key, plain, true, mac)
+            assert ui.repeat_acts_on(key, shift, false, mac)
+            assert ui.repeat_acts_on(key, opt, true, mac)
+        }
+    }
+
+    // Outside a field, Backspace, Delete, Space, and Char NEVER repeat (single-letter shortcuts
+    // and delete shortcuts must not fire at 30 Hz when held).
+    for mac in [true, false] {
+        assert !ui.repeat_acts_on(.Backspace, plain, false, mac)
+        assert !ui.repeat_acts_on(.Delete, plain, false, mac)
+        assert !ui.repeat_acts_on(.Space, plain, false, mac)
+        assert !ui.repeat_acts_on(.Space, shift, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'a' }, plain, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'r' }, plain, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: '1' }, plain, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'c' }, ctrl, false, mac)
+
+        // Inside a field, plain typing, Space, and Backspace/Delete repeat (including Opt+Backspace/Delete).
+        assert ui.repeat_acts_on(.Backspace, plain, true, mac)
+        assert ui.repeat_acts_on(.Delete, plain, true, mac)
+        assert ui.repeat_acts_on(.Backspace, opt, true, mac)
+        assert ui.repeat_acts_on(.Delete, opt, true, mac)
+        assert ui.repeat_acts_on(.Space, plain, true, mac)
+        assert ui.repeat_acts_on(.Space, shift, true, mac)
+        assert ui.repeat_acts_on(.Char { ch: 'a' }, plain, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'c' }, ctrl, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'a' }, ctrl, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'e' }, ctrl, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'k' }, ctrl, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'u' }, ctrl, true, mac)
+        assert !ui.repeat_acts_on(.Backspace, ctrl, true, mac)
+
+        // Enter, Escape, function keys, and hotkeys never repeat.
+        assert !ui.repeat_acts_on(.Enter, plain, false, mac)
+        assert !ui.repeat_acts_on(.Enter, plain, true, mac)
+        assert !ui.repeat_acts_on(.Escape, plain, false, mac)
+        assert !ui.repeat_acts_on(.Escape, plain, true, mac)
+        assert !ui.repeat_acts_on(.F { n: 5u8 }, plain, false, mac)
+        assert !ui.repeat_acts_on(.F { n: 5u8 }, plain, true, mac)
+        assert !ui.repeat_acts_on(.Hotkey { id: 1u32 }, plain, false, mac)
+
+        // Cmd chords never repeat outside fields.
+        assert !ui.repeat_acts_on(.Char { ch: 'z' }, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'y' }, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'v' }, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Backspace, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Delete, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'q' }, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'w' }, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'n' }, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Enter, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Left, cmd, false, mac)
+        assert !ui.repeat_acts_on(.Right, cmd, false, mac)
+
+        // Inside fields on every platform: Cmd+Z, Cmd+Shift+Z, Cmd+V, Cmd+Backspace, Cmd+Delete repeat.
+        assert ui.repeat_acts_on(.Char { ch: 'z' }, cmd, true, mac)
+        assert ui.repeat_acts_on(.Char { ch: 'Z' }, cmd_shift, true, mac)
+        assert ui.repeat_acts_on(.Char { ch: 'z' }, cmd_shift, true, mac)
+        assert ui.repeat_acts_on(.Char { ch: 'v' }, cmd, true, mac)
+        assert ui.repeat_acts_on(.Backspace, cmd, true, mac)
+        assert ui.repeat_acts_on(.Delete, cmd, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'v' }, cmd_shift, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'z' }, cmd_opt, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'c' }, cmd, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'x' }, cmd, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'a' }, cmd, true, mac)
+        assert !ui.repeat_acts_on(.Char { ch: 'q' }, cmd, true, mac)
+        assert !ui.repeat_acts_on(.Enter, cmd, true, mac)
+    }
+
+    // Platform-specific Cmd (= Control on Linux/Windows, Command on macOS) field navigation & Ctrl+Y redo.
+    let cmd_nav = [
+        ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Up, ui.KeyIn.Down,
+        ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown,
+    ]
+    for key in cmd_nav {
+        assert ui.repeat_acts_on(key, cmd, true, false)
+        assert ui.repeat_acts_on(key, cmd_shift, true, false)
+        assert !ui.repeat_acts_on(key, cmd, false, false)
+        assert !ui.repeat_acts_on(key, cmd, true, true)
+    }
+    assert ui.repeat_acts_on(.Char { ch: 'y' }, cmd, true, false)
+    assert !ui.repeat_acts_on(.Char { ch: 'y' }, cmd_shift, true, false)
+    assert !ui.repeat_acts_on(.Char { ch: 'y' }, cmd, false, false)
+    assert !ui.repeat_acts_on(.Char { ch: 'y' }, cmd, true, true)
+
+    // macOS word movement/delete use Option, and macOS Emacs Ctrl+B/F/D/H repeat inside fields only.
+    assert ui.repeat_acts_on(.Left, opt, true, true)
+    assert ui.repeat_acts_on(.Right, opt, true, true)
+    assert ui.repeat_acts_on(.Backspace, opt, true, true)
+    assert ui.repeat_acts_on(.Delete, opt, true, true)
+    let emacs_chars: [u32; 8] = ['b', 'f', 'd', 'h', 'B', 'F', 'D', 'H']
+    for ch in emacs_chars {
+        assert ui.repeat_acts_on(.Char { ch }, ctrl, true, true)
+        assert ui.repeat_acts_on(.Char { ch }, ctrl_shift, true, true)
+        assert !ui.repeat_acts_on(.Char { ch }, ctrl, false, true)
+        assert !ui.repeat_acts_on(.Char { ch }, ctrl_opt, true, true)
+        assert !ui.repeat_acts_on(.Char { ch }, ctrl, true, false)
+    }
+
+    // Default `repeat_acts` matches `repeat_acts_on` for the active OS.
+    assert ui.repeat_acts(.Left, cmd, true) == ui.repeat_acts_on(.Left, cmd, true, std.os.macos())
+    assert ui.repeat_acts(.Char { ch: 'y' }, cmd, true) == ui.repeat_acts_on(.Char { ch: 'y' }, cmd, true, std.os.macos())
+    assert ui.repeat_acts(.Char { ch: 'h' }, ctrl, true) == ui.repeat_acts_on(.Char { ch: 'h' }, ctrl, true, std.os.macos())
+    assert repeat_acts_zero_alloc()
+}
+
+test "held Enter and Space repeats on focused button activate once while Down and field Backspace repeat" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(32, 320.0, 200.0)
+    w.prefer(.Instant)
+    let app = RepeatApp {}
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+
+    // Focus the "Allow" button and hold Enter via HostEvent: 1 initial press + 20 repeats -> 1 activation.
+    let btn_id = ui.key("root").child("act")
+    w.input_with(mut app, ui.Input.Focus { id: btn_id }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert w.focused() == btn_id
+
+    send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_ENTER, 0u32)
+    assert w.key_handled
+    for _ in 0u64..20u64 {
+        send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+        assert !w.key_handled
+    }
+    assert app.activates == 1u64
+
+    // Direct Input.Key with is_repeat = true on focused button: 1 initial + 20 Space repeats -> 1 more activation.
+    w.input_with(mut app, ui.Input.Key { key: .Space, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    for _ in 0u64..20u64 {
+        w.input_with(mut app, ui.Input.Key { key: .Space, is_repeat: true }, repeat_app_draw, repeat_app_on)
+        let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    }
+    assert app.activates == 2u64
+
+    // Focused button with on_key(Enter): 1 initial + 20 repeats -> 1 fire.
+    let owned_id = ui.key("root").child("owned")
+    w.input_with(mut app, ui.Input.Focus { id: owned_id }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    w.input_with(mut app, ui.Input.Key { key: .Enter, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    for _ in 0u64..20u64 {
+        w.input_with(mut app, ui.Input.Key { key: .Enter, is_repeat: true }, repeat_app_draw, repeat_app_on)
+    }
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert app.owned_enters == 1u64
+
+    // Holding Escape, Cmd+N, and single-letter 'r' shortcuts outside fields: 1 initial + 20 repeats -> 1 fire each.
+    send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    for _ in 0u64..20u64 {
+        send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+    }
+    assert app.closes == 1u64
+
+    send_host_key(mut w, mut app, mut sh, text, 'n', 1u32)
+    for _ in 0u64..20u64 {
+        send_host_key(mut w, mut app, mut sh, text, 'n', 1u32 | ui.engine.MOD_REPEAT)
+    }
+    assert app.news == 1u64
+
+    send_host_key(mut w, mut app, mut sh, text, 'r', 0u32)
+    for _ in 0u64..20u64 {
+        send_host_key(mut w, mut app, mut sh, text, 'r', ui.engine.MOD_REPEAT)
+    }
+    assert app.refreshes == 1u64
+
+    // Holding Down arrow: 1 initial + 20 repeats -> all 21 steps fire.
+    send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_DOWN, 0u32)
+    for _ in 0u64..20u64 {
+        send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_DOWN, ui.engine.MOD_REPEAT)
+    }
+    assert app.steps == 21u64
+
+    // Focus text field and hold Backspace: 1 initial + 20 repeats -> deletes 21 chars (26 -> 5).
+    let inp_id = ui.key("root").child("inp")
+    w.input_with(mut app, ui.Input.Focus { id: inp_id }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert w.focused() == inp_id
+    assert app.text.len() == 26u64
+
+    send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_BACKSPACE, 0u32)
+    for _ in 0u64..20u64 {
+        send_host_key(mut w, mut app, mut sh, text, ui.engine.HOST_KEY_BACKSPACE, ui.engine.MOD_REPEAT)
+    }
+    assert app.text.len() == 5u64
+
+    // Holding Space in the focused field repeats all 5 times.
+    w.input_with(mut app, ui.Input.Key { key: .Space, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    for _ in 0u64..4u64 {
+        w.input_with(mut app, ui.Input.Key { key: .Space, is_repeat: true }, repeat_app_draw, repeat_app_on)
+    }
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert app.text == "01234     "
+
+    // Repeated Cmd+Z (undo) and Cmd+V (paste) act inside the focused field.
+    w.clipboard = "!"
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true }, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true }, is_repeat: true }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert app.text == "01234     !!"
+
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, is_repeat: true }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert app.text == "01234     !"
+
+    // Repeated Tab still cycles focus.
+    w.input_with(mut app, ui.Input.Key { key: .Tab, is_repeat: true }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert w.focused() == ui.key("root").child("ed_tf")
+}
+
+test "held Backspace/Char outside fields and bound Cmd+Backspace/Cmd+Delete in fields fire once" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // 1. Outside fields: bound Backspace and Char('r') fire once on 1 initial + 20 repeats.
+    let ws = ui.Scene.open<Msg>(16, 200.0, 100.0)
+    ws.prefer(.Instant)
+    let sa = RepeatApp {}
+    let _ = ws.step_with(sa, mut sh, text, shortcut_only_draw)
+    ws.input_with(mut sa, ui.Input.Focus { id: ui.key("root").child("act") }, shortcut_only_draw, repeat_app_on)
+    let _ = ws.step_with(sa, mut sh, text, shortcut_only_draw)
+
+    ws.input_with(mut sa, ui.Input.Key { key: .Backspace, is_repeat: false }, shortcut_only_draw, repeat_app_on)
+    ws.input_with(mut sa, ui.Input.Key { key: .Char { ch: 'r' }, is_repeat: false }, shortcut_only_draw, repeat_app_on)
+    for _ in 0u64..20u64 {
+        ws.input_with(mut sa, ui.Input.Key { key: .Backspace, is_repeat: true }, shortcut_only_draw, repeat_app_on)
+        ws.input_with(mut sa, ui.Input.Key { key: .Char { ch: 'r' }, is_repeat: true }, shortcut_only_draw, repeat_app_on)
+    }
+    let _ = ws.step_with(sa, mut sh, text, shortcut_only_draw)
+    assert sa.back_shortcuts == 1u64
+    assert sa.refreshes == 1u64
+
+    // 2. Inside a focused text field: app-bound Cmd+Backspace, Cmd+Delete, and macOS Ctrl+H fire once on repeat.
+    let w = ui.Scene.open<Msg>(32, 320.0, 200.0)
+    w.prefer(.Instant)
+    let app = RepeatApp { bind_cmd_delete: true }
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    let inp_id = ui.key("root").child("inp")
+    w.input_with(mut app, ui.Input.Focus { id: inp_id }, repeat_app_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert w.focused() == inp_id
+
+    let cmd = ui.Mods { cmd: true }
+    let ctrl = ui.Mods { ctrl: true }
+    w.input_with(mut app, ui.Input.Key { key: .Backspace, mods: cmd, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    w.input_with(mut app, ui.Input.Key { key: .Delete, mods: cmd, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'h' }, mods: ctrl, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    for _ in 0u64..20u64 {
+        w.input_with(mut app, ui.Input.Key { key: .Backspace, mods: cmd, is_repeat: true }, repeat_app_draw, repeat_app_on)
+        assert !w.key_handled
+        w.input_with(mut app, ui.Input.Key { key: .Delete, mods: cmd, is_repeat: true }, repeat_app_draw, repeat_app_on)
+        assert !w.key_handled
+        w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'h' }, mods: ctrl, is_repeat: true }, repeat_app_draw, repeat_app_on)
+        assert !w.key_handled
+    }
+    let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+    assert app.cmd_backs == 1u64
+    assert app.cmd_dels == 1u64
+    assert app.ctrl_h_shortcuts == 1u64
+
+    // 3. Unbound macOS Emacs Ctrl+H repeats backward delete inside a focused text field.
+    if std.os.macos() {
+        let we = ui.Scene.open<Msg>(32, 320.0, 200.0)
+        we.prefer(.Instant)
+        let ea = RepeatApp { text: "abcdefghij" }
+        let _ = we.step_with(ea, mut sh, text, repeat_app_draw)
+        we.input_with(mut ea, ui.Input.Focus { id: inp_id }, repeat_app_draw, repeat_app_on)
+        let _ = we.step_with(ea, mut sh, text, repeat_app_draw)
+        we.input_with(mut ea, ui.Input.Key { key: .Char { ch: 'h' }, mods: ctrl, is_repeat: false }, repeat_app_draw, repeat_app_on)
+        for _ in 0u64..5u64 {
+            we.input_with(mut ea, ui.Input.Key { key: .Char { ch: 'h' }, mods: ctrl, is_repeat: true }, repeat_app_draw, repeat_app_on)
+        }
+        let _ = we.step_with(ea, mut sh, text, repeat_app_draw)
+        assert ea.text == "abcd"
+    }
+}
+
+test "multiline View.editor and read-only fields count as in_field while buttons do not" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // 1. Multiline View.editor (SharedDocument): Backspace and Cmd+Z repeats pass through to
+    // the editor's key bindings, while the same Backspace on a focused button fires once.
+    let we = ui.Scene.open<Msg>(32, 320.0, 200.0)
+    we.prefer(.Instant)
+    let .Some(doc) = ui.SharedDocument.new(ui.key("doc"), "line1\nline2", ui.doc.HistoryLimit {}, 2u64) else {
+        assert false
+        return
+    }
+    let ed_id = ui.key("root").child("ed")
+    let .Some(owner) = doc.mount(ed_id, we.routing.window) else {
+        assert false
+        return
+    }
+    let eapp = EditorRepeatApp { doc: move doc, owner }
+    let _ = we.step_with(eapp, mut sh, text, editor_app_draw)
+
+    // Button focused: Backspace repeats suppressed (1 fire).
+    we.input_with(mut eapp, ui.Input.Focus { id: ui.key("root").child("btn") }, editor_app_draw, editor_app_on)
+    let _ = we.step_with(eapp, mut sh, text, editor_app_draw)
+    we.input_with(mut eapp, ui.Input.Key { key: .Backspace, is_repeat: false }, editor_app_draw, editor_app_on)
+    for _ in 0u64..5u64 {
+        we.input_with(mut eapp, ui.Input.Key { key: .Backspace, is_repeat: true }, editor_app_draw, editor_app_on)
+    }
+    assert eapp.btn_backs == 1u64
+
+    // Multiline editor focused: Backspace and Cmd+Z repeat (1 initial + 5 repeats = 6).
+    we.input_with(mut eapp, ui.Input.Focus { id: ed_id }, editor_app_draw, editor_app_on)
+    let _ = we.step_with(eapp, mut sh, text, editor_app_draw)
+    assert we.focused() == ed_id
+    assert we.field_route(ed_id) is .Some(r) && r.kind is .MultiLine
+
+    we.input_with(mut eapp, ui.Input.Key { key: .Backspace, is_repeat: false }, editor_app_draw, editor_app_on)
+    we.input_with(mut eapp, ui.Input.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, is_repeat: false }, editor_app_draw, editor_app_on)
+    for _ in 0u64..5u64 {
+        we.input_with(mut eapp, ui.Input.Key { key: .Backspace, is_repeat: true }, editor_app_draw, editor_app_on)
+        we.input_with(mut eapp, ui.Input.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, is_repeat: true }, editor_app_draw, editor_app_on)
+    }
+    assert eapp.editor_backs == 6u64
+    assert eapp.editor_undos == 6u64
+
+    // 2. Read-only text_field (no FieldRoute, Action.Field): counts as in_field, while owned button does not.
+    let wr = ui.Scene.open<Msg>(32, 320.0, 200.0)
+    wr.prefer(.Instant)
+    let rapp = RepeatApp {}
+    let _ = wr.step_with(rapp, mut sh, text, repeat_app_draw)
+    let ro_id = ui.key("root").child("ro")
+    wr.input_with(mut rapp, ui.Input.Focus { id: ro_id }, repeat_app_draw, repeat_app_on)
+    let _ = wr.step_with(rapp, mut sh, text, repeat_app_draw)
+    assert wr.focused() == ro_id
+    assert wr.field_route(ro_id) is .None
+
+    wr.input_with(mut rapp, ui.Input.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, is_repeat: false }, repeat_app_draw, repeat_app_on)
+    for _ in 0u64..5u64 {
+        wr.input_with(mut rapp, ui.Input.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true }, is_repeat: true }, repeat_app_draw, repeat_app_on)
+    }
+    assert rapp.ro_undos == 6u64
+}
+
+test "sync_field_clipboard_in skips host writes on repeated Cmd+C/Cmd+X while keeping repeated Cmd+V reads" {
+    provide { ui.WindowHost } {
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let w = ui.Scene.open<Msg>(32, 320.0, 200.0)
+        w.prefer(.Instant)
+        let app = RepeatApp {}
+        app.editable.set("hello")
+        let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+
+        let tf_id = ui.key("root").child("ed_tf")
+        w.input_with(mut app, ui.Input.Focus { id: tf_id }, repeat_app_draw, repeat_app_on)
+        w.input_with(mut app, ui.Input.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, repeat_app_draw, repeat_app_on)
+        let _ = w.step_with(app, mut sh, text, repeat_app_draw)
+        assert w.eph.selection is .Some(sel) && sel.anchor == 0u32 && sel.head == 5u32
+
+        // Fresh Cmd+C attempts a host clipboard write (dummy handle 42 -> Rejected).
+        let fresh_c = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 99, b: 0, t_ns: 1u64 }
+        ui.engine.sync_field_clipboard_in(mut w, 42u64, fresh_c)
+        assert w.host_clip is .Rejected
+
+        // Repeated Cmd+C and Cmd+X must NOT touch WindowHost.clipboard_write (host_clip stays .Local).
+        w.clipboard = "keep"
+        let rep_c = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32 | ui.engine.MOD_REPEAT, a: 99, b: 0, t_ns: 2u64 }
+        let rep_x = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32 | ui.engine.MOD_REPEAT, a: 120, b: 0, t_ns: 3u64 }
+        for _ in 0u64..10u64 {
+            ui.engine.sync_field_clipboard_in(mut w, 42u64, rep_c)
+            assert w.host_clip is .Local && w.clipboard == "keep"
+            ui.engine.sync_field_clipboard_in(mut w, 42u64, rep_x)
+            assert w.host_clip is .Local && w.clipboard == "keep"
+        }
+
+        // Fresh Cmd+X still attempts a host clipboard write.
+        let fresh_x = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 120, b: 0, t_ns: 4u64 }
+        ui.engine.sync_field_clipboard_in(mut w, 42u64, fresh_x)
+        assert w.host_clip is .Rejected
+
+        // Repeated Cmd+V still reads from WindowHost.clipboard_read (dummy handle 42 -> Rejected + cleared cache).
+        w.clipboard = "stale"
+        let rep_v = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32 | ui.engine.MOD_REPEAT, a: 118, b: 0, t_ns: 5u64 }
+        ui.engine.sync_field_clipboard_in(mut w, 42u64, rep_v)
+        assert w.host_clip is .Rejected && w.clipboard == ""
+    }
+}
+
+test "on_input still receives raw InputKind.Key repeat events directly" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(16, 200.0, 100.0)
+    w.prefer(.Instant)
+    let app = RepeatApp {}
+    let _ = w.step_with(app, mut sh, text, raw_input_draw)
+    let pad = ui.key("root").child("pad")
+    w.input_with(mut app, ui.Input.Focus { id: pad }, raw_input_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, raw_input_draw)
+    assert w.focused() == pad
+
+    w.input_with(mut app, ui.Input.Key { key: .Enter, is_repeat: true }, raw_input_draw, repeat_app_on)
+    let _ = w.step_with(app, mut sh, text, raw_input_draw)
+    assert app.raw_repeats == 1u64
+}

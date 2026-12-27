@@ -1,0 +1,329 @@
+/// Headless tests for macOS Full Keyboard Access (`EV_FOCUS` mods bit 0) Tab focus traversal:
+/// plain button skipping, no-op Tab preservation on button-only scenes, composite list rows
+/// (`ui.SELECTABLE`), sticky headers, `Kind.Surface`, and custom `on_input` nodes.
+namespace ui.full_keyboard_access_tests
+
+@derive(Eq)
+priv enum Msg {
+    ClickBtn1
+    ClickBtn2
+    ClickInline
+    ClickHeader
+    ClickTab
+    ClickSurface
+    PickRow { ix: u64 }
+    PickList
+    SetA { value: str }
+    SetB { value: str }
+}
+
+priv fn set_a(move value: str) -> Msg { Msg.SetA { value: move value } }
+priv fn set_b(move value: str) -> Msg { Msg.SetB { value: move value } }
+
+priv struct FkaApp {
+    a: str = "alpha"
+    b: str = "beta"
+    btn1_clicks: u64 = 0u64
+    buttons_only: bool = false
+    direct_list: bool = false
+    composite_scene: bool = false
+}
+
+priv fn fka_app_draw(s: FkaApp, mut v: ui.View<Msg>) {
+    if s.buttons_only {
+        v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+            v.button("b1", "Cancel", Msg.ClickBtn1)
+            v.button("b2", "Allow", Msg.ClickBtn2)
+        }
+        return
+    }
+    if s.composite_scene {
+        let at_sticky = ui.ListAt {
+            first: 1u64
+            end: 3u64
+            anchor: 1u64
+            top: 24.0
+            sticky: .Some(ui.Sticky { row: 0u64, y: 0.0 })
+            count: 3u64
+        }
+        v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+            v.field("f1", "First", s.a, ui.FieldSpec {}, set_a)
+            // SELECTABLE control outside any Kind.List (e.g. segmented tab): skipped when FKA off.
+            v.row("tabs", ui.Box { gap: 4.0 }) { mut v =>
+                v.button("tab0", "Tab 0", Msg.ClickTab)
+                v.describe(ui.SELECTABLE, "")
+            }
+            // Composite virtual list with nested SELECTABLE row pickers, inline action button, and sticky header.
+            v.list("rows", ui.Box { h: .Fixed(90.0) }, at_sticky) { mut v =>
+                v.row_ix(1u64, ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.stack("s", ui.Box { h: .Fixed(24.0) }) { mut v =>
+                        v.button("pick", "Pick 1", Msg.PickRow { ix: 1u64 })
+                        v.describe(ui.SELECTABLE, "")
+                        v.button("act", "Delete", Msg.ClickInline)
+                    }
+                }
+                v.row_ix(2u64, ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.stack("s", ui.Box { h: .Fixed(24.0) }) { mut v =>
+                        v.button("pick", "Pick 2", Msg.PickRow { ix: 2u64 })
+                        v.describe(ui.SELECTABLE, "")
+                    }
+                }
+                // Sticky header row declared last: both the header and any SELECTABLE button inside stay skipped when FKA off.
+                v.row("hdr", ui.Box { h: .Fixed(20.0) }) { mut v =>
+                    v.button("hdr_btn", "Header", Msg.ClickHeader)
+                    v.describe(ui.SELECTABLE, "")
+                }
+                v.on_click(Msg.ClickHeader)
+            }
+            // Embedded native surface (`Kind.Surface`): always Tab-reachable.
+            v.surface("web", 1u32, .Fixed(100.0), .Fixed(30.0))
+            v.on_click(Msg.ClickSurface)
+            // Custom `on_input` node without `on_click`: always Tab-reachable.
+            v.rect("term", ui.Box { w: .Fixed(100.0), h: .Fixed(30.0) })
+            v.on_input { move _e => .Pass }
+            // Plain button that also attaches `on_input` (`decl.msg` is `.Some`): still `.Control`.
+            v.button("btn_in", "WithInput", Msg.ClickBtn2)
+            v.on_input { move _e => .Pass }
+            v.field("f2", "Second", s.b, ui.FieldSpec {}, set_b)
+        }
+        return
+    }
+    let at = ui.ListAt { first: 0u64, end: 2u64, anchor: 0u64, top: 0.0, sticky: .None, count: 2u64 }
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.field("f1", "First", s.a, ui.FieldSpec {}, set_a)
+        v.button("b1", "Cancel", Msg.ClickBtn1)
+        if s.direct_list {
+            v.list("rows", ui.Box { h: .Fixed(60.0) }, at) { mut v =>
+                v.text("empty", "List", ui.StyleId.none())
+            }
+            v.on_click(Msg.PickList)
+        } else {
+            v.list("rows", ui.Box { h: .Fixed(60.0) }, at) { mut v =>
+                v.row_ix(0u64, ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.text("t", "Row 0", ui.StyleId.none())
+                    v.button("row_btn", "Undo", Msg.ClickInline)
+                }
+                v.on_click(Msg.PickRow { ix: 0u64 })
+                v.row_ix(1u64, ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    v.text("t", "Row 1", ui.StyleId.none())
+                }
+                v.on_click(Msg.PickRow { ix: 1u64 })
+            }
+        }
+        v.button("b2", "Allow", Msg.ClickBtn2)
+        v.field("f2", "Second", s.b, ui.FieldSpec {}, set_b)
+    }
+}
+
+priv fn fka_app_on(mut s: FkaApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SetA { value } => { s.a = move value }
+        .SetB { value } => { s.b = move value }
+        .ClickBtn1 => { s.btn1_clicks += 1u64 }
+        .ClickBtn2 | .ClickInline | .ClickHeader | .ClickTab | .ClickSurface | .PickRow { .. } | .PickList => ()
+    }
+    cmds
+}
+
+priv fn press_tab(mut w: ui.Scene<Msg>, mut app: FkaApp, mut sh: ui.FakeShell, text: ui.OutlineText, reverse: bool) -> ui.Id {
+    w.input_with(mut app, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: reverse } }, fka_app_draw, fka_app_on)
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+    w.focused()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fka_helpers_zero_alloc() -> bool {
+    let ok_reach = !ui.tab_stop_reachable(.Control, false)
+        && ui.tab_stop_reachable(.TextOrList, false)
+        && ui.tab_stop_reachable(.Control, true)
+        && ui.tab_stop_reachable(.TextOrList, true)
+    let ok_wire = !ui.engine.focus_full_keyboard_access_on(0u32, true)
+        && ui.engine.focus_full_keyboard_access_on(ui.engine.FOCUS_FULL_KEYBOARD_ACCESS, true)
+        && ui.engine.focus_full_keyboard_access_on(0u32, false)
+    ok_reach && ok_wire
+}
+
+test "full_keyboard_access defaults true and controls Tab skipping buttons vs visiting all controls" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(32, 320.0, 260.0)
+    w.prefer(.Instant)
+    let app = FkaApp {}
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+
+    // Defaults to true on headless FakeShell so existing Tab tests visit all controls.
+    assert w.full_keyboard_access()
+    assert fka_helpers_zero_alloc()
+
+    let f1 = ui.key("root").child("f1")
+    let b1 = ui.key("root").child("b1")
+    let r0 = ui.key("root").child("rows").index(0u64)
+    let row_btn = ui.key("root").child("rows").index(0u64).child("row_btn")
+    let r1 = ui.key("root").child("rows").index(1u64)
+    let b2 = ui.key("root").child("b2")
+    let f2 = ui.key("root").child("f2")
+
+    // With full_keyboard_access = false, forward Tab skips b1, inline row_btn, and b2.
+    w.set_full_keyboard_access(false)
+    assert !w.full_keyboard_access()
+    assert press_tab(mut w, mut app, mut sh, text, false) == f1
+    assert press_tab(mut w, mut app, mut sh, text, false) == r0
+    assert press_tab(mut w, mut app, mut sh, text, false) == r1
+    assert press_tab(mut w, mut app, mut sh, text, false) == f2
+    assert press_tab(mut w, mut app, mut sh, text, false) == f1
+
+    // Reverse Shift+Tab also skips all plain buttons.
+    assert press_tab(mut w, mut app, mut sh, text, true) == f2
+    assert press_tab(mut w, mut app, mut sh, text, true) == r1
+    assert press_tab(mut w, mut app, mut sh, text, true) == r0
+    assert press_tab(mut w, mut app, mut sh, text, true) == f1
+
+    // Programmatic/pointer focus on a button still works when FKA is off, and Tab advances forward
+    // from that button to the next reachable list/field (rather than jumping back to the start).
+    w.input_with(mut app, ui.Input.Focus { id: b1 }, fka_app_draw, fka_app_on)
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+    assert w.focused() == b1
+    assert press_tab(mut w, mut app, mut sh, text, false) == r0
+
+    w.input_with(mut app, ui.Input.Focus { id: b2 }, fka_app_draw, fka_app_on)
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+    assert w.focused() == b2
+    assert press_tab(mut w, mut app, mut sh, text, true) == r1
+
+    // With full_keyboard_access = true, Tab visits plain buttons and nested row buttons too.
+    w.set_full_keyboard_access(true)
+    w.input_with(mut app, ui.Input.Focus { id: f1 }, fka_app_draw, fka_app_on)
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+    assert press_tab(mut w, mut app, mut sh, text, false) == b1
+    assert press_tab(mut w, mut app, mut sh, text, false) == r0
+    assert press_tab(mut w, mut app, mut sh, text, false) == row_btn
+    assert press_tab(mut w, mut app, mut sh, text, false) == r1
+    assert press_tab(mut w, mut app, mut sh, text, false) == b2
+    assert press_tab(mut w, mut app, mut sh, text, false) == f2
+}
+
+test "button-only scene with FKA off keeps current button focus on Tab so Enter still activates" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // Focusable Kind.List itself is visited between fields when FKA is off.
+    let w = ui.Scene.open<Msg>(32, 320.0, 260.0)
+    w.prefer(.Instant)
+    let app = FkaApp { direct_list: true }
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+    w.set_full_keyboard_access(false)
+    let f1 = ui.key("root").child("f1")
+    let list_id = ui.key("root").child("rows")
+    let f2 = ui.key("root").child("f2")
+    assert press_tab(mut w, mut app, mut sh, text, false) == f1
+    assert press_tab(mut w, mut app, mut sh, text, false) == list_id
+    assert press_tab(mut w, mut app, mut sh, text, false) == f2
+
+    // A button-only scene with no focus stays unfocused on Tab when FKA is off.
+    let wb = ui.Scene.open<Msg>(16, 200.0, 100.0)
+    wb.prefer(.Instant)
+    let app_b = FkaApp { buttons_only: true }
+    let _ = wb.step_with(app_b, mut sh, text, fka_app_draw)
+    wb.set_full_keyboard_access(false)
+    assert press_tab(mut wb, mut app_b, mut sh, text, false).is_none()
+
+    // When a button already has focus in a button-only dialog and FKA is off, Tab and Shift+Tab
+    // are no-ops (must NOT clear focus to Id.none()), and Enter still activates that button.
+    let b1 = ui.key("root").child("b1")
+    wb.input_with(mut app_b, ui.Input.Focus { id: b1 }, fka_app_draw, fka_app_on)
+    let _ = wb.step_with(app_b, mut sh, text, fka_app_draw)
+    assert wb.focused() == b1
+
+    assert press_tab(mut wb, mut app_b, mut sh, text, false) == b1
+    assert !wb.key_handled
+    assert press_tab(mut wb, mut app_b, mut sh, text, true) == b1
+    assert !wb.key_handled
+
+    wb.input_with(mut app_b, ui.Input.Key { key: .Enter }, fka_app_draw, fka_app_on)
+    let _ = wb.step_with(app_b, mut sh, text, fka_app_draw)
+    assert app_b.btn1_clicks == 1u64
+}
+
+test "composite list rows (SELECTABLE), sticky headers, Kind.Surface, and custom on_input nodes" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(64, 360.0, 400.0)
+    w.prefer(.Instant)
+    let app = FkaApp { composite_scene: true }
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+
+    let f1 = ui.key("root").child("f1")
+    let tab0 = ui.key("root").child("tabs").child("tab0")
+    let pick0 = ui.key("root").child("rows").index(1u64).child("s").child("pick")
+    let act0 = ui.key("root").child("rows").index(1u64).child("s").child("act")
+    let pick1 = ui.key("root").child("rows").index(2u64).child("s").child("pick")
+    let hdr = ui.key("root").child("rows").child("hdr")
+    let hdr_btn = ui.key("root").child("rows").child("hdr").child("hdr_btn")
+    let web = ui.key("root").child("web")
+    let term = ui.key("root").child("term")
+    let btn_in = ui.key("root").child("btn_in")
+    let f2 = ui.key("root").child("f2")
+
+    // With FKA off:
+    // - Visits f1, composite SELECTABLE row pickers (pick0, pick1), Kind.Surface (web),
+    //   custom on_input without on_click (term), and f2.
+    // - Skips SELECTABLE button outside Kind.List (tab0), inline row action button (act0),
+    //   sticky list header + its SELECTABLE child (hdr, hdr_btn), and plain button with on_input (btn_in).
+    w.set_full_keyboard_access(false)
+    assert press_tab(mut w, mut app, mut sh, text, false) == f1
+    assert press_tab(mut w, mut app, mut sh, text, false) == pick0
+    assert press_tab(mut w, mut app, mut sh, text, false) == pick1
+    assert press_tab(mut w, mut app, mut sh, text, false) == web
+    assert press_tab(mut w, mut app, mut sh, text, false) == term
+    assert press_tab(mut w, mut app, mut sh, text, false) == f2
+    assert press_tab(mut w, mut app, mut sh, text, false) == f1
+
+    // Reverse Shift+Tab walks the exact same reachable stops in reverse.
+    assert press_tab(mut w, mut app, mut sh, text, true) == f2
+    assert press_tab(mut w, mut app, mut sh, text, true) == term
+    assert press_tab(mut w, mut app, mut sh, text, true) == web
+    assert press_tab(mut w, mut app, mut sh, text, true) == pick1
+    assert press_tab(mut w, mut app, mut sh, text, true) == pick0
+    assert press_tab(mut w, mut app, mut sh, text, true) == f1
+
+    // With FKA on: every interactive control is visited in declaration order.
+    w.set_full_keyboard_access(true)
+    assert press_tab(mut w, mut app, mut sh, text, false) == tab0
+    assert press_tab(mut w, mut app, mut sh, text, false) == pick0
+    assert press_tab(mut w, mut app, mut sh, text, false) == act0
+    assert press_tab(mut w, mut app, mut sh, text, false) == pick1
+    assert press_tab(mut w, mut app, mut sh, text, false) == hdr
+    assert press_tab(mut w, mut app, mut sh, text, false) == hdr_btn
+    assert press_tab(mut w, mut app, mut sh, text, false) == web
+    assert press_tab(mut w, mut app, mut sh, text, false) == term
+    assert press_tab(mut w, mut app, mut sh, text, false) == btn_in
+    assert press_tab(mut w, mut app, mut sh, text, false) == f2
+}
+
+test "EV_FOCUS mods bit 0 updates full_keyboard_access on macOS without altering HostEvent.input" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(32, 320.0, 260.0)
+    w.prefer(.Instant)
+    let app = FkaApp {}
+    let _ = w.step_with(app, mut sh, text, fka_app_draw)
+
+    let focus_off = ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let focus_on = ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: ui.engine.FOCUS_FULL_KEYBOARD_ACCESS, a: 0, b: 0, t_ns: 0u64 }
+    assert focus_off.input(0.0, 0.0) is .None
+    assert focus_on.input(0.0, 0.0) is .None
+
+    let _ = ui.engine.dispatch_host_event_with(focus_off, mut w, mut app, fka_app_draw, fka_app_on)
+    if std.os.macos() {
+        assert !w.full_keyboard_access()
+        let f1 = ui.key("root").child("f1")
+        let r0 = ui.key("root").child("rows").index(0u64)
+        assert press_tab(mut w, mut app, mut sh, text, false) == f1
+        assert press_tab(mut w, mut app, mut sh, text, false) == r0
+    } else {
+        assert w.full_keyboard_access()
+    }
+
+    let _ = ui.engine.dispatch_host_event_with(focus_on, mut w, mut app, fka_app_draw, fka_app_on)
+    assert w.full_keyboard_access()
+}

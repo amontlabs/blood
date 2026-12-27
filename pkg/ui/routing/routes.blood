@@ -115,6 +115,15 @@ pub struct DisplayedField {
 @derive(Copy, Eq)
 pub struct DisplayedKey { node: u32, overlay: bool, occluded: bool = false }
 
+/// One confirmed Tab-focus stop captured alongside `FrameData`: `kind` is `TextOrList` for
+/// text inputs (`Action.Field`) and lists / list rows (`Kind.List` or a non-header direct child
+/// of `Kind.List`), which remain Tab-reachable even when macOS Full Keyboard Access is disabled.
+@derive(Copy, Eq)
+pub struct TabStop {
+    target: ui.authority.Target
+    kind: ui.TabStopKind = ui.TabStopKind.Control
+}
+
 pub struct FrameData {
     block: Option<u64> = .None
     focus: Option<ui.authority.Target> = .None
@@ -124,7 +133,7 @@ pub struct FrameData {
     focused_field: Option<ui.authority.FieldRoute> = .None
     focused_input: Option<FocusedInputRoute> = .None
     top_modal: Option<u32> = .None
-    tabs: Vec<ui.authority.Target>
+    tabs: Vec<TabStop>
     scrolls: Vec<ScrollRange>
     editors: Vec<EditorTarget>
     fields: Vec<DisplayedField>
@@ -264,6 +273,49 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
     if overlay { r.overlays.push(area) } else { r.scratch.rows.push(area) }
 }
 
+priv fn is_sticky_list_header(decl: Decl, list_node: u64, row_child: u64) -> bool {
+    if decl.kind[list_node] is ui.engine.Kind.List { at } {
+        let sticky = at.to_u64() < decl.lists.len() && decl.lists[at.to_u64()].sticky is .Some(_)
+        return sticky && decl.end[row_child] >= decl.end[list_node]
+    }
+    false
+}
+
+priv fn tab_stop_kind_of(decl: Decl, node: u64, target: ui.authority.Target) -> ui.TabStopKind {
+    if target.action == Action.Field.to_u32() { return .TextOrList }
+    if node >= decl.len() { return .Control }
+    if decl.kind[node] is ui.engine.Kind.List { .. } | ui.engine.Kind.Surface { .. } {
+        return .TextOrList
+    }
+    if is_input_handler_node(decl, node) && decl.msg[node] is .None {
+        return .TextOrList
+    }
+    let parent = decl.parent[node]
+    if parent != ui.NO_NODE {
+        let p = parent.to_u64()
+        if p < decl.len() && decl.kind[p] is ui.engine.Kind.List { .. } {
+            if !is_sticky_list_header(decl, p, node) { return .TextOrList }
+            return .Control
+        }
+    }
+    if has_node_flag(decl, node, ui.SELECTABLE) {
+        let child = node
+        let anc = decl.parent[node]
+        loop {
+            if anc == ui.NO_NODE { break () }
+            let a = anc.to_u64()
+            if a >= decl.len() { break () }
+            if decl.kind[a] is ui.engine.Kind.List { .. } {
+                if !is_sticky_list_header(decl, a, child) { return .TextOrList }
+                break ()
+            }
+            child = a
+            anc = decl.parent[a]
+        }
+    }
+    .Control
+}
+
 fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
     fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
     let rect = h.at
@@ -292,7 +344,9 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     if target.window != r.window { return }
     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
-    if h.kind is .Button { r.staged.tabs.push(target) }
+    if h.kind is .Button {
+        r.staged.tabs.push(TabStop { target, kind: tab_stop_kind_of(decl, h.node.to_u64(), target) })
+    }
     if h.kind is .Scroll {
         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
     } else if target.action == Action.Field.to_u32() {
@@ -582,7 +636,7 @@ fn Routing.clear_provisional_focus(mut r: Routing) {
 
 @budget(max_heap_allocs: 0)
 fn Routing.staged_has_tab(r: Routing, target: ui.authority.Target) -> bool {
-    for t in r.staged.tabs { if t == target { return true } }
+    for stop in r.staged.tabs { if stop.target == target { return true } }
     false
 }
 

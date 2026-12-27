@@ -88,6 +88,10 @@
 // AppleEvent, or OS logout/shutdown); 0u means single-window close; a == 0. Matches ui.QUIT_APP
 // in pkg/ui/host/abi.blood.
 #define UI_QUIT_APP       1u
+// UI_EV_FOCUS (kind == 13) mods bit 0: set when Tab focus traversal reaches all controls
+// (matching macOS [NSApp isFullKeyboardAccessEnabled]); 0 limits Tab to text inputs and lists.
+// Matches ui.engine.FOCUS_FULL_KEYBOARD_ACCESS in pkg/ui/window/core.blood.
+#define UI_FOCUS_FULL_KEYBOARD_ACCESS 1u
 
 // Wire key codes carried in HostEvent.a (matching pkg/ui/shell_core.blood's HOST_KEY_*).
 // Arrow, function (F1..F12), and navigation/editing keys use AppKit function-key scalars

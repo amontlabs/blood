@@ -38,6 +38,19 @@ pub const PREEDIT_GUARDED: u32 = 0x80000000u32
 pub const PREEDIT_LEN_MASK: u32 = 0x7FFFFFFFu32
 /// Auto-repeat flag on `EV_KEY`, `EV_TEXT`, and uncomposed `EV_COMMIT` (`UI_MOD_REPEAT` in `ui_host_abi.h`).
 pub const MOD_REPEAT: u32 = 16u32
+/// `EV_FOCUS` `mods` bit 0 (`UI_FOCUS_FULL_KEYBOARD_ACCESS` in `ui_host_abi.h`): set when Tab
+/// focus traversal reaches all controls (matching macOS `[NSApp isFullKeyboardAccessEnabled]`),
+/// unset when Tab visits text inputs, lists, embedded surfaces, and custom `on_input` nodes only.
+/// Note: on macOS, synthetic `Window.post_event(EV_FOCUS, 0, ...)` clears `full_keyboard_access`
+/// to `false`; pass `FOCUS_FULL_KEYBOARD_ACCESS` (`1`) when simulating focus with FKA enabled.
+pub const FOCUS_FULL_KEYBOARD_ACCESS: u32 = 1u32
+
+/// Decodes `EV_FOCUS`'s Full Keyboard Access flag (`mods` bit 0) for the active platform.
+/// macOS hosts emit `[NSApp isFullKeyboardAccessEnabled]` in bit 0; non-macOS hosts leave
+/// `EV_FOCUS.mods == 0` and always allow Tab to reach every control.
+pub fn focus_full_keyboard_access_on(mods: u32, mac: bool) -> bool {
+    if mac { (mods & FOCUS_FULL_KEYBOARD_ACCESS) != 0u32 } else { true }
+}
 /// Non-zero rejection code returned by `WindowHost.close` when a windowed surface is closed
 /// off its owning UI thread. Returned by macOS (off the main thread) and Windows (off the owning
 /// UI thread; also sets ERROR_ACCESS_DENIED), matching `UI_CLOSE_WRONG_THREAD` in `ui_host_abi.h`;
@@ -695,6 +708,10 @@ priv fn begin_host_dispatch<Msg: std.Clone>(
     ev: HostEvent,
     decoded: Option<ui.Input>,
 ) -> (bool, InputDriver, Pump<Msg>) {
+    if ev.kind == EV_FOCUS {
+        w.set_full_keyboard_access(focus_full_keyboard_access_on(ev.mods, std.os.macos()))
+        return (false, InputDriver {}, .Done)
+    }
     if ev.kind == EV_KEY_UP {
         if ev.a <= 0 { return (false, InputDriver {}, .Done) }
         let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { w.now_ns }

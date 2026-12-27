@@ -231,6 +231,8 @@ pub fn Window.set_cursor(mut sh: ui.Window, cursor: ui.PointerCursor) -> bool ne
 }
 
 /// Enqueues a `HostEvent` on this window's thread-safe inbox and wakes `poll`.
+/// On macOS, posting `ui.engine.EV_FOCUS` with `mods: 0` sets `Scene.full_keyboard_access()` to
+/// `false`; pass `ui.engine.FOCUS_FULL_KEYBOARD_ACCESS` (`1`) to keep Full Keyboard Access enabled.
 @budget(max_heap_allocs: 0)
 pub fn Window.post_event(sh: ui.Window, kind: u32, mods: u32, a: i32, b: i32) -> bool needs { ui.WindowHost } {
     sh.core.host_handle() != 0u64 && ui.WindowHost.post_event(sh.core.host_handle(), kind.to_u64(), mods.to_u64(), a.to_i64(), b.to_i64()) == 1u64

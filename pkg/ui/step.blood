@@ -587,6 +587,19 @@ pub fn Scene.focus_visible<Msg>(w: ui.Scene<Msg>) -> bool {
     else { ui.engine.focus_is_visible(w.slab.v.decl, w.eph) }
 }
 
+/// Whether Tab / Shift+Tab focus traversal visits all controls (`true`, default on non-macOS
+/// and headless hosts) or skips plain buttons to visit text fields and lists only (`false`,
+/// tracking macOS `[NSApp isFullKeyboardAccessEnabled]` via `EV_FOCUS` mods bit 0).
+pub fn Scene.full_keyboard_access<Msg>(w: ui.Scene<Msg>) -> bool {
+    w.eph.full_keyboard_access
+}
+
+/// Updates whether Tab / Shift+Tab focus traversal visits all controls (`true`) or text fields
+/// and lists only (`false`).
+pub fn Scene.set_full_keyboard_access<Msg>(mut w: ui.Scene<Msg>, enabled: bool) {
+    w.eph.full_keyboard_access = enabled
+}
+
 /// Internal to `pkg/ui`: whether the last draw left a `View.spring` moving, so `draw` has to run
 /// again. No clock comes into it: a frame shown without drawing must not make the spring look done.
 @budget(max_heap_allocs: 0)
@@ -3695,18 +3708,25 @@ pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app:
 }
 
 /// Cycle confirmed, still-admitted controls, wrapping in either direction.
+/// When `w.eph.full_keyboard_access` is `false` (macOS Keyboard Navigation off), plain buttons
+/// are skipped so Tab moves directly between text fields and lists.
 @budget(max_heap_allocs: 0)
 fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
     let table = w.latch.routes()
     let n = w.routing.displayed.tabs.len()
+    let fka = w.eph.full_keyboard_access
     let first = ui.Id.none()
     let seen = w.eph.focus.is_none()
     for k in 0..n {
         let i = if reverse { n - k - 1 } else { k }
-        let target = w.routing.displayed.tabs[i]
-        let p = ui.authority.Pick { stamp: table.stamp, target }
+        let stop = w.routing.displayed.tabs[i]
+        let p = ui.authority.Pick { stamp: table.stamp, target: stop.target }
         if ui.authority.admit(w.authority, p) is .None { continue }
-        let id = ui.Id { bits: target.owner.key }
+        let id = ui.Id { bits: stop.target.owner.key }
+        if !ui.tab_stop_reachable(stop.kind, fka) {
+            if id == w.eph.focus { seen = true }
+            continue
+        }
         if first.is_none() { first = id }
         if seen { return id }
         if id == w.eph.focus { seen = true }
@@ -3869,8 +3889,11 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
     if mods.cmd || mods.ctrl || mods.opt { return (ui.engine.FrameKind.Idle, .Done) }
     match key {
         ui.KeyIn.Tab => {
-            clear_pending_focus(mut w)
             let target = tab_focus(w, mods.shift)
+            if target.is_none() && !w.eph.full_keyboard_access {
+                return (ui.engine.FrameKind.Idle, .Done)
+            }
+            clear_pending_focus(mut w)
             let moved = focus_button(mut w.eph, target)
             let field_moved = ui.engine.place_field_focus(mut w, target)
             (paint_if(moved || field_moved), .Done)

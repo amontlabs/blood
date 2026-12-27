@@ -1883,6 +1883,20 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
 }
 
+/// Returns `true` if any `d.marks` entry for `node` carries all bits in `flag`
+/// (O(log M) over preorder `d.marks`).
+fn has_node_flag(d: ui.engine.Decl, node: u64, flag: u8) -> bool {
+    let n = d.marks.len()
+    if n == 0u64 || flag == 0u8 || node > std.u32.MAX.to_u64() { return false }
+    let target = node.to_u32()
+    let i = mark_lower_bound(d, target)
+    loop {
+        if i >= n || d.marks[i].node != target { return false }
+        if (d.marks[i].flags & flag) == flag { return true }
+        i = i + 1u64
+    }
+}
+
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
 /// appending at the back, keeping declaration order among marks on the same `node`).
 pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {

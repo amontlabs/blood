@@ -102,6 +102,9 @@ typedef struct MacShell {
     bool               ignores_mouse;
     bool               activating;
     bool               tabbed;
+    // Guarded by s->mu: last [NSApp isFullKeyboardAccessEnabled] emitted in UI_EV_FOCUS bit 0.
+    bool               last_fka;
+    bool               fka_synced;
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
@@ -1860,6 +1863,33 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
     return prio == 5u;
 }
 
+// Returns UI_FOCUS_FULL_KEYBOARD_ACCESS (bit 0) matching AppKit's Full Keyboard Access
+// setting ([NSApp isFullKeyboardAccessEnabled]); headless shells default to enabled.
+static uint32_t mac_focus_mods(const MacShell *s) {
+    if (!s || s->headless || !NSApp) return UI_FOCUS_FULL_KEYBOARD_ACCESS;
+    return [NSApp isFullKeyboardAccessEnabled] ? UI_FOCUS_FULL_KEYBOARD_ACCESS : 0u;
+}
+
+// Records the current Full Keyboard Access state under s->mu and pushes UI_EV_FOCUS when forced
+// (key-window focus) or when the OS setting changed since the last focus event. Only latches
+// last_fka/fka_synced once the event is actually accepted into the inbox (or no push is needed)
+// so a dropped push retries on the next focus/Tab check.
+static bool mac_sync_fka_locked(MacShell *s, uint32_t fmods, bool force_push, uint64_t ts) {
+    bool fka = (fmods & UI_FOCUS_FULL_KEYBOARD_ACCESS) != 0u;
+    bool changed = !s->fka_synced || s->last_fka != fka;
+    if (!force_push && !changed) {
+        s->last_fka = fka;
+        s->fka_synced = true;
+        return false;
+    }
+    if (!inbox_push_locked(s, (HostEvent){ .kind = UI_EV_FOCUS, .mods = fmods, .t_ns = ts })) {
+        return false;
+    }
+    s->last_fka = fka;
+    s->fka_synced = true;
+    return true;
+}
+
 // Process-wide application delegate initialized once across all open shells.
 @interface UiAppDelegate : NSObject <NSApplicationDelegate>
 - (void)cmdQuit:(id)sender;
@@ -1900,6 +1930,24 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
         if (woke) post_wakeup_event();
     }
     return YES;
+}
+- (void)applicationDidBecomeActive:(NSNotification *)n {
+    (void)n;
+    NSWindow *kw = [NSApp keyWindow];
+    if (!kw) return;
+    bool woke = false;
+    {
+        uint64_t kh = 0uLL;
+        MacShell *ks __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell_for_nswindow(kw, &kh);
+        if (ks && !ks->headless) {
+            uint32_t fmods = mac_focus_mods(ks);
+            uint64_t ts = shell_now_ns(ks);
+            pthread_mutex_lock(&ks->mu);
+            woke = mac_sync_fka_locked(ks, fmods, false, ts);
+            pthread_mutex_unlock(&ks->mu);
+        }
+    }
+    if (woke) post_wakeup_event();
 }
 @end
 
@@ -1972,7 +2020,11 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         if (s) {
             have = true;
             tabbed = s->tabbed;
-            inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
+            uint32_t fmods = mac_focus_mods(s);
+            uint64_t ts = shell_now_ns(s);
+            pthread_mutex_lock(&s->mu);
+            (void)mac_sync_fka_locked(s, fmods, true, ts);
+            pthread_mutex_unlock(&s->mu);
             post_wakeup_event();
         }
     }
@@ -2524,6 +2576,14 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             [NSApp activateIgnoringOtherApps:YES];
         }
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
+        if (visible && !s->no_key && s->window.isKeyWindow) {
+            uint32_t fmods = mac_focus_mods(s);
+            uint64_t ts = shell_now_ns(s);
+            pthread_mutex_lock(&s->mu);
+            bool pushed = mac_sync_fka_locked(s, fmods, false, ts);
+            pthread_mutex_unlock(&s->mu);
+            if (pushed && !tl_live_poll.in_appkit_send) post_wakeup_event();
+        }
     }
     return 1;
 }
@@ -3153,6 +3213,12 @@ static uint64_t blood_ui_poll_impl(
                         if (!dst || by_menu || by_ime) {
                             // closed during dispatch, or handled by its menu item or NSTextInputClient IME
                         } else if (named != 0) {
+                            if (named == UI_KEY_TAB && !dst->headless && dst->window) {
+                                uint32_t fmods = mac_focus_mods(dst);
+                                pthread_mutex_lock(&dst->mu);
+                                (void)mac_sync_fka_locked(dst, fmods, false, ts);
+                                pthread_mutex_unlock(&dst->mu);
+                            }
                             inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = named, .b = hw_kc, .t_ns = ts });
                         } else if ((mods & (1u | 4u | 8u)) != 0) {
                             // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
@@ -4874,6 +4940,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
             focused = s->window.isKeyWindow;
         }
     }
+    uint32_t focus_mods = focused ? mac_focus_mods(s) : 0u;
 
     UiMacA11y *old_a11y = NULL;
     pthread_mutex_lock(&s->a11y_mu);
@@ -4922,9 +4989,15 @@ uint64_t blood_ui_adopt(uint64_t host) {
     })) {
         s->queued_resize_synthetic = true;
     }
-    (void)inbox_push_locked(s, (HostEvent){
-        .kind = focused ? UI_EV_FOCUS : UI_EV_BLUR, .mods = 0u, .a = 0, .b = 0, .t_ns = ts
+    bool pushed_focus = inbox_push_locked(s, (HostEvent){
+        .kind = focused ? UI_EV_FOCUS : UI_EV_BLUR, .mods = focus_mods, .a = 0, .b = 0, .t_ns = ts
     });
+    if (focused && pushed_focus) {
+        s->last_fka = (focus_mods & UI_FOCUS_FULL_KEYBOARD_ACCESS) != 0u;
+        s->fka_synced = true;
+    } else {
+        s->fka_synced = false;
+    }
     pthread_mutex_unlock(&s->mu);
     if (old_a11y) ui_mac_a11y_destroy(old_a11y);
     pthread_mutex_unlock(&s->a11y_mu);
@@ -6400,6 +6473,153 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
                 ms->in_set_frame_size = orig_in_set_frame_size;
             }
         }
+        if (!async_wake_clear_inbox(h)) ok = false;
+        blood_ui_close(h);
+        return ok;
+    }
+}
+
+bool ui_shell_test_full_keyboard_access(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "fka failed: not on main thread\n");
+        return false;
+    }
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (!NSApp) return false;
+        bool ok = true;
+
+        // (a) Headless adopt emits UI_EV_FOCUS with UI_FOCUS_FULL_KEYBOARD_ACCESS set (default true).
+        const char htitle[] = "fka-headless";
+        uint64_t hh = blood_ui_open(64, 64, (const uint8_t *)htitle, sizeof(htitle) - 1,
+            UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!hh || blood_ui_adopt(hh) != hh) {
+            if (hh) blood_ui_close(hh);
+            return false;
+        }
+        HostEvent hevs[8] = { 0 };
+        uint64_t hn = blood_ui_poll(hh, 0, hevs, 8);
+        bool saw_headless_focus = false;
+        for (uint64_t i = 0; i < hn; i++) {
+            if (hevs[i].kind == UI_EV_FOCUS) {
+                saw_headless_focus = (hevs[i].mods == UI_FOCUS_FULL_KEYBOARD_ACCESS);
+            }
+        }
+        blood_ui_close(hh);
+        if (!saw_headless_focus) {
+            fprintf(stderr, "fka failed: headless adopt did not set UI_FOCUS_FULL_KEYBOARD_ACCESS\n");
+            return false;
+        }
+
+        // (b) Windowed shell emits [NSApp isFullKeyboardAccessEnabled] in UI_EV_FOCUS bit 0 on
+        // windowDidBecomeKey: and refreshes on Tab only when the OS state differs from last_fka.
+        const char wtitle[] = "fka-win";
+        uint64_t h = blood_ui_open(200, 100, (const uint8_t *)wtitle, sizeof(wtitle) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+        NSWindow *win = nil;
+        UiWinDelegate *del = nil;
+        UiMetalView *mv = nil;
+        {
+            BORROW_SHELL(ms, h);
+            if (ms) {
+                win = ms->window;
+                del = ms->delegate;
+                mv = [ms->metal_view isKindOfClass:[UiMetalView class]] ? (UiMetalView *)ms->metal_view : nil;
+            }
+        }
+        if (!win || !del || !mv) {
+            blood_ui_close(h);
+            return false;
+        }
+        (void)[win makeFirstResponder:mv];
+        HostEvent drain[16];
+        for (int i = 0; i < 8; i++) {
+            if (blood_ui_poll(h, 0, drain, 16) == 0u) break;
+        }
+
+        uint32_t want_mods = [NSApp isFullKeyboardAccessEnabled] ? UI_FOCUS_FULL_KEYBOARD_ACCESS : 0u;
+        [del windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:win]];
+        uint64_t n = blood_ui_poll(h, 0, drain, 16);
+        bool saw_key_focus = false;
+        for (uint64_t i = 0; i < n; i++) {
+            if (drain[i].kind == UI_EV_FOCUS && drain[i].mods == want_mods) saw_key_focus = true;
+        }
+        if (!saw_key_focus) {
+            fprintf(stderr, "fka failed: windowDidBecomeKey missing EV_FOCUS want_mods=%u\n", want_mods);
+            ok = false;
+        }
+
+        // Unchanged FKA on Tab emits only EV_KEY(Tab), no duplicate EV_FOCUS.
+        if (ok && !ime_repeat_post_key_code(win, @"\t", NO, 48)) ok = false;
+        if (ok) {
+            uint64_t n2 = blood_ui_poll(h, 0, drain, 16);
+            bool saw_tab = false, saw_extra_focus = false;
+            for (uint64_t i = 0; i < n2; i++) {
+                if (drain[i].kind == UI_EV_FOCUS) saw_extra_focus = true;
+                if (drain[i].kind == 7u && drain[i].a == UI_KEY_TAB) saw_tab = true;
+            }
+            if (!saw_tab || saw_extra_focus) {
+                fprintf(stderr, "fka failed: steady Tab tab=%d extra_focus=%d\n", saw_tab ? 1 : 0, saw_extra_focus ? 1 : 0);
+                ok = false;
+            }
+        }
+
+        // Simulated OS toggle (flip cached last_fka): next Tab emits EV_FOCUS(want_mods) before EV_KEY(Tab).
+        if (ok) {
+            BORROW_SHELL(ms, h);
+            if (ms) {
+                pthread_mutex_lock(&ms->mu);
+                ms->last_fka = (want_mods == 0u);
+                ms->fka_synced = true;
+                pthread_mutex_unlock(&ms->mu);
+            }
+        }
+        if (ok && !ime_repeat_post_key_code(win, @"\t", NO, 48)) ok = false;
+        if (ok) {
+            uint64_t n3 = blood_ui_poll(h, 0, drain, 16);
+            int focus_ix = -1, tab_ix = -1;
+            for (uint64_t i = 0; i < n3; i++) {
+                if (drain[i].kind == UI_EV_FOCUS && drain[i].mods == want_mods && focus_ix < 0) focus_ix = (int)i;
+                if (drain[i].kind == 7u && drain[i].a == UI_KEY_TAB && tab_ix < 0) tab_ix = (int)i;
+            }
+            if (focus_ix < 0 || tab_ix < 0 || focus_ix >= tab_ix) {
+                fprintf(stderr, "fka failed: toggled Tab order focus_ix=%d tab_ix=%d\n", focus_ix, tab_ix);
+                ok = false;
+            }
+        }
+
+        // Full inbox drop must NOT latch last_fka / fka_synced so the next check retries.
+        if (ok) {
+            BORROW_SHELL(ms, h);
+            if (!ms) {
+                ok = false;
+            } else {
+                pthread_mutex_lock(&ms->mu);
+                ms->last_fka = (want_mods == 0u);
+                ms->fka_synced = false;
+                uint32_t pushed = 0u;
+                while (pushed < INBOX_CAP + 4u
+                    && inbox_push_locked(ms, (HostEvent){ .kind = UI_EV_BLUR, .mods = 0u, .a = 0, .b = 0, .t_ns = 0uLL })) {
+                    pushed++;
+                }
+                bool dropped = mac_sync_fka_locked(ms, want_mods, false, 0uLL);
+                if (dropped || ms->fka_synced || ms->last_fka != (want_mods == 0u)) {
+                    fprintf(stderr, "fka failed: full inbox latched state dropped=%d synced=%d\n",
+                            dropped ? 1 : 0, ms->fka_synced ? 1 : 0);
+                    ok = false;
+                }
+                inbox_drop_non_quit_locked(ms);
+                bool retried = mac_sync_fka_locked(ms, want_mods, false, 0uLL);
+                if (!retried || !ms->fka_synced || ms->last_fka != (want_mods != 0u)) {
+                    fprintf(stderr, "fka failed: retry after drain did not latch retried=%d synced=%d\n",
+                            retried ? 1 : 0, ms->fka_synced ? 1 : 0);
+                    ok = false;
+                }
+                pthread_mutex_unlock(&ms->mu);
+            }
+        }
+
         if (!async_wake_clear_inbox(h)) ok = false;
         blood_ui_close(h);
         return ok;

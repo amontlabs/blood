@@ -4,7 +4,8 @@
 ///   `KeyRoutePhase`, `KeyRouteStep`, `dispatch_key_route`), reusing `ui.tokens.Key`,
 ///   `ui.tokens.KEY_*`, `ui.tokens.MOD_*`, `ui.KeyIn`, and `ui.Mods`.
 /// - Focus modality and deferred focus (`FocusModality`, `FocusCmd`, `FocusChange`,
-///   `FocusManager`) so focus transitions never mutate re-entrantly during build or dispatch.
+///   `FocusManager`, `TabStopKind`, `tab_stop_reachable`) so focus transitions never mutate
+///   re-entrantly during build or dispatch.
 /// - Typed scroll events and overflow-safe scroll-into-view math (`ScrollUnit`, `ScrollEvent`,
 ///   `ScrollAlign`, `ScrollTo`, `resolve_scroll_offset`), reusing `ui.ScrollPhase` from
 ///   `pkg/ui/step.blood` alongside `momentum_phase` (matching `Input.Wheel`).
@@ -405,6 +406,24 @@ pub struct FocusManager {
     pub modality: ui.FocusModality
     priv queue: Vec<ui.FocusCmd>
     priv max_queue: u64
+}
+
+/// Category of a Tab focus stop for macOS Full Keyboard Access filtering.
+@derive(Copy, Eq, Hash, Show)
+pub enum TabStopKind {
+    /// Plain buttons, switches, sliders, and other non-text/non-list controls.
+    Control
+    /// Text inputs (`Action.Field`), lists and list items (`Kind.List`, direct rows, or
+    /// `ui.SELECTABLE` row pickers), embedded surfaces (`Kind.Surface`), and custom `on_input`
+    /// surfaces without an `on_click` message.
+    TextOrList
+}
+
+/// Returns `true` when a Tab stop of `kind` is reachable under `full_keyboard_access`:
+/// `TextOrList` stops are always reachable, while `Control` stops require
+/// `full_keyboard_access == true`.
+pub fn tab_stop_reachable(kind: ui.TabStopKind, full_keyboard_access: bool) -> bool {
+    full_keyboard_access || (kind is .TextOrList)
 }
 
 /// Creates a `FocusManager` with no focus and a queue bounded to `FOCUS_QUEUE_MAX`.

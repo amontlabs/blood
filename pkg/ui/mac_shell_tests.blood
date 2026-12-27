@@ -1714,7 +1714,7 @@ test "macOS blood_ui_adopt validates live handles, resets per-generation state, 
             "s->overlay_hits_explicit = false;",
             "s->ime_commits = (UiImeCommitQueue){ 0 };",
             ".kind = UI_INBOX_EV_RESIZE, .mods = 0u, .a = s->ev_w_16, .b = s->ev_h_16, .t_ns = ts",
-            ".kind = focused ? UI_EV_FOCUS : UI_EV_BLUR, .mods = 0u, .a = 0, .b = 0, .t_ns = ts",
+            ".kind = focused ? UI_EV_FOCUS : UI_EV_BLUR, .mods = focus_mods, .a = 0, .b = 0, .t_ns = ts",
         ] { assert shell.contains(row) }
     }
     if std.os.target_os() != 1u8 { return }

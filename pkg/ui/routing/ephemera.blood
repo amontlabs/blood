@@ -150,6 +150,10 @@ pub struct Ephemera {
     /// and reattached key cannot inherit focus while it is offscreen.
     focus_owner: Option<ui.authority.Owner> = .None
     pointer_focus: bool = false
+    /// Whether Tab/Shift+Tab traversal reaches all controls (`true`, default on non-macOS and
+    /// headless hosts) or skips plain buttons to move directly between text inputs and lists
+    /// (`false`, tracking macOS `[NSApp isFullKeyboardAccessEnabled]` via `EV_FOCUS` mods bit 0).
+    full_keyboard_access: bool = true
     /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
     voice: ui.Id
     pointer_x: f32

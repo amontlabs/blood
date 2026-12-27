@@ -132,9 +132,11 @@ typedef struct MacShell {
     bool               overlay_hits_explicit;
     // Main-thread-only: true while pointer hover last routed to a hosted sibling (latches one leave event).
     bool               pointer_on_sibling;
-    // Left-button drag owner latched at LeftMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
+    // Left-button drag owner latched at LeftMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling, 3 context menu.
     uint8_t            left_drag_owner;
     NSView            *left_drag_sibling;
+    // Right-button owner latched at RightMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling, 3 context menu.
+    uint8_t            right_mouse_owner;
     // Pre-sendEvent inactive state latched for standard-window -[UiMetalView mouseDown:] so
     // AppKit activating the window inside sendEvent: cannot hide an inactive first click.
     bool               has_pending_mouse_down_inactive;
@@ -2188,6 +2190,7 @@ static inline double shell_overlay_edge_eps(double ui_sc) {
 static inline void shell_clear_pointer_latch(MacShell *s) {
     s->left_drag_owner = 0u;
     s->left_drag_sibling = nil;
+    s->right_mouse_owner = 0u;
     s->pointer_on_sibling = false;
     s->has_pending_mouse_down_inactive = false;
     s->pending_mouse_down_inactive = false;
@@ -2502,6 +2505,263 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
         wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
     }
     if (wake) post_wakeup_event();
+}
+
+typedef struct UiFieldContextState {
+    bool active;
+    bool editable;
+    bool has_selection;
+    bool composing;
+    bool has_pasteboard;
+} UiFieldContextState;
+
+@interface UiFieldContextMenuTarget : NSObject <NSMenuItemValidation>
+@property (nonatomic, assign) uint64_t shellHandle;
+- (void)fieldMenuCut:(id)sender;
+- (void)fieldMenuCopy:(id)sender;
+- (void)fieldMenuPaste:(id)sender;
+- (void)fieldMenuDelete:(id)sender;
+- (void)fieldMenuSelectAll:(id)sender;
+@end
+
+@implementation UiFieldContextMenuTarget
+- (void)pushKey:(int32_t)key mods:(uint32_t)mods hwCode:(int32_t)hwCode {
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return;
+    HostEvent ev = {
+        .kind = 7u,
+        .mods = mods,
+        .a = key,
+        .b = hwCode,
+        .t_ns = shell_now_ns(s),
+    };
+    (void)inbox_push(s, ev);
+    if (!s->headless) post_wakeup_event();
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
+    return menuItem.enabled;
+}
+- (void)fieldMenuCut:(id)sender       { (void)sender; [self pushKey:'x' mods:UI_MOD_CMD hwCode:0]; }
+- (void)fieldMenuCopy:(id)sender      { (void)sender; [self pushKey:'c' mods:UI_MOD_CMD hwCode:0]; }
+- (void)fieldMenuPaste:(id)sender     { (void)sender; [self pushKey:'v' mods:UI_MOD_CMD hwCode:0]; }
+- (void)fieldMenuDelete:(id)sender    { (void)sender; [self pushKey:UI_KEY_BACKSPACE mods:0u hwCode:kVK_Delete]; }
+- (void)fieldMenuSelectAll:(id)sender { (void)sender; [self pushKey:'a' mods:UI_MOD_CMD hwCode:0]; }
+@end
+
+// Subclass holds a strong ARC reference to its target for the menu's exact lifetime
+// because NSMenuItem.target is weak/unretained.
+@interface UiFieldContextMenu : NSMenu
+@property (nonatomic, strong) UiFieldContextMenuTarget *menuTarget;
+@end
+
+@implementation UiFieldContextMenu
+@end
+
+#ifdef UI_METAL_TEST
+static _Thread_local bool          tl_test_capture_context_menu = false;
+static _Thread_local uint32_t      tl_test_context_menu_count = 0u;
+static NSMenu                     *g_test_captured_context_menu = nil;
+static id                          g_test_context_pasteboard = nil;
+#endif
+
+// Query type availability rather than reading clipboard contents on right-click so macOS
+// never triggers a pasteboard-access consent prompt just to open a context menu.
+static bool mac_pasteboard_has_string(void) {
+    id pb = nil;
+#ifdef UI_METAL_TEST
+    if (g_test_context_pasteboard) pb = g_test_context_pasteboard;
+#endif
+    if (!pb) pb = [NSPasteboard generalPasteboard];
+    if (!pb) return false;
+    return [(NSPasteboard *)pb availableTypeFromArray:@[NSPasteboardTypeString]] != nil;
+}
+
+static NSMenu *ui_mac_build_field_context_menu(uint64_t handle, UiFieldContextState st) {
+    UiFieldContextMenu *menu = [[UiFieldContextMenu alloc] initWithTitle:@"Edit"];
+    menu.autoenablesItems = NO;
+    menu.allowsContextMenuPlugIns = NO;
+#if defined(__MAC_15_2) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150200
+    if (@available(macOS 15.2, *)) {
+        if ([menu respondsToSelector:@selector(setAutomaticallyInsertsWritingToolsItems:)]) {
+            menu.automaticallyInsertsWritingToolsItems = NO;
+        }
+    }
+#endif
+    UiFieldContextMenuTarget *target = [[UiFieldContextMenuTarget alloc] init];
+    target.shellHandle = handle;
+    menu.menuTarget = target;
+
+    NSMenuItem *cutItem = [menu addItemWithTitle:@"Cut" action:@selector(fieldMenuCut:) keyEquivalent:@""];
+    cutItem.target = target;
+    cutItem.enabled = (st.active && st.editable && !st.composing && st.has_selection) ? YES : NO;
+
+    NSMenuItem *copyItem = [menu addItemWithTitle:@"Copy" action:@selector(fieldMenuCopy:) keyEquivalent:@""];
+    copyItem.target = target;
+    copyItem.enabled = (st.active && !st.composing && st.has_selection) ? YES : NO;
+
+    NSMenuItem *pasteItem = [menu addItemWithTitle:@"Paste" action:@selector(fieldMenuPaste:) keyEquivalent:@""];
+    pasteItem.target = target;
+    pasteItem.enabled = (st.active && st.editable && st.has_pasteboard) ? YES : NO;
+
+    NSMenuItem *deleteItem = [menu addItemWithTitle:@"Delete" action:@selector(fieldMenuDelete:) keyEquivalent:@""];
+    deleteItem.target = target;
+    deleteItem.enabled = (st.active && st.editable && !st.composing && st.has_selection) ? YES : NO;
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *selectAllItem = [menu addItemWithTitle:@"Select All" action:@selector(fieldMenuSelectAll:) keyEquivalent:@""];
+    selectAllItem.target = target;
+    selectAllItem.enabled = (st.active && st.editable) ? YES : NO;
+
+    return menu;
+}
+
+static void present_field_context_menu(NSMenu *menu, NSEvent *e, NSView *mv, uint64_t handle) {
+    if (!menu || !e || !mv) return;
+#ifdef UI_METAL_TEST
+    if (tl_test_capture_context_menu) {
+        g_test_captured_context_menu = menu;
+        tl_test_context_menu_count++;
+        return;
+    }
+#endif
+    tl_live_poll.in_appkit_send = true;
+    [NSMenu popUpContextMenu:menu withEvent:e forView:mv];
+    tl_live_poll.in_appkit_send = false;
+    // AppKit's modal menu loop may consume the mouse-up internally, so clear context-menu
+    // pointer latches whenever the corresponding button is no longer held.
+    if (handle != 0uLL) {
+        MacShell *after_s = borrow_shell(handle);
+        if (after_s) {
+            NSUInteger pressed = [NSEvent pressedMouseButtons];
+            if ((pressed & 1u) == 0u && after_s->left_drag_owner == 3u) {
+                after_s->left_drag_owner = 0u;
+                after_s->left_drag_sibling = nil;
+            }
+            if ((pressed & 2u) == 0u && after_s->right_mouse_owner == 3u) {
+                after_s->right_mouse_owner = 0u;
+            }
+            end_shell_borrow(after_s);
+        }
+    }
+}
+
+// Queries whether view-local `view_pt` lies over an unoccluded, enabled Blood text field and
+// builds its context-menu enablement state. Reads overlay/IME state under `s->mu` first,
+// releases `s->mu`, and then queries `s->a11y` under `s->a11y_mu` (never holding both locks).
+static bool shell_query_field_context(
+    MacShell *s, NSPoint view_pt, UiFieldContextState *out_state, uint64_t *out_focus_node_id
+) {
+    if (!s || !out_state || !out_focus_node_id) return false;
+    *out_state = (UiFieldContextState){ 0 };
+    *out_focus_node_id = 0uLL;
+
+    double ui_sc = (s->ui_scale > 0.0f) ? (double)s->ui_scale : 1.0;
+    double eps = 0.5 + 0.0625 * ui_sc;
+    bool has_covering_ov = false;
+    float covering_ov[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    pthread_mutex_lock(&s->mu);
+    UiImeCursor cur = s->ime_cursor;
+    uint32_t preedit_len = s->ime_preedit_len;
+    if (s->overlay_hits_explicit && s->overlay_hits_blocking > 0u) {
+        double px = (double)view_pt.x;
+        double py = (double)view_pt.y;
+        const UiOverlayRect *rects = shell_overlay_rects_locked(s);
+        // Blocking overlays are stored in paint order, so the last matching rect is topmost.
+        for (uint32_t i = s->overlay_hits_blocking; i > 0u; i--) {
+            UiOverlayRect r = rects[i - 1u];
+            double rx0 = (double)r.x * ui_sc;
+            double ry0 = (double)r.y * ui_sc;
+            double rx1 = rx0 + (double)r.w * ui_sc;
+            double ry1 = ry0 + (double)r.h * ui_sc;
+            if (px >= rx0 && px < rx1 && py >= ry0 && py < ry1) {
+                has_covering_ov = true;
+                covering_ov[0] = (float)(rx0 - eps);
+                covering_ov[1] = (float)(ry0 - eps);
+                covering_ov[2] = (float)((rx1 - rx0) + 2.0 * eps);
+                covering_ov[3] = (float)((ry1 - ry0) + 2.0 * eps);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+
+    uint64_t a11y_nodes = 0uLL;
+    uint64_t field_id = 0uLL;
+    bool field_focused = false;
+    bool field_read_only = false;
+    bool hit_field = false;
+
+    pthread_mutex_lock(&s->a11y_mu);
+    if (s->a11y) {
+        a11y_nodes = ui_mac_a11y_node_count(s->a11y);
+        hit_field = ui_mac_a11y_text_field_at(
+            s->a11y, (float)view_pt.x, (float)view_pt.y,
+            has_covering_ov ? covering_ov : NULL,
+            &field_id, &field_focused, &field_read_only);
+    }
+    pthread_mutex_unlock(&s->a11y_mu);
+
+    if (!hit_field && a11y_nodes == 0uLL && cur.active != 0u) {
+        double cw = (cur.w > 0.0f) ? (double)cur.w : 1.5;
+        double ch = (cur.h > 0.0f) ? (double)cur.h : 0.0;
+        NSRect caret_r = NSMakeRect((CGFloat)((double)cur.x * ui_sc),
+                                    (CGFloat)((double)cur.y * ui_sc),
+                                    (CGFloat)(cw * ui_sc),
+                                    (CGFloat)(ch * ui_sc));
+        NSRect ov_r = has_covering_ov
+            ? NSMakeRect((CGFloat)covering_ov[0], (CGFloat)covering_ov[1],
+                         (CGFloat)covering_ov[2], (CGFloat)covering_ov[3])
+            : NSZeroRect;
+        if (NSPointInRect(view_pt, caret_r) && (!has_covering_ov || NSContainsRect(ov_r, caret_r))) {
+            hit_field = true;
+            field_focused = true;
+            field_read_only = false;
+            field_id = 0uLL;
+        }
+    }
+    if (!hit_field) return false;
+
+    bool has_pb = mac_pasteboard_has_string();
+    if (field_focused) {
+        bool ime_active = (cur.active != 0u);
+        bool editable = !field_read_only;
+        bool composing = ime_active && (preedit_len > 0u);
+        bool has_sel = ime_active && !composing && (cur.sel_start != cur.sel_end);
+        *out_state = (UiFieldContextState){
+            .active = true,
+            .editable = editable,
+            .has_selection = has_sel,
+            .composing = composing,
+            .has_pasteboard = has_pb,
+        };
+        *out_focus_node_id = 0uLL;
+    } else {
+        *out_state = (UiFieldContextState){
+            .active = true,
+            .editable = !field_read_only,
+            .has_selection = false,
+            .composing = false,
+            .has_pasteboard = has_pb,
+        };
+        *out_focus_node_id = field_id;
+    }
+    return true;
+}
+
+static bool event_is_ctrl_secondary_click(NSEvent *e) {
+    if (!e || e.type != NSEventTypeLeftMouseDown) return false;
+    NSEventModifierFlags mask = NSEventModifierFlagControl
+        | NSEventModifierFlagCommand
+        | NSEventModifierFlagOption
+        | NSEventModifierFlagShift;
+    return (e.modifierFlags & mask) == NSEventModifierFlagControl;
+}
+
+static bool shell_hit_is_window_chrome(const MacShell *s, NSView *hit_v) {
+    if (!s || s->is_panel || !hit_v || !s->metal_view) return false;
+    return hit_v != s->metal_view && ![hit_v isDescendantOf:s->metal_view];
 }
 
 @implementation UiMetalView
@@ -5086,7 +5346,11 @@ static uint64_t blood_ui_poll_impl(
                         if (t == NSEventTypeMouseMoved) {
                             dst->left_drag_owner = 0u;
                             dst->left_drag_sibling = nil;
+                            dst->right_mouse_owner = 0u;
                         }
+                        if (t == NSEventTypeLeftMouseDragged && dst->left_drag_owner == 3u) {
+                            // Swallowed Ctrl+left-click context menu gesture on a Blood text field.
+                        } else {
                         bool send_to_sibling = false;
                         bool hit_checked = false;
                         NSView *hit_v = nil;
@@ -5133,11 +5397,53 @@ static uint64_t blood_ui_poll_impl(
                                 tl_live_poll.in_appkit_send = false;
                             }
                         }
+                        }
                     } else if (t == NSEventTypeLeftMouseDown) {
                         bool was_inactive = shell_window_inactive_for_click(dst);
-                        NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
+                        NSView *hit_v = (overlay_active || has_sibling || !dst->is_panel)
+                            ? shell_hit_view(dst, e.locationInWindow) : nil;
                         bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
-                        if (over_overlay) {
+                        NSView *sib_root = (!over_overlay && has_sibling) ? hosted_sibling_root(dst, hit_v) : nil;
+                        bool hit_sibling = sib_root != nil;
+                        bool hit_chrome = !over_overlay && !hit_sibling && shell_hit_is_window_chrome(dst, hit_v);
+                        bool handled_field_menu = false;
+                        if (!hit_sibling && !hit_chrome && dst->metal_view && event_is_ctrl_secondary_click(e)) {
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            UiFieldContextState ctx_state = { 0 };
+                            uint64_t focus_node_id = 0uLL;
+                            if (shell_query_field_context(dst, pt, &ctx_state, &focus_node_id)) {
+                                handled_field_menu = true;
+                                dst->left_drag_owner = 3u;
+                                dst->left_drag_sibling = nil;
+                                dst->pointer_on_sibling = false;
+                                if (focus_node_id != 0uLL) {
+                                    (void)inbox_push(dst, (HostEvent){
+                                        .kind = UI_EV_A11Y_ACTION,
+                                        .mods = UI_A11Y_ACT_FOCUS,
+                                        .a = (int32_t)(uint32_t)(focus_node_id & 0xFFFFFFFFuLL),
+                                        .b = (int32_t)(uint32_t)(focus_node_id >> 32),
+                                        .t_ns = ts,
+                                    });
+                                }
+                                NSWindow *win = dst->window;
+                                NSView *mv = dst->metal_view;
+                                bool need_resign = win && mv && win.firstResponder != mv
+                                    && [win.firstResponder isKindOfClass:[NSView class]]
+                                    && hosted_sibling_for_view(dst, (NSView *)win.firstResponder);
+                                NSMenu *menu = ui_mac_build_field_context_menu(dst_handle, ctx_state);
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                if (need_resign) {
+                                    tl_live_poll.in_appkit_send = true;
+                                    [win makeFirstResponder:mv];
+                                    tl_live_poll.in_appkit_send = false;
+                                }
+                                present_field_context_menu(menu, e, mv, dst_handle);
+                            }
+                        }
+                        if (handled_field_menu) {
+                            // Context menu already shown for Ctrl+left-click on Blood text field.
+                        } else if (over_overlay) {
                             // Route clicks on an active Blood overlay straight to Blood without
                             // forwarding to AppKit so they never leak through to occluded sibling NSViews.
                             // Activate/take key before pushing EV_DOWN so EV_FOCUS precedes EV_DOWN
@@ -5178,8 +5484,6 @@ static uint64_t blood_ui_poll_impl(
                                 }
                             }
                         } else {
-                            NSView *sib_root = has_sibling ? hosted_sibling_root(dst, hit_v) : nil;
-                            bool hit_sibling = sib_root != nil;
                             dst->left_drag_owner = hit_sibling ? 2u : 1u;
                             dst->left_drag_sibling = sib_root;
                             // Standard windows push EV_DOWN inside -[UiMetalView mouseDown:] so resize-edge
@@ -5200,7 +5504,7 @@ static uint64_t blood_ui_poll_impl(
                             }
                             // Capture pre-sendEvent inactive state before AppKit activates the window
                             // inside [NSApp sendEvent:e] and invokes -[UiMetalView mouseDown:].
-                            bool latched_inactive = (!dst->is_panel && !hit_sibling);
+                            bool latched_inactive = (!dst->is_panel && !hit_sibling && !hit_chrome);
                             if (latched_inactive) {
                                 dst->has_pending_mouse_down_inactive = true;
                                 dst->pending_mouse_down_inactive = was_inactive;
@@ -5231,8 +5535,9 @@ static uint64_t blood_ui_poll_impl(
                         uint8_t drag_owner = dst->left_drag_owner;
                         dst->left_drag_owner = 0u;
                         dst->left_drag_sibling = nil;
-                        bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
-                        if (drag_owner == 2u) {
+                        if (drag_owner == 3u) {
+                            // Swallowed Ctrl+left-click context menu release.
+                        } else if (drag_owner == 2u) {
                             // Always finish a hosted-sibling drag in AppKit so the sibling never stays stuck pressed.
                             end_shell_borrow(dst);
                             dst = NULL;
@@ -5240,6 +5545,7 @@ static uint64_t blood_ui_poll_impl(
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
                         } else {
+                            bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
                             // A release carries the point it happened at, so the host can tell a click from a
                             // drag that ended somewhere else.
                             if (dst->metal_view) {
@@ -5285,14 +5591,96 @@ static uint64_t blood_ui_poll_impl(
                                 .t_ns = ts,
                             });
                         }
-                    } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
-                        bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
-                        if (!over_overlay) {
+                    } else if (t == NSEventTypeRightMouseDown) {
+                        NSView *hit_v = (overlay_active || has_sibling || !dst->is_panel)
+                            ? shell_hit_view(dst, e.locationInWindow) : nil;
+                        bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                        bool hit_sibling = !over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v);
+                        bool hit_chrome = !over_overlay && !hit_sibling && shell_hit_is_window_chrome(dst, hit_v);
+                        if (hit_sibling || hit_chrome) {
+                            dst->right_mouse_owner = 2u;
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
+                        } else if (dst->metal_view) {
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            UiFieldContextState ctx_state = { 0 };
+                            uint64_t focus_node_id = 0uLL;
+                            if (shell_query_field_context(dst, pt, &ctx_state, &focus_node_id)) {
+                                dst->right_mouse_owner = 3u;
+                                dst->pointer_on_sibling = false;
+                                if (focus_node_id != 0uLL) {
+                                    (void)inbox_push(dst, (HostEvent){
+                                        .kind = UI_EV_A11Y_ACTION,
+                                        .mods = UI_A11Y_ACT_FOCUS,
+                                        .a = (int32_t)(uint32_t)(focus_node_id & 0xFFFFFFFFuLL),
+                                        .b = (int32_t)(uint32_t)(focus_node_id >> 32),
+                                        .t_ns = ts,
+                                    });
+                                }
+                                NSWindow *win = dst->window;
+                                NSView *mv = dst->metal_view;
+                                bool need_resign = win && mv && win.firstResponder != mv
+                                    && [win.firstResponder isKindOfClass:[NSView class]]
+                                    && hosted_sibling_for_view(dst, (NSView *)win.firstResponder);
+                                NSMenu *menu = ui_mac_build_field_context_menu(dst_handle, ctx_state);
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                if (need_resign) {
+                                    tl_live_poll.in_appkit_send = true;
+                                    [win makeFirstResponder:mv];
+                                    tl_live_poll.in_appkit_send = false;
+                                }
+                                present_field_context_menu(menu, e, mv, dst_handle);
+                            } else {
+                                dst->right_mouse_owner = 1u;
+                                dst->pointer_on_sibling = false;
+                                // Secondary clicks do not activate the window, so never set UI_MOD_INACTIVE.
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 4u,
+                                    .mods = pack_down_mods(e.modifierFlags, 1u, false, e.clickCount),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
+                            }
+                        }
+                    } else if (t == NSEventTypeRightMouseDragged) {
+                        if (dst->right_mouse_owner == 2u) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
+                        } else if (dst->right_mouse_owner == 1u && dst->metal_view) {
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            inbox_push(dst, (HostEvent){
+                                .kind = 3u,
+                                .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                .t_ns = ts,
+                            });
+                        }
+                    } else if (t == NSEventTypeRightMouseUp) {
+                        uint8_t owner = dst->right_mouse_owner;
+                        dst->right_mouse_owner = 0u;
+                        if (owner == 2u) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
+                        } else if (owner == 1u && dst->metal_view) {
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            inbox_push(dst, (HostEvent){
+                                .kind = 5u,
+                                .mods = translate_mods(e.modifierFlags) | (1u << UI_BUTTON_SHIFT),
+                                .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                .t_ns = ts,
+                            });
                         }
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;
@@ -7259,6 +7647,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->overlay_hits_blocking = 0u;
     s->overlay_hits_explicit = false;
     s->left_drag_owner = 0u;
+    s->right_mouse_owner = 0u;
     s->pointer_on_sibling = false;
     s->has_pending_mouse_down_inactive = false;
     s->pending_mouse_down_inactive = false;
@@ -9703,6 +10092,921 @@ bool ui_shell_test_pointer_down_info(void) {
         }
         [win orderOut:nil];
 
+        if (!async_wake_clear_inbox(h)) ok = false;
+        blood_ui_close(h);
+        return ok;
+    }
+}
+@interface UiRightClickSiblingProbe : NSTextView
+@property (nonatomic, assign) int rightDowns;
+@end
+
+@implementation UiRightClickSiblingProbe
+- (void)rightMouseDown:(NSEvent *)event {
+    (void)event;
+    self.rightDowns += 1;
+}
+@end
+
+@interface UiChromeRightClickProbe : NSView
+@property (nonatomic, assign) int rightDowns;
+@property (nonatomic, assign) int leftDowns;
+@property (nonatomic, assign) int menuQueries;
+@end
+
+@implementation UiChromeRightClickProbe
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    (void)event;
+    self.rightDowns += 1;
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    self.leftDowns += 1;
+}
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    (void)event;
+    self.menuQueries += 1;
+    return nil;
+}
+@end
+
+// Verifies mac_pasteboard_has_string checks type availability without reading clipboard contents.
+@interface UiPasteboardProbe : NSObject
+@property (nonatomic, assign) BOOL hasString;
+@property (nonatomic, assign) int availCalls;
+@property (nonatomic, assign) int readCalls;
+- (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)types;
+- (NSString *)stringForType:(NSPasteboardType)dataType;
+@end
+
+@implementation UiPasteboardProbe
+- (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)types {
+    self.availCalls += 1;
+    if (self.hasString && [types containsObject:NSPasteboardTypeString]) {
+        return NSPasteboardTypeString;
+    }
+    return nil;
+}
+- (NSString *)stringForType:(NSPasteboardType)dataType {
+    (void)dataType;
+    self.readCalls += 1;
+    return self.hasString ? @"forbidden-read" : nil;
+}
+@end
+
+static NSMenuItem *find_menu_item_title(NSMenu *menu, NSString *title) {
+    for (NSMenuItem *it in menu.itemArray) {
+        if (!it.isSeparatorItem && [it.title isEqualToString:title]) return it;
+    }
+    return nil;
+}
+
+static bool invoke_menu_item_and_expect_key(
+    uint64_t h, NSMenu *menu, NSString *title, uint32_t want_mods, int32_t want_a, int32_t want_b
+) {
+    NSMenuItem *it = find_menu_item_title(menu, title);
+    if (!it || !it.enabled || !it.target || !it.action) {
+        fprintf(stderr, "secondary_click failed: item '%s' missing or disabled\n", title.UTF8String);
+        return false;
+    }
+    NSInteger idx = [menu indexOfItem:it];
+    if (idx < 0) return false;
+    [menu performActionForItemAtIndex:idx];
+    HostEvent evs[8] = { 0 };
+    uint64_t n = blood_ui_poll(h, 0, evs, 8);
+    uint64_t key_hits = 0uLL;
+    bool matched = false;
+    for (uint64_t i = 0; i < n; i++) {
+        if (evs[i].kind == 7u) {
+            key_hits++;
+            if (evs[i].mods == want_mods && evs[i].a == want_a && evs[i].b == want_b) matched = true;
+        }
+    }
+    if (key_hits != 1uLL || !matched) {
+        fprintf(stderr, "secondary_click failed: item '%s' key_hits=%llu matched=%d\n",
+                title.UTF8String, (unsigned long long)key_hits, matched ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
+bool ui_shell_test_secondary_click(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "secondary_click failed: not on main thread\n");
+        return false;
+    }
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (!NSApp) return false;
+
+        const char title[] = "secondary-click";
+        uint64_t h = blood_ui_open(320, 260, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+
+        NSWindow *win = nil;
+        NSView *mv = nil;
+        {
+            BORROW_SHELL(ms, h);
+            if (ms) {
+                win = ms->window;
+                mv = ms->metal_view;
+            }
+        }
+        if (!win || !mv) {
+            blood_ui_close(h);
+            return false;
+        }
+        win.alphaValue = 0.0;
+        [win setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+        [win orderBack:nil];
+
+        // Mount a hosted sibling NSTextView below the titlebar strip (contentView is unflipped,
+        // UiMetalView is flipped: unflipped y=140..190 -> flipped y=70..120).
+        NSRect sib_frame = NSMakeRect(200.0, 140.0, 100.0, 50.0);
+        UiRightClickSiblingProbe *sib = [[UiRightClickSiblingProbe alloc] initWithFrame:sib_frame];
+        [win.contentView addSubview:sib positioned:NSWindowAbove relativeTo:mv];
+
+        // Mount a titlebar/accessory chrome probe in the theme frame (outside UiMetalView).
+        UiChromeRightClickProbe *chrome_probe = nil;
+        if (win.contentView.superview) {
+            NSRect theme_b = win.contentView.superview.bounds;
+            chrome_probe = [[UiChromeRightClickProbe alloc] initWithFrame:NSMakeRect(
+                100.0, theme_b.size.height - 22.0, 80.0, 20.0)];
+            [win.contentView.superview addSubview:chrome_probe];
+        }
+
+        // Populate a11y tree (all fields strictly below the 28pt titlebar strip):
+        //   node 100: focused editable Blood text field at flipped (10, 36, 140, 28)
+        //   node 101: unfocused editable Blood text field at flipped (10, 72, 140, 28)
+        //   node 102: read-only Blood text field at flipped (10, 108, 140, 28)
+        //   node 150: inline shortcut hint label overlapping node 100 at flipped (100, 40, 40, 20)
+        //   node 200: plain button at flipped (10, 144, 140, 28)
+        //   node 300: scroll view viewport at flipped (170, 180, 140, 60)
+        //   node 301: scrolled-offscreen child text field of 300 (view y=130..158, above viewport)
+        //   node 302: visible child text field of 300 (view y=188..216, inside viewport)
+        UiA11yNode nodes[8] = {
+            { .id = 100uLL, .parent = 0uLL, .x = 10.0f, .y = 36.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            { .id = 101uLL, .parent = 0uLL, .x = 10.0f, .y = 72.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            { .id = 102uLL, .parent = 0uLL, .x = 10.0f, .y = 108.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_READ_ONLY },
+            { .id = 150uLL, .parent = 0uLL, .x = 100.0f, .y = 40.0f, .w = 40.0f, .h = 20.0f, .role = UI_A11Y_ROLE_LABEL },
+            { .id = 200uLL, .parent = 0uLL, .x = 10.0f, .y = 144.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_BUTTON },
+            { .id = 300uLL, .parent = 0uLL, .x = 170.0f, .y = 180.0f, .w = 140.0f, .h = 60.0f, .role = UI_A11Y_ROLE_SCROLL_VIEW },
+            { .id = 301uLL, .parent = 300uLL, .x = 0.0f, .y = -50.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            { .id = 302uLL, .parent = 300uLL, .x = 4.0f, .y = 8.0f, .w = 120.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD },
+        };
+        bool ok = blood_ui_a11y_update(h, nodes, 8u, NULL, 0u, NULL, 0u, 100uLL, 1u) != 0u;
+
+        HostEvent drain[16];
+        for (int i = 0; i < 8; i++) {
+            if (blood_ui_poll(h, 0, drain, 16) == 0u) break;
+        }
+
+        UiPasteboardProbe *pb_probe = [[UiPasteboardProbe alloc] init];
+        pb_probe.hasString = NO;
+        NSPasteboard *test_pb = [NSPasteboard pasteboardWithUniqueName];
+        [test_pb clearContents];
+        g_test_context_pasteboard = pb_probe;
+        g_test_captured_context_menu = nil;
+        tl_test_context_menu_count = 0u;
+        tl_test_capture_context_menu = true;
+        uint32_t expected_menus = 0u;
+
+        // Helper converts flipped UiMetalView point to window coordinates.
+        NSPoint (^winPt)(CGFloat, CGFloat) = ^NSPoint(CGFloat vx, CGFloat vy) {
+            return [mv convertPoint:NSMakePoint(vx, vy) toView:nil];
+        };
+
+        // (a) Right-click outside any text field (over button at flipped (50, 158)):
+        // queues EV_DOWN button 1 (without UI_MOD_INACTIVE) and EV_UP button 1, opens 0 menus.
+        if (ok) {
+            NSPoint p_btn = winPt(50.0, 158.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_btn
+                modifierFlags:NSEventModifierFlagShift timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:10 clickCount:1 pressure:1.0];
+            NSEvent *ru = [NSEvent mouseEventWithType:NSEventTypeRightMouseUp location:p_btn
+                modifierFlags:NSEventModifierFlagShift timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:11 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            [NSApp postEvent:ru atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool saw_down = false, saw_up = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u
+                    && ((drain[i].mods & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) == 1u
+                    && (drain[i].mods & UI_MOD_INACTIVE) == 0u
+                    && (drain[i].mods & 0xFu) == UI_MOD_SHIFT) saw_down = true;
+                if (drain[i].kind == 5u
+                    && ((drain[i].mods & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) == 1u
+                    && (drain[i].mods & 0xFu) == UI_MOD_SHIFT) saw_up = true;
+            }
+            if (!saw_down || !saw_up || tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: non-field down=%d up=%d menus=%u\n",
+                        saw_down ? 1 : 0, saw_up ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+        }
+
+        // (b) Right-click inside focused Blood text field with empty selection & empty pasteboard:
+        // uses availableTypeFromArray: (never stringForType:), sets allowsContextMenuPlugIns=NO,
+        // intercepts without EV_DOWN/EV_UP, disables Cut/Copy/Paste/Delete, enables Select All.
+        if (ok) {
+            UiImeCursor cur = { .x = 20.0f, .y = 40.0f, .w = 1.5f, .h = 18.0f, .sel_start = 2u, .sel_end = 2u, .active = 1u };
+            if (blood_ui_set_ime_cursor(h, &cur, 1u) == 0u) ok = false;
+        }
+        if (ok) {
+            NSPoint p_fld = winPt(50.0, 50.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_fld
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:12 clickCount:1 pressure:1.0];
+            NSEvent *ru = [NSEvent mouseEventWithType:NSEventTypeRightMouseUp location:p_fld
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:13 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            [NSApp postEvent:ru atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked = true;
+            }
+            expected_menus++;
+            NSMenu *m = g_test_captured_context_menu;
+            if (leaked || tl_test_context_menu_count != expected_menus || !m || m.numberOfItems != 6
+                || !m.itemArray[4].isSeparatorItem || m.allowsContextMenuPlugIns
+                || pb_probe.availCalls != 1 || pb_probe.readCalls != 0) {
+                fprintf(stderr, "secondary_click failed: focused empty leaked=%d menus=%u plugins=%d avail=%d read=%d\n",
+                        leaked ? 1 : 0, tl_test_context_menu_count, m ? (int)m.allowsContextMenuPlugIns : -1,
+                        pb_probe.availCalls, pb_probe.readCalls);
+                ok = false;
+            } else {
+#if defined(__MAC_15_2) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150200
+                if (@available(macOS 15.2, *)) {
+                    if ([m respondsToSelector:@selector(automaticallyInsertsWritingToolsItems)]
+                        && m.automaticallyInsertsWritingToolsItems) {
+                        fprintf(stderr, "secondary_click failed: WritingTools auto-insert enabled\n");
+                        ok = false;
+                    }
+                }
+#endif
+                NSMenuItem *cut = find_menu_item_title(m, @"Cut");
+                NSMenuItem *copy = find_menu_item_title(m, @"Copy");
+                NSMenuItem *paste = find_menu_item_title(m, @"Paste");
+                NSMenuItem *del = find_menu_item_title(m, @"Delete");
+                NSMenuItem *selAll = find_menu_item_title(m, @"Select All");
+                if (!cut || !copy || !paste || !del || !selAll
+                    || cut.enabled || copy.enabled || paste.enabled || del.enabled || !selAll.enabled) {
+                    fprintf(stderr, "secondary_click failed: empty-sel states cut=%d copy=%d paste=%d del=%d all=%d\n",
+                            cut.enabled, copy.enabled, paste.enabled, del.enabled, selAll.enabled);
+                    ok = false;
+                }
+            }
+        }
+
+        // (c) Focused field with non-empty selection + real NSPasteboard string:
+        // all 5 Edit items enabled and each queues exactly 1 canonical EV_KEY chord.
+        if (ok) {
+            [test_pb setString:@"clip" forType:NSPasteboardTypeString];
+            g_test_context_pasteboard = test_pb;
+            UiImeCursor cur = { .x = 20.0f, .y = 40.0f, .w = 1.5f, .h = 18.0f, .sel_start = 1u, .sel_end = 5u, .active = 1u };
+            if (blood_ui_set_ime_cursor(h, &cur, 1u) == 0u) ok = false;
+        }
+        if (ok) {
+            NSPoint p_fld = winPt(50.0, 50.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_fld
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:14 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            (void)blood_ui_poll(h, 0, drain, 16);
+            expected_menus++;
+            NSMenu *m = g_test_captured_context_menu;
+            if (!m || tl_test_context_menu_count != expected_menus) {
+                ok = false;
+            } else {
+                ok = invoke_menu_item_and_expect_key(h, m, @"Cut", UI_MOD_CMD, 'x', 0)
+                    && invoke_menu_item_and_expect_key(h, m, @"Copy", UI_MOD_CMD, 'c', 0)
+                    && invoke_menu_item_and_expect_key(h, m, @"Paste", UI_MOD_CMD, 'v', 0)
+                    && invoke_menu_item_and_expect_key(h, m, @"Delete", 0u, UI_KEY_BACKSPACE, kVK_Delete)
+                    && invoke_menu_item_and_expect_key(h, m, @"Select All", UI_MOD_CMD, 'a', 0);
+            }
+        }
+
+        // Switch back to pb_probe (populated) for remaining tests so stringForType: is always guarded.
+        pb_probe.hasString = YES;
+        g_test_context_pasteboard = pb_probe;
+
+        // (d) Focused editable field with ime_cursor.active == 0 (even with stale sel_start != sel_end):
+        // ignores stale selection (Cut/Copy/Delete disabled) while keeping Paste & Select All enabled.
+        if (ok) {
+            UiImeCursor stale = { .x = 20.0f, .y = 40.0f, .w = 1.5f, .h = 18.0f, .sel_start = 1u, .sel_end = 5u, .active = 0u };
+            if (blood_ui_set_ime_cursor(h, &stale, 1u) == 0u) ok = false;
+        }
+        if (ok) {
+            NSPoint p_fld = winPt(50.0, 50.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_fld
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:15 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            (void)blood_ui_poll(h, 0, drain, 16);
+            expected_menus++;
+            NSMenu *m = g_test_captured_context_menu;
+            NSMenuItem *cut = m ? find_menu_item_title(m, @"Cut") : nil;
+            NSMenuItem *copy = m ? find_menu_item_title(m, @"Copy") : nil;
+            NSMenuItem *paste = m ? find_menu_item_title(m, @"Paste") : nil;
+            NSMenuItem *del = m ? find_menu_item_title(m, @"Delete") : nil;
+            NSMenuItem *selAll = m ? find_menu_item_title(m, @"Select All") : nil;
+            if (!m || tl_test_context_menu_count != expected_menus
+                || cut.enabled || copy.enabled || del.enabled || !paste.enabled || !selAll.enabled) {
+                fprintf(stderr, "secondary_click failed: ime_inactive cut=%d copy=%d paste=%d del=%d all=%d\n",
+                        cut.enabled, copy.enabled, paste.enabled, del.enabled, selAll.enabled);
+                ok = false;
+            }
+        }
+
+        // (e) During active IME composition (preedit > 0), Cut/Copy/Delete are disabled even with selection.
+        if (ok) {
+            UiImeCursor cur = { .x = 20.0f, .y = 40.0f, .w = 1.5f, .h = 18.0f, .sel_start = 1u, .sel_end = 5u, .active = 1u };
+            if (blood_ui_set_ime_cursor(h, &cur, 1u) == 0u) ok = false;
+            {
+                BORROW_SHELL(ms, h);
+                if (ms) {
+                    pthread_mutex_lock(&ms->mu);
+                    ms->ime_preedit[0] = 'a';
+                    ms->ime_preedit_len = 1u;
+                    pthread_mutex_unlock(&ms->mu);
+                }
+            }
+            NSPoint p_fld = winPt(50.0, 50.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_fld
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:16 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            (void)blood_ui_poll(h, 0, drain, 16);
+            expected_menus++;
+            NSMenu *m = g_test_captured_context_menu;
+            if (!m || tl_test_context_menu_count != expected_menus) {
+                ok = false;
+            } else {
+                NSMenuItem *cut = find_menu_item_title(m, @"Cut");
+                NSMenuItem *copy = find_menu_item_title(m, @"Copy");
+                NSMenuItem *del = find_menu_item_title(m, @"Delete");
+                if (cut.enabled || copy.enabled || del.enabled) {
+                    fprintf(stderr, "secondary_click failed: IME composing enabled cut=%d copy=%d del=%d\n",
+                            cut.enabled, copy.enabled, del.enabled);
+                    ok = false;
+                }
+            }
+            {
+                BORROW_SHELL(ms, h);
+                if (ms) {
+                    pthread_mutex_lock(&ms->mu);
+                    ms->ime_preedit_len = 0u;
+                    pthread_mutex_unlock(&ms->mu);
+                }
+            }
+        }
+
+        // (f) Read-only Blood text field (node 102): disables Cut, Copy (with !ime_active), Paste,
+        // Delete, AND Select All.
+        if (ok) {
+            UiImeCursor inactive_cur = { .active = 0u };
+            (void)blood_ui_set_ime_cursor(h, &inactive_cur, 1u);
+            if (blood_ui_a11y_update(h, NULL, 0u, NULL, 0u, NULL, 0u, 102uLL, 1u) == 0u) ok = false;
+        }
+        if (ok) {
+            NSPoint p_ro = winPt(50.0, 122.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_ro
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:17 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            (void)blood_ui_poll(h, 0, drain, 16);
+            expected_menus++;
+            NSMenu *m = g_test_captured_context_menu;
+            NSMenuItem *cut = m ? find_menu_item_title(m, @"Cut") : nil;
+            NSMenuItem *copy = m ? find_menu_item_title(m, @"Copy") : nil;
+            NSMenuItem *paste = m ? find_menu_item_title(m, @"Paste") : nil;
+            NSMenuItem *del = m ? find_menu_item_title(m, @"Delete") : nil;
+            NSMenuItem *selAll = m ? find_menu_item_title(m, @"Select All") : nil;
+            if (!m || tl_test_context_menu_count != expected_menus
+                || cut.enabled || copy.enabled || paste.enabled || del.enabled || selAll.enabled) {
+                fprintf(stderr, "secondary_click failed: read_only cut=%d copy=%d paste=%d del=%d all=%d\n",
+                        cut.enabled, copy.enabled, paste.enabled, del.enabled, selAll.enabled);
+                ok = false;
+            }
+            if (blood_ui_a11y_update(h, NULL, 0u, NULL, 0u, NULL, 0u, 100uLL, 1u) == 0u) ok = false;
+        }
+
+        // (g) Right-click on unfocused Blood text field (node 101) queues UI_A11Y_ACT_FOCUS for 101,
+        // intercepts without raw EV_DOWN button 1, and enables Paste + Select All while disabling Cut/Copy/Delete.
+        if (ok) {
+            NSPoint p_unfoc = winPt(50.0, 86.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_unfoc
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:18 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool saw_focus_101 = false, leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == UI_EV_A11Y_ACTION && drain[i].mods == UI_A11Y_ACT_FOCUS) {
+                    uint64_t nid = ((uint64_t)(uint32_t)drain[i].a) | (((uint64_t)(uint32_t)drain[i].b) << 32);
+                    if (nid == 101uLL) saw_focus_101 = true;
+                }
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked = true;
+            }
+            expected_menus++;
+            NSMenu *m = g_test_captured_context_menu;
+            NSMenuItem *cut = m ? find_menu_item_title(m, @"Cut") : nil;
+            NSMenuItem *paste = m ? find_menu_item_title(m, @"Paste") : nil;
+            NSMenuItem *selAll = m ? find_menu_item_title(m, @"Select All") : nil;
+            if (!saw_focus_101 || leaked || tl_test_context_menu_count != expected_menus
+                || !cut || cut.enabled || !paste || !paste.enabled || !selAll || !selAll.enabled) {
+                fprintf(stderr, "secondary_click failed: unfocused field focus=%d leaked=%d menus=%u\n",
+                        saw_focus_101 ? 1 : 0, leaked ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+        }
+
+        // (h) Inline shortcut hint label (UI_A11Y_ROLE_LABEL node 150) drawn over field 100 falls through
+        // so right-clicking inside the label still opens field 100's Edit context menu.
+        if (ok) {
+            NSPoint p_lbl = winPt(120.0, 50.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_lbl
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:19 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked = true;
+            }
+            expected_menus++;
+            if (leaked || tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: label fallthrough leaked=%d menus=%u\n",
+                        leaked ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+        }
+
+        // (i) Scrolled-offscreen fields inside ScrollView (300) and List (310) are NOT hit outside
+        // their viewport (emit EV_DOWN button 1), whereas in-viewport field (node 302) IS hit.
+        if (ok) {
+            NSPoint p_off = winPt(210.0, 144.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_off
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:20 clickCount:1 pressure:1.0];
+            NSEvent *ru = [NSEvent mouseEventWithType:NSEventTypeRightMouseUp location:p_off
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:21 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            [NSApp postEvent:ru atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool saw_btn1 = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u && ((drain[i].mods & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) == 1u) {
+                    saw_btn1 = true;
+                }
+            }
+            if (!saw_btn1 || tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: scrolled-offscreen field hit! btn1=%d menus=%u\n",
+                        saw_btn1 ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+        }
+        if (ok) {
+            UiA11yNode list_nodes[2] = {
+                { .id = 310uLL, .parent = 0uLL, .x = 170.0f, .y = 180.0f, .w = 140.0f, .h = 60.0f, .role = UI_A11Y_ROLE_LIST },
+                { .id = 311uLL, .parent = 310uLL, .x = 0.0f, .y = -50.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            };
+            if (blood_ui_a11y_update(h, list_nodes, 2u, NULL, 0u, NULL, 0u, 100uLL, 0u) == 0u) ok = false;
+            if (ok) {
+                NSPoint p_off = winPt(210.0, 144.0);
+                NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_off
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:21 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd atStart:NO];
+                uint64_t n = blood_ui_poll(h, 0, drain, 16);
+                bool saw_btn1 = false;
+                for (uint64_t i = 0; i < n; i++) {
+                    if (drain[i].kind == 4u && ((drain[i].mods & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) == 1u) {
+                        saw_btn1 = true;
+                    }
+                }
+                if (!saw_btn1 || tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: list-offscreen field hit! btn1=%d menus=%u\n",
+                            saw_btn1 ? 1 : 0, tl_test_context_menu_count);
+                    ok = false;
+                }
+            }
+            uint64_t rem_list[2] = { 310uLL, 311uLL };
+            (void)blood_ui_a11y_update(h, NULL, 0u, rem_list, 2u, NULL, 0u, 100uLL, 0u);
+        }
+        if (ok) {
+            NSPoint p_in = winPt(210.0, 202.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_in
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:22 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            (void)blood_ui_poll(h, 0, drain, 16);
+            expected_menus++;
+            if (tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: in-scroll field missed menus=%u\n",
+                        tl_test_context_menu_count);
+                ok = false;
+            }
+        }
+
+        // (j) Popover-occluded base field & button are skipped DURING the a11y walk in BOTH
+        // declaration orders (even when popover fields physically overlap them), uncovered base
+        // halves still hit, and a half-scrolled field inside a popover ScrollView is clipped to
+        // its scroll viewport so its visible half hits while its clipped-off half does not.
+        if (ok) {
+            ClipRect ov_rc = { .rect = { 80.0f, 36.0f, 120.0f, 100.0f } };
+            if (blood_ui_set_overlay_hits(h, &ov_rc, 1u, 1u) == 0u) ok = false;
+            uint64_t clear_base[8] = { 100uLL, 101uLL, 102uLL, 150uLL, 200uLL, 300uLL, 301uLL, 302uLL };
+            uint64_t clear_ov[8] = { 100uLL, 200uLL, 201uLL, 400uLL, 401uLL, 402uLL, 403uLL, 404uLL };
+            (void)blood_ui_a11y_update(h, NULL, 0u, clear_base, 8u, NULL, 0u, 100uLL, 1u);
+            for (int order = 0; order < 2 && ok; order++) {
+                // Base field 100: (10..150, 36..64); base button 200: (10..150, 72..100);
+                // base list 201: (10..150, 104..132).
+                // Popover 400: (80..200, 36..136):
+                //   401 (90..190, 40..64) physically overlaps base field 100!
+                //   402 (90..190, 74..98) physically overlaps base button 200!
+                //   403 ScrollView (90..190, 104..132) overlaps base list 201 and holds
+                //       half-scrolled field 404 at unclipped (94..184, 120..148), extending
+                //       12pt past the popover bottom!
+                UiA11yNode n_base_fld  = { .id = 100uLL, .parent = 0uLL, .x = 10.0f, .y = 36.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD };
+                UiA11yNode n_base_btn  = { .id = 200uLL, .parent = 0uLL, .x = 10.0f, .y = 72.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_BUTTON };
+                UiA11yNode n_base_list = { .id = 201uLL, .parent = 0uLL, .x = 10.0f, .y = 104.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_LIST };
+                UiA11yNode n_pop_grp   = { .id = 400uLL, .parent = 0uLL, .x = 80.0f, .y = 36.0f, .w = 120.0f, .h = 100.0f, .role = UI_A11Y_ROLE_GROUP };
+                UiA11yNode n_pop_f1    = { .id = 401uLL, .parent = 400uLL, .x = 10.0f, .y = 4.0f, .w = 100.0f, .h = 24.0f, .role = UI_A11Y_ROLE_TEXT_FIELD };
+                UiA11yNode n_pop_f2    = { .id = 402uLL, .parent = 400uLL, .x = 10.0f, .y = 38.0f, .w = 100.0f, .h = 24.0f, .role = UI_A11Y_ROLE_TEXT_FIELD };
+                UiA11yNode n_pop_scr   = { .id = 403uLL, .parent = 400uLL, .x = 10.0f, .y = 68.0f, .w = 100.0f, .h = 28.0f, .role = UI_A11Y_ROLE_SCROLL_VIEW };
+                UiA11yNode n_pop_f3    = { .id = 404uLL, .parent = 403uLL, .x = 4.0f, .y = 16.0f, .w = 90.0f, .h = 28.0f, .role = UI_A11Y_ROLE_TEXT_FIELD };
+                UiA11yNode ov_nodes[8];
+                if (order == 0) {
+                    ov_nodes[0] = n_base_fld; ov_nodes[1] = n_base_btn; ov_nodes[2] = n_base_list;
+                    ov_nodes[3] = n_pop_grp;  ov_nodes[4] = n_pop_f1;
+                    ov_nodes[5] = n_pop_f2;   ov_nodes[6] = n_pop_scr; ov_nodes[7] = n_pop_f3;
+                } else {
+                    ov_nodes[0] = n_pop_grp;  ov_nodes[1] = n_pop_f1;
+                    ov_nodes[2] = n_pop_f2;   ov_nodes[3] = n_pop_scr; ov_nodes[4] = n_pop_f3;
+                    ov_nodes[5] = n_base_fld; ov_nodes[6] = n_base_btn; ov_nodes[7] = n_base_list;
+                }
+                if (order > 0) {
+                    (void)blood_ui_a11y_update(h, NULL, 0u, clear_ov, 8u, NULL, 0u, 100uLL, 0u);
+                }
+                if (blood_ui_a11y_update(h, ov_nodes, 8u, NULL, 0u, NULL, 0u, 100uLL, 1u) == 0u) {
+                    ok = false;
+                    break;
+                }
+                // 1. Popover empty margin covering base field 100 (x=84, y=50): must NOT hit.
+                NSPoint p_cov = winPt(84.0, 50.0);
+                NSEvent *rd_cov = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_cov
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:23 + order * 6 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_cov atStart:NO];
+                uint64_t n_cov = blood_ui_poll(h, 0, drain, 16);
+                bool saw_cov_btn1 = false;
+                for (uint64_t i = 0; i < n_cov; i++) {
+                    if (drain[i].kind == 4u && ((drain[i].mods & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) == 1u) {
+                        saw_cov_btn1 = true;
+                    }
+                }
+                if (!saw_cov_btn1 || tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: popover-occluded order=%d btn1=%d menus=%u\n",
+                            order, saw_cov_btn1 ? 1 : 0, tl_test_context_menu_count);
+                    ok = false;
+                    break;
+                }
+                // 2. Uncovered left half of base field 100 (x=40, y=50): MUST hit 100 (already focused).
+                NSPoint p_uncov = winPt(40.0, 50.0);
+                NSEvent *rd_uncov = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_uncov
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:24 + order * 6 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_uncov atStart:NO];
+                (void)blood_ui_poll(h, 0, drain, 16);
+                expected_menus++;
+                if (tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: uncovered half missed order=%d\n", order);
+                    ok = false;
+                    break;
+                }
+                // 3. Popover field 401 physically overlapping partially-covered base field 100 at (120, 50):
+                // MUST hit 401 (queuing UI_A11Y_ACT_FOCUS for 401), never base field 100.
+                NSPoint p_ov_fld = winPt(120.0, 50.0);
+                NSEvent *rd_ov_fld = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_ov_fld
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:25 + order * 6 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_ov_fld atStart:NO];
+                uint64_t n_ov_fld = blood_ui_poll(h, 0, drain, 16);
+                bool saw_401 = false;
+                for (uint64_t i = 0; i < n_ov_fld; i++) {
+                    if (drain[i].kind == UI_EV_A11Y_ACTION && drain[i].mods == UI_A11Y_ACT_FOCUS) {
+                        uint64_t nid = ((uint64_t)(uint32_t)drain[i].a) | (((uint64_t)(uint32_t)drain[i].b) << 32);
+                        if (nid == 401uLL) saw_401 = true;
+                    }
+                }
+                expected_menus++;
+                if (!saw_401 || tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: overlap base field order=%d saw_401=%d menus=%u\n",
+                            order, saw_401 ? 1 : 0, tl_test_context_menu_count);
+                    ok = false;
+                    break;
+                }
+                // 4. Popover field 402 physically overlapping partially-covered base button 200 at (120, 86):
+                // MUST hit 402 (queuing UI_A11Y_ACT_FOCUS for 402), never blocked by base button 200.
+                NSPoint p_ov_btn = winPt(120.0, 86.0);
+                NSEvent *rd_ov_btn = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_ov_btn
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:26 + order * 6 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_ov_btn atStart:NO];
+                uint64_t n_ov_btn = blood_ui_poll(h, 0, drain, 16);
+                bool saw_402 = false;
+                for (uint64_t i = 0; i < n_ov_btn; i++) {
+                    if (drain[i].kind == UI_EV_A11Y_ACTION && drain[i].mods == UI_A11Y_ACT_FOCUS) {
+                        uint64_t nid = ((uint64_t)(uint32_t)drain[i].a) | (((uint64_t)(uint32_t)drain[i].b) << 32);
+                        if (nid == 402uLL) saw_402 = true;
+                    }
+                }
+                expected_menus++;
+                if (!saw_402 || tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: overlap base button order=%d saw_402=%d menus=%u\n",
+                            order, saw_402 ? 1 : 0, tl_test_context_menu_count);
+                    ok = false;
+                    break;
+                }
+                // 5. Half-scrolled popover field 404 inside ScrollView 403 (y=104..132): visible upper
+                // half at (120, 126) MUST hit 404 even though unclipped 404 extends past popover bottom.
+                NSPoint p_hvis = winPt(120.0, 126.0);
+                NSEvent *rd_hvis = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_hvis
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:27 + order * 6 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_hvis atStart:NO];
+                uint64_t n_hvis = blood_ui_poll(h, 0, drain, 16);
+                bool saw_404 = false;
+                for (uint64_t i = 0; i < n_hvis; i++) {
+                    if (drain[i].kind == UI_EV_A11Y_ACTION && drain[i].mods == UI_A11Y_ACT_FOCUS) {
+                        uint64_t nid = ((uint64_t)(uint32_t)drain[i].a) | (((uint64_t)(uint32_t)drain[i].b) << 32);
+                        if (nid == 404uLL) saw_404 = true;
+                    }
+                }
+                expected_menus++;
+                if (!saw_404 || tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: half-scrolled popover field order=%d saw_404=%d menus=%u\n",
+                            order, saw_404 ? 1 : 0, tl_test_context_menu_count);
+                    ok = false;
+                    break;
+                }
+                // 6. Clipped-off lower half of 404 at (120, 134) (outside ScrollView 403 y=104..132):
+                // MUST NOT hit (emits EV_DOWN button 1, 0 new menu).
+                NSPoint p_hclip = winPt(120.0, 134.0);
+                NSEvent *rd_hclip = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_hclip
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:28 + order * 6 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_hclip atStart:NO];
+                uint64_t n_hclip = blood_ui_poll(h, 0, drain, 16);
+                bool saw_hclip_btn1 = false;
+                for (uint64_t i = 0; i < n_hclip; i++) {
+                    if (drain[i].kind == 4u && ((drain[i].mods & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) == 1u) {
+                        saw_hclip_btn1 = true;
+                    }
+                }
+                if (!saw_hclip_btn1 || tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: half-scrolled clipped part order=%d btn1=%d menus=%u\n",
+                            order, saw_hclip_btn1 ? 1 : 0, tl_test_context_menu_count);
+                    ok = false;
+                    break;
+                }
+            }
+            // Restore base tree & clear overlay hits.
+            (void)blood_ui_set_overlay_hits(h, NULL, 0u, 0u);
+            if (ok && blood_ui_a11y_update(h, nodes, 8u, clear_ov, 8u, NULL, 0u, 100uLL, 1u) == 0u) ok = false;
+        }
+
+        // (k) Hosted sibling NSTextView loses firstResponder to UiMetalView on Blood-field right-click
+        // AND on Ctrl+left-click (including rapid second Ctrl-click clickCount == 2).
+        if (ok) {
+            if (![win makeFirstResponder:sib] || win.firstResponder != sib) {
+                fprintf(stderr, "secondary_click failed: could not focus sibling firstResponder\n");
+                ok = false;
+            }
+        }
+        if (ok) {
+            NSPoint p_fld = winPt(50.0, 50.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_fld
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:30 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            (void)blood_ui_poll(h, 0, drain, 16);
+            expected_menus++;
+            if (tl_test_context_menu_count != expected_menus || win.firstResponder != mv) {
+                fprintf(stderr, "secondary_click failed: right-click did not resign sibling fr=%p mv=%p\n",
+                        (__bridge void *)win.firstResponder, (__bridge void *)mv);
+                ok = false;
+            }
+        }
+        if (ok) {
+            if (![win makeFirstResponder:sib] || win.firstResponder != sib) ok = false;
+        }
+        if (ok) {
+            NSPoint p_fld = winPt(50.0, 50.0);
+            NSEvent *cd = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p_fld
+                modifierFlags:NSEventModifierFlagControl timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:31 clickCount:2 pressure:1.0];
+            NSEvent *cu = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:p_fld
+                modifierFlags:NSEventModifierFlagControl timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:32 clickCount:2 pressure:1.0];
+            [NSApp postEvent:cd atStart:NO];
+            [NSApp postEvent:cu atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked = true;
+            }
+            expected_menus++;
+            if (leaked || tl_test_context_menu_count != expected_menus || win.firstResponder != mv) {
+                fprintf(stderr, "secondary_click failed: rapid ctrl-click leaked=%d menus=%u fr=%p mv=%p\n",
+                        leaked ? 1 : 0, tl_test_context_menu_count,
+                        (__bridge void *)win.firstResponder, (__bridge void *)mv);
+                ok = false;
+            }
+        }
+
+        // (l) Right-click over hosted sibling NSTextView routes to the sibling and never emits
+        // EV_DOWN button 1 or Blood's field context menu.
+        if (ok) {
+            NSPoint p_sib = NSMakePoint(250.0, 165.0);
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_sib
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:33 clickCount:1 pressure:1.0];
+            NSEvent *ru = [NSEvent mouseEventWithType:NSEventTypeRightMouseUp location:p_sib
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:34 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            [NSApp postEvent:ru atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked = true;
+            }
+            if (sib.rightDowns != 1 || leaked || tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: sibling rightDowns=%d leaked=%d menus=%u\n",
+                        sib.rightDowns, leaked ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+        }
+
+        // (m) Right-click and Ctrl+left-click over window titlebar/accessory chrome forward to AppKit
+        // without emitting Blood EV_DOWN or Blood's context menu, even if an a11y field sits behind it.
+        if (ok && chrome_probe) {
+            UiA11yNode under_chrome = {
+                .id = 500uLL, .parent = 0uLL, .x = 100.0f, .y = 0.0f, .w = 80.0f, .h = 24.0f,
+                .role = UI_A11Y_ROLE_TEXT_FIELD,
+            };
+            (void)blood_ui_a11y_update(h, &under_chrome, 1u, NULL, 0u, NULL, 0u, 100uLL, 0u);
+            NSPoint p_chrome = [chrome_probe convertPoint:NSMakePoint(40.0, 10.0) toView:nil];
+            NSEvent *rd = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_chrome
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:35 clickCount:1 pressure:1.0];
+            NSEvent *ru = [NSEvent mouseEventWithType:NSEventTypeRightMouseUp location:p_chrome
+                modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:36 clickCount:1 pressure:1.0];
+            [NSApp postEvent:rd atStart:NO];
+            [NSApp postEvent:ru atStart:NO];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked = true;
+            }
+            if (chrome_probe.rightDowns != 1 || leaked || tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: chrome rightDowns=%d leaked=%d menus=%u\n",
+                        chrome_probe.rightDowns, leaked ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+            NSEvent *cd = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:p_chrome
+                modifierFlags:NSEventModifierFlagControl timestamp:0.0 windowNumber:win.windowNumber
+                context:nil eventNumber:37 clickCount:1 pressure:1.0];
+            [NSApp postEvent:cd atStart:NO];
+            uint64_t nc = blood_ui_poll(h, 0, drain, 16);
+            bool leaked_c = false;
+            for (uint64_t i = 0; i < nc; i++) {
+                if (drain[i].kind == 4u || drain[i].kind == 5u) leaked_c = true;
+            }
+            if ((chrome_probe.leftDowns + chrome_probe.menuQueries) < 1
+                || leaked_c || tl_test_context_menu_count != expected_menus) {
+                fprintf(stderr, "secondary_click failed: chrome ctrl-click leftDowns=%d rightDowns=%d menuQ=%d leaked=%d menus=%u\n",
+                        chrome_probe.leftDowns, chrome_probe.rightDowns, chrome_probe.menuQueries,
+                        leaked_c ? 1 : 0, tl_test_context_menu_count);
+                ok = false;
+            }
+            uint64_t rem_chrome = 500uLL;
+            (void)blood_ui_a11y_update(h, NULL, 0u, &rem_chrome, 1u, NULL, 0u, 100uLL, 0u);
+        }
+
+        // (n) Non-unit ui_scale (1.5x): a11y field hit-testing and blocking-overlay occlusion both
+        // scale into UiMetalView point coordinates.
+        if (ok) {
+            if (blood_ui_set_ui_scale(h, 1500uLL) == 0u) ok = false;
+            ClipRect ov_rc = { .rect = { 80.0f, 36.0f, 120.0f, 100.0f } };
+            if (ok && blood_ui_set_overlay_hits(h, &ov_rc, 1u, 1u) == 0u) ok = false;
+            if (ok) {
+                // Node 100 logical (10, 36, 140, 28) -> scaled view (15, 54, 210, 42).
+                // Unscaled point (40, 42) is above scaled y=54: must NOT hit.
+                NSPoint p_miss = winPt(40.0, 42.0);
+                NSEvent *rd_miss = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_miss
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:38 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_miss atStart:NO];
+                (void)blood_ui_poll(h, 0, drain, 16);
+                if (tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: ui_scale 1.5x unscaled pt hit\n");
+                    ok = false;
+                }
+            }
+            if (ok) {
+                // Scaled covered half (x=160 in ov_rc 120..300, y=70 in 54..96): must NOT hit.
+                NSPoint p_scov = winPt(160.0, 70.0);
+                NSEvent *rd_scov = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_scov
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:39 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_scov atStart:NO];
+                (void)blood_ui_poll(h, 0, drain, 16);
+                if (tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: ui_scale 1.5x overlay-covered pt hit\n");
+                    ok = false;
+                }
+            }
+            if (ok) {
+                // Scaled uncovered half (x=60 in 15..120, y=70 in 54..96): MUST hit.
+                NSPoint p_shit = winPt(60.0, 70.0);
+                NSEvent *rd_shit = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:p_shit
+                    modifierFlags:0 timestamp:0.0 windowNumber:win.windowNumber
+                    context:nil eventNumber:40 clickCount:1 pressure:1.0];
+                [NSApp postEvent:rd_shit atStart:NO];
+                (void)blood_ui_poll(h, 0, drain, 16);
+                expected_menus++;
+                if (tl_test_context_menu_count != expected_menus) {
+                    fprintf(stderr, "secondary_click failed: ui_scale 1.5x uncovered pt missed\n");
+                    ok = false;
+                }
+            }
+            (void)blood_ui_set_overlay_hits(h, NULL, 0u, 0u);
+            (void)blood_ui_set_ui_scale(h, 1000uLL);
+        }
+
+        // (o) windowDidResignKey: and blood_ui_adopt clear right_mouse_owner latch.
+        if (ok) {
+            UiWinDelegate *del = nil;
+            {
+                BORROW_SHELL(ms, h);
+                if (ms) {
+                    del = ms->delegate;
+                    ms->right_mouse_owner = 3u;
+                }
+            }
+            if (del) {
+                [del windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:win]];
+            }
+            {
+                BORROW_SHELL(ms, h);
+                if (!ms || ms->right_mouse_owner != 0u) {
+                    fprintf(stderr, "secondary_click failed: windowDidResignKey did not clear right_mouse_owner\n");
+                    ok = false;
+                } else {
+                    ms->right_mouse_owner = 2u;
+                }
+            }
+            if (ok && blood_ui_adopt(h) != h) {
+                fprintf(stderr, "secondary_click failed: blood_ui_adopt failed\n");
+                ok = false;
+            }
+            if (ok) {
+                BORROW_SHELL(ms, h);
+                if (!ms || ms->right_mouse_owner != 0u) {
+                    fprintf(stderr, "secondary_click failed: blood_ui_adopt did not clear right_mouse_owner\n");
+                    ok = false;
+                }
+            }
+        }
+
+        if (ok && pb_probe.readCalls != 0) {
+            fprintf(stderr, "secondary_click failed: stringForType: was called %d times\n", pb_probe.readCalls);
+            ok = false;
+        }
+
+        tl_test_capture_context_menu = false;
+        g_test_captured_context_menu = nil;
+        g_test_context_pasteboard = nil;
+        [test_pb releaseGlobally];
+        if (chrome_probe) [chrome_probe removeFromSuperview];
+        [sib removeFromSuperview];
+        [win orderOut:nil];
         if (!async_wake_clear_inbox(h)) ok = false;
         blood_ui_close(h);
         return ok;

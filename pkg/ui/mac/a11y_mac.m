@@ -1608,6 +1608,94 @@ bool ui_mac_a11y_claims_view(UiMacA11y *a, void *ns_view) {
     return [st claimsHostedView:sub];
 }
 
+// Walks the a11y tree in reverse paint order in view-point coordinates, tracking enclosing
+// ScrollView/List viewport clips so candidate frames reflect their visible clipped bounds.
+// When `has_overlay` is true (`overlay_bounds` is the topmost blocking overlay rect covering
+// `view_pt`, already expanded by tolerance), any candidate element whose visible frame is not
+// contained within `overlay_bounds` is skipped so partially-covered base controls behind a
+// popover never intercept or block clicks meant for popover controls (base nodes 100%-covered
+// by a blocking backdrop are already pruned from the a11y tree by Blood's `a11y_covered_by_backdrop`).
+static UiA11yElement *a11y_view_hit_element(
+    UiA11yStore *st, UiA11yElement *el, NSPoint view_pt,
+    bool has_clip, NSRect clip_rect,
+    bool has_overlay, NSRect overlay_bounds,
+    uint32_t depth
+) {
+    if (!el || depth >= A11Y_MAX_PARENT_DEPTH) return nil;
+    bool child_has_clip = has_clip;
+    NSRect child_clip = clip_rect;
+    if (el.roleRaw == UI_A11Y_ROLE_SCROLL_VIEW || el.roleRaw == UI_A11Y_ROLE_LIST) {
+        NSRect vp = [st viewFrameForElement:el];
+        child_clip = child_has_clip ? NSIntersectionRect(child_clip, vp) : vp;
+        child_has_clip = true;
+        if (NSIsEmptyRect(child_clip) || !NSPointInRect(view_pt, child_clip)) {
+            return nil;
+        }
+    }
+    // Always recurse into children before checking `el` against `overlay_bounds` so overlay
+    // subtrees nested inside a base container remain reachable.
+    NSArray<UiA11yElement *> *kids = el.childList;
+    for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
+        UiA11yElement *hit = a11y_view_hit_element(
+            st, kids[(NSUInteger)i], view_pt,
+            child_has_clip, child_clip,
+            has_overlay, overlay_bounds,
+            depth + 1u);
+        if (hit) return hit;
+    }
+    // Let static text labels (such as inline shortcut hints drawn over a field) fall through.
+    if (el.roleRaw == UI_A11Y_ROLE_LABEL) return nil;
+    if (![el isAccessibilityElement] && el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return nil;
+    NSRect visible = [st viewFrameForElement:el];
+    if (has_clip) {
+        visible = NSIntersectionRect(visible, clip_rect);
+        if (NSIsEmptyRect(visible)) return nil;
+    }
+    if (!NSPointInRect(view_pt, visible)) return nil;
+    if (has_overlay && !NSContainsRect(overlay_bounds, visible)) return nil;
+    return el;
+}
+
+bool ui_mac_a11y_text_field_at(
+    UiMacA11y *a, float view_x, float view_y,
+    const float *covering_overlay_xywh,
+    uint64_t *out_node_id, bool *out_focused, bool *out_read_only
+) {
+    if (out_node_id) *out_node_id = 0uLL;
+    if (out_focused) *out_focused = false;
+    if (out_read_only) *out_read_only = false;
+    UiA11yStore *st = store_of(a);
+    if (!st || !isfinite(view_x) || !isfinite(view_y)) return false;
+    bool has_overlay = false;
+    NSRect overlay_bounds = NSZeroRect;
+    if (covering_overlay_xywh
+        && isfinite(covering_overlay_xywh[0]) && isfinite(covering_overlay_xywh[1])
+        && isfinite(covering_overlay_xywh[2]) && isfinite(covering_overlay_xywh[3])
+        && covering_overlay_xywh[2] > 0.0f && covering_overlay_xywh[3] > 0.0f) {
+        has_overlay = true;
+        overlay_bounds = NSMakeRect(
+            (CGFloat)covering_overlay_xywh[0], (CGFloat)covering_overlay_xywh[1],
+            (CGFloat)covering_overlay_xywh[2], (CGFloat)covering_overlay_xywh[3]);
+    }
+    NSPoint pt = NSMakePoint((CGFloat)view_x, (CGFloat)view_y);
+    NSArray<UiA11yElement *> *roots = st.roots;
+    UiA11yElement *hit = nil;
+    for (NSInteger i = (NSInteger)roots.count - 1; i >= 0; i--) {
+        hit = a11y_view_hit_element(
+            st, roots[(NSUInteger)i], pt,
+            false, NSZeroRect,
+            has_overlay, overlay_bounds,
+            0u);
+        if (hit) break;
+    }
+    if (!hit || hit.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return false;
+    if ((hit.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return false;
+    if (out_node_id) *out_node_id = hit.nodeId;
+    if (out_focused) *out_focused = (st.focusId != 0uLL && st.focusId == hit.nodeId);
+    if (out_read_only) *out_read_only = ((hit.flagsRaw & UI_A11Y_FLAG_READ_ONLY) != 0u);
+    return true;
+}
+
 uint64_t ui_mac_a11y_node_count(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
     return st ? (uint64_t)st.byId.count : 0uLL;

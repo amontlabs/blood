@@ -75,6 +75,11 @@ void      *ui_mac_a11y_root_children(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);
 bool       ui_mac_a11y_claims_view(UiMacA11y *a, void *ns_view);
+bool       ui_mac_a11y_text_field_at(
+    UiMacA11y *a, float view_x, float view_y,
+    const float *covering_overlay_xywh,
+    uint64_t *out_node_id, bool *out_focused, bool *out_read_only
+);
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
 void       ui_mac_a11y_detach(UiMacA11y *a);
 void       ui_mac_a11y_destroy(UiMacA11y *a);

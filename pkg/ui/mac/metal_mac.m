@@ -452,6 +452,7 @@ struct UiMetal {
     bool                       test_glyph_budget_force;
     uint64_t                   test_drop_retry_base_ns;
     uint64_t                   test_frame_wait_ns;
+    uint64_t                   atlas_clear_passes;
     uint64_t                   mat_lib_loads;
 #endif
     id<MTLTexture>             icon_atlas_tex;
@@ -2301,6 +2302,9 @@ bool ui_metal_test_atlas_state(UiMetal *m, uint32_t *out_usage, uint32_t *out_st
     }
     return true;
 }
+uint64_t ui_metal_test_atlas_clear_passes(UiMetal *m) {
+    return m ? m->atlas_clear_passes : 0uLL;
+}
 uint64_t ui_metal_test_mat_lib_loads(UiMetal *m) {
     if (!m) return 0uLL;
     if (!m->pso_mu_init) return m->mat_lib_loads;
@@ -2543,6 +2547,8 @@ static bool ensure_glyph_atlas(UiMetal *m) {
         if (x == 1 || x == 14 || y == 1 || y == 22 || x == 1 + y / 2) box[y * 16 + x] = 255;
     [fallback replaceRegion:MTLRegionMake2D(0, 0, 16, 24) mipmapLevel:0 withBytes:box bytesPerRow:16];
     m->atlas_tex = atlas;
+    // Fresh MTLStorageModePrivate textures on Apple Silicon (AGX) read 0xFF until cleared,
+    // so Frame-1 must run the fast MTLLoadActionClear pass to zero 1 px glyph gutters.
     m->atlas_needs_clear = true;
     m->glyph_fallback_tex = fallback;
     return true;
@@ -5425,7 +5431,8 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
 
     m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
-    m->queue = [m->device newCommandQueue];
+    // Bound command-queue slot allocation to RING_COUNT (matching inflight permits) instead of Metal's 64-slot default.
+    m->queue = [m->device newCommandQueueWithMaxCommandBufferCount:RING_COUNT];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
     if (!m->queue || !m->inflight) {
         fprintf(stderr, "ui metal: no command queue or frame semaphore\n");
@@ -5464,8 +5471,8 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         if (srgb) { m->layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
         m->layer.contentsScale = m->scale;
         m->layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
-        // Keep 3 on the main layer to match RING_COUNT for stall-free 120 Hz ProMotion triple buffering.
-        m->layer.maximumDrawableCount = 3;
+        // Double buffering matches overlay_layer and saves one full-window IOSurface (~16 MiB at 1280x800@2x).
+        m->layer.maximumDrawableCount = 2;
     } else {
         // A windowed renderer without a drawable layer can never present a frame.
         fprintf(stderr, "ui metal: windowed renderer without a CAMetalLayer\n");
@@ -6603,6 +6610,9 @@ uint64_t ui_metal_render_frame(
             }
             [cenc endEncoding];
             atlas_cleared = true;
+#ifdef UI_METAL_TEST
+            m->atlas_clear_passes++;
+#endif
         }
         bool color_atlas_cleared = false;
         if (m->color_atlas_needs_clear && m->color_atlas_tex) {

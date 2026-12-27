@@ -1360,7 +1360,43 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
 
+@interface UiMetalView () <NSUserInterfaceValidations, NSMenuItemValidation>
+@end
+
 static uint32_t translate_mods(NSEventModifierFlags flags);
+
+static bool is_edit_responder_action(SEL action) {
+    return action == @selector(copy:)
+        || action == @selector(undo:)
+        || action == @selector(redo:)
+        || action == @selector(cut:)
+        || action == @selector(paste:)
+        || action == @selector(selectAll:)
+        || action == @selector(delete:);
+}
+
+static bool shell_can_delete_selection_locked(const MacShell *s) {
+    return s->ime_cursor.active != 0u
+        && s->ime_preedit_len == 0u
+        && s->ime_cursor.sel_start != s->ime_cursor.sel_end;
+}
+
+static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t key, int32_t hw_kc) {
+    bool wake = false;
+    {
+        BORROW_SHELL(s, handle);
+        if (!s) return;
+        bool pushed = inbox_push(s, (HostEvent){
+            .kind = 7u,
+            .mods = mods,
+            .a = key,
+            .b = hw_kc,
+            .t_ns = shell_now_ns(s),
+        });
+        wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
+    }
+    if (wake) post_wakeup_event();
+}
 
 @implementation UiMetalView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
@@ -1809,6 +1845,86 @@ static uint32_t translate_mods(NSEventModifierFlags flags);
     (void)point;
     return NSNotFound;
 }
+
+// --- Standard Cocoa Edit responder actions & validation (menu bar -> synthetic EV_KEY) ---
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+    if (!item) return NO;
+    SEL action = item.action;
+    if (!action) return NO;
+    if (!is_edit_responder_action(action)) return [self respondsToSelector:action];
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return NO;
+    bool is_first_responder = (s->headless && !self.window)
+        ? true
+        : (self.window != nil && self.window.firstResponder == self);
+    if (!is_first_responder) return NO;
+    if (action == @selector(copy:)) return YES;
+    pthread_mutex_lock(&s->mu);
+    bool enabled = (action == @selector(delete:))
+        ? shell_can_delete_selection_locked(s)
+        : ((s->ime_cursor.active != 0u) || (s->ime_preedit_len > 0u));
+    pthread_mutex_unlock(&s->mu);
+    return enabled ? YES : NO;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
+    return [self validateUserInterfaceItem:menuItem];
+}
+
+- (void)undo:(id)sender {
+    (void)sender;
+    ui_metal_view_push_edit_key(self.shellHandle, UI_MOD_CMD, 'z', 0);
+}
+
+- (void)redo:(id)sender {
+    (void)sender;
+    ui_metal_view_push_edit_key(self.shellHandle, UI_MOD_CMD | UI_MOD_SHIFT, 'z', 0);
+}
+
+- (void)cut:(id)sender {
+    (void)sender;
+    ui_metal_view_push_edit_key(self.shellHandle, UI_MOD_CMD, 'x', 0);
+}
+
+- (void)copy:(id)sender {
+    (void)sender;
+    ui_metal_view_push_edit_key(self.shellHandle, UI_MOD_CMD, 'c', 0);
+}
+
+- (void)paste:(id)sender {
+    (void)sender;
+    ui_metal_view_push_edit_key(self.shellHandle, UI_MOD_CMD, 'v', 0);
+}
+
+- (void)selectAll:(id)sender {
+    (void)sender;
+    ui_metal_view_push_edit_key(self.shellHandle, UI_MOD_CMD, 'a', 0);
+}
+
+- (void)delete:(id)sender {
+    (void)sender;
+    bool wake = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (!s) return;
+        uint64_t ts = shell_now_ns(s);
+        pthread_mutex_lock(&s->mu);
+        bool pushed = false;
+        if (shell_can_delete_selection_locked(s)) {
+            pushed = inbox_push_locked(s, (HostEvent){
+                .kind = 7u,
+                .mods = 0u,
+                .a = UI_KEY_BACKSPACE,
+                .b = (int32_t)kVK_Delete,
+                .t_ns = ts,
+            });
+            if (pushed) s->ime_cursor.sel_end = s->ime_cursor.sel_start;
+        }
+        pthread_mutex_unlock(&s->mu);
+        wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
+    }
+    if (wake) post_wakeup_event();
+}
 @end
 
 typedef struct {
@@ -2079,8 +2195,8 @@ static void detach_appkit(MacShell *s) {
 }
 
 // Installs standard macOS App, Edit, View, and Window menus. Edit items target the first responder
-// (target = nil) so embedded native subviews (e.g. WKWebView, NSTextView) and auxiliary NSWindows
-// receive standard Cmd+Z/X/C/V/A shortcuts through [NSApp sendEvent:].
+// (target = nil) so UiMetalView, embedded native subviews (e.g. WKWebView, NSTextView), and
+// auxiliary NSWindows validate and handle Undo/Redo/Cut/Copy/Paste/Select All through AppKit.
 static void build_native_menus(UiAppDelegate *del, NSString *title) {
     NSMenu *menubar = [[NSMenu alloc] init];
     [NSApp setMainMenu:menubar];

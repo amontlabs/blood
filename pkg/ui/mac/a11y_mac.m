@@ -78,6 +78,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) uint32_t     setSize;
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
+@property (nonatomic, copy)   NSString    *explicitIdentifier;
 @property (nonatomic, assign) NSUInteger   orderIndex;
 @property (nonatomic, assign) uint64_t     seenSeq;
 @property (nonatomic, assign) uint64_t     addedSeq;
@@ -112,13 +113,37 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         _store = store;
         _labelText = @"";
         _valueText = @"";
+        _explicitIdentifier = @"";
         _childList = [NSMutableArray array];
     }
     return self;
 }
 
 - (BOOL)isAccessibilityElement {
+    // Prune unlabeled, non-interactive AXGroup layout wrappers so VoiceOver sees a clean tree
+    // while AppKit splices their children upward via NSAccessibilityUnignoredChildren.
+    if (self.roleRaw == UI_A11Y_ROLE_GROUP) {
+        BOOL hasSemanticFlags = (self.flagsRaw & (UI_A11Y_FLAG_CHECKED |
+                                                  UI_A11Y_FLAG_EXPANDED |
+                                                  UI_A11Y_FLAG_SELECTED |
+                                                  UI_A11Y_FLAG_SELECTABLE)) != 0u;
+        if (self.labelText.length == 0 &&
+            self.valueText.length == 0 &&
+            self.explicitIdentifier.length == 0 &&
+            !hasSemanticFlags &&
+            !self.isAccessibilityFocused) {
+            return NO;
+        }
+    }
     return YES;
+}
+
+// Explicit View.identify/View.landmark identifier when provided; otherwise `ui.Id.bits` in
+// lowercase hex so UI tests can target any control deterministically across runs.
+- (NSString *)accessibilityIdentifier {
+    if (self.explicitIdentifier.length > 0) return self.explicitIdentifier;
+    if (self.nodeId == 0uLL) return nil;
+    return [NSString stringWithFormat:@"%016llx", (unsigned long long)self.nodeId];
 }
 
 - (NSAccessibilityRole)accessibilityRole {
@@ -152,7 +177,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         self.valueText.length == 0) {
         return nil;
     }
-    if (self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText]) return nil;
+    if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD &&
+        self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText]) {
+        return nil;
+    }
     return self.labelText;
 }
 
@@ -188,6 +216,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (void)invalidateElement {
     self.store = nil;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
+    self.explicitIdentifier = @"";
     [self.childList removeAllObjects];
 }
 
@@ -230,7 +259,12 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (void)setAccessibilityFocused:(BOOL)focused {
     if (!focused) return;
     UiA11yStore *st = self.store;
-    if (st) [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
+    if (st) {
+        // Emit UI_A11Y_ACT_VOICE ahead of UI_A11Y_ACT_FOCUS so virtualized list rows remain
+        // pinned in Blood's Access tree when VoiceOver targets them.
+        [st emitAction:UI_A11Y_ACT_VOICE nodeId:self.nodeId];
+        [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
+    }
 }
 
 - (NSInteger)accessibilityIndex {
@@ -274,6 +308,24 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return YES;
 }
 
+- (BOOL)accessibilityPerformCancel {
+    if (self.roleRaw != UI_A11Y_ROLE_DIALOG) return NO;
+    if ((self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
+    UiA11yStore *st = self.store;
+    if (!st) return NO;
+    [st emitAction:UI_A11Y_ACT_CANCEL nodeId:self.nodeId];
+    return YES;
+}
+
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+    if (selector == @selector(accessibilityPerformCancel)) {
+        return self.roleRaw == UI_A11Y_ROLE_DIALOG &&
+               (self.flagsRaw & UI_A11Y_FLAG_DISABLED) == 0u &&
+               self.store != nil;
+    }
+    return [super isAccessibilitySelectorAllowed:selector];
+}
+
 - (id)accessibilityHitTest:(NSPoint)point {
     NSArray<UiA11yElement *> *kids = self.childList;
     for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
@@ -281,6 +333,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         id hit = [child accessibilityHitTest:point];
         if (hit) return hit;
     }
+    if (![self isAccessibilityElement]) return nil;
     return NSPointInRect(point, [self accessibilityFrame]) ? self : nil;
 }
 
@@ -423,6 +476,9 @@ struct UiMacA11y {
     UiCursorRect *cursor_rects;
     size_t        cursor_rect_count;
     size_t        cursor_rect_cap;
+#ifdef UI_METAL_TEST
+    uint64_t      layout_notifications;
+#endif
 };
 
 static inline UiA11yStore *store_of(UiMacA11y *a) {
@@ -636,10 +692,19 @@ bool ui_mac_a11y_update(
             }
             NSString *next_label = utf8_slice(text_bytes, text_len, n->label_at, n->label_len);
             NSString *next_value = utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
+            NSString *next_id = utf8_slice(text_bytes, text_len, n->id_at, (uint32_t)n->id_len);
             if (!is_new) {
+                bool was_exposed = [el isAccessibilityElement];
                 if (el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h ||
-                    el.roleRaw != n->role) {
+                    el.roleRaw != n->role || ![el.explicitIdentifier isEqualToString:next_id]) {
                     bounds_changed = true;
+                }
+                if (el.roleRaw == UI_A11Y_ROLE_GROUP && n->role == UI_A11Y_ROLE_GROUP) {
+                    bool next_has_sem = (n->flags & (UI_A11Y_FLAG_CHECKED | UI_A11Y_FLAG_EXPANDED |
+                                                     UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_SELECTABLE)) != 0u;
+                    bool next_exposed = next_label.length > 0 || next_value.length > 0 ||
+                                        next_id.length > 0 || next_has_sem || el.isAccessibilityFocused;
+                    if (was_exposed != next_exposed) bounds_changed = true;
                 }
                 if (view) {
                     bool label_diff = ![el.labelText isEqualToString:next_label];
@@ -682,6 +747,7 @@ bool ui_mac_a11y_update(
             el.setSize = n->set_size;
             el.labelText = next_label;
             el.valueText = next_value;
+            el.explicitIdentifier = next_id;
         }
 
         if (distinct_count == st.order.count && full_reordered) {
@@ -771,12 +837,23 @@ bool ui_mac_a11y_update(
         if (focus_changed) {
             next_focus = (focus_id != 0uLL && st.byId[@(focus_id)] != nil) ? focus_id : 0uLL;
         }
-        st.focusId = next_focus;
         UiA11yElement *next_focus_el = (next_focus != 0uLL) ? st.byId[@(next_focus)] : nil;
+        bool prev_live = (prev_focus_el != nil && st.byId[@(prev_focus)] == prev_focus_el);
+        bool prev_was_exposed = prev_live && [prev_focus_el isAccessibilityElement];
+        bool next_was_exposed = (next_focus_el != nil) && [next_focus_el isAccessibilityElement];
+        st.focusId = next_focus;
+        bool prev_now_exposed = prev_live && [prev_focus_el isAccessibilityElement];
+        bool next_now_exposed = (next_focus_el != nil) && [next_focus_el isAccessibilityElement];
+        if (prev_was_exposed != prev_now_exposed || next_was_exposed != next_now_exposed) {
+            bounds_changed = true;
+        }
         bool did_focus_change = (next_focus != prev_focus) || (next_focus_el != prev_focus_el);
 
         if (view) {
             if (structure_changed || bounds_changed) {
+#ifdef UI_METAL_TEST
+                a->layout_notifications++;
+#endif
                 NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
             }
             for (UiA11yElement *tel in title_changed_els) {
@@ -908,3 +985,9 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
     free(a->cursor_rects);
     free(a);
 }
+
+#ifdef UI_METAL_TEST
+uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *a) {
+    return a ? a->layout_notifications : 0uLL;
+}
+#endif

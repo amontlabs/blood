@@ -155,8 +155,8 @@ export const A11Y = Object.freeze({
   setSize: 52,
   role: 56,
   flags: 57,
-  reserved: 58,
-  pad: 60,
+  idLen: 58,
+  idAt: 60,
 })
 
 export const SURFACE = Object.freeze({

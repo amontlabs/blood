@@ -51,6 +51,8 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);
 
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
+// UI_A11Y_ACT_CANCEL is macOS-internal (AXCancel on Role.Dialog, translated to UI_KEY_ESCAPE in shell_mac.m).
+#define UI_A11Y_ACT_CANCEL 4u
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx);

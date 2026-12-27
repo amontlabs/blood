@@ -114,7 +114,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['id', 'id'], ['parent', 'parent'], ['x', 'x'], ['y', 'y'], ['w', 'w'], ['h', 'h'],
     ['labelAt', 'label_at'], ['labelLen', 'label_len'], ['valueAt', 'value_at'], ['valueLen', 'value_len'],
     ['posInSet', 'pos_in_set'], ['setSize', 'set_size'], ['role', 'role'], ['flags', 'flags'],
-    ['reserved', 'reserved'], ['pad', 'pad'],
+    ['idLen', 'id_len'], ['idAt', 'id_at'],
   ]) assert.equal(abi.A11Y[k], a11yLayout.offsets.get(f), `offsetof(A11yNode, ${f}) drift`)
 
   const surfLayout = parsePackedStruct(surface, 'SurfaceWire')

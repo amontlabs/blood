@@ -523,7 +523,9 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
         let m = src.marks[i]
         if m.draggable || m.input_handler { dst.has_routes = true }
         let value_at = if m.value_len == 0u32 { 0u32 } else { shifted_index(m.value_at, a.bytes, bytes) }
-        dst.marks.push(Mark { node: shifted_index(m.node, a.nodes, base), value_at, ..m })
+        let a11y_id_at = if m.a11y_id_len == 0u16 { 0u32 } else { shifted_index(m.a11y_id_at, a.bytes, bytes) }
+        let a11y_label_at = if m.a11y_label_len == 0u32 { 0u32 } else { shifted_index(m.a11y_label_at, a.bytes, bytes) }
+        dst.marks.push(Mark { node: shifted_index(m.node, a.nodes, base), value_at, a11y_id_at, a11y_label_at, ..m })
     }
     reserve_tail(src.shares.len(), a.shares, mut dst.shares)
     for i in a.shares..src.shares.len() {

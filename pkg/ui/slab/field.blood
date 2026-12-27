@@ -793,13 +793,14 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     if ui.bound_key_slot(w, ui.engine.mac_key(raw), mods) is .Some(_) { return }
     let .Some(f) = focused_single_field(w) else { return }
     let ch = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+    let is_repeat = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
     if ch == 118 {
         w.clipboard_dirty = false
         match host_clipboard_read(host) {
             .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
             .None => { w.clipboard = ""; w.host_clip = .Rejected }
         }
-    } else if ch == 99 || ch == 120 {
+    } else if !is_repeat && (ch == 99 || ch == 120) {
         w.host_clip = host_write_selection(mut w, host, f.id)
     }
 }

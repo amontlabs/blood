@@ -1,8 +1,8 @@
 /// Pure interaction primitives for `pkg/ui` (zero-allocation for warmed operations within reserved capacity):
 ///
 /// - Key routing (`KeyOutcome`, `KeyChord`, `KeyBinding`, `KeyContextStack`, `KeyRouter`,
-///   `KeyRoutePhase`, `KeyRouteStep`, `dispatch_key_route`), reusing `ui.tokens.Key`,
-///   `ui.tokens.KEY_*`, `ui.tokens.MOD_*`, `ui.KeyIn`, and `ui.Mods`.
+///   `KeyRoutePhase`, `KeyRouteStep`, `dispatch_key_route`, `repeat_acts`, `repeat_acts_on`),
+///   reusing `ui.tokens.Key`, `ui.tokens.KEY_*`, `ui.tokens.MOD_*`, `ui.KeyIn`, and `ui.Mods`.
 /// - Focus modality and deferred focus (`FocusModality`, `FocusCmd`, `FocusChange`,
 ///   `FocusManager`) so focus transitions never mutate re-entrantly during build or dispatch.
 /// - Typed scroll events and overflow-safe scroll-into-view math (`ScrollUnit`, `ScrollEvent`,
@@ -354,6 +354,72 @@ pub fn dispatch_key_route(path: [u32], visit: |ui.KeyRouteStep| -> ui.KeyOutcome
         if !(out is .Ignored) { return out }
     }
     ui.KeyOutcome.Ignored
+}
+
+/// Returns `true` when an OS key auto-repeat for `(key, mods)` should act rather than be
+/// ignored on the active platform (`std.os.macos()`). Delegates to `ui.repeat_acts_on`.
+pub fn repeat_acts(key: ui.KeyIn, mods: ui.Mods, in_field: bool) -> bool {
+    ui.repeat_acts_on(key, mods, in_field, std.os.macos())
+}
+
+/// Platform-parameterized `repeat_acts`, so tests on any host can verify both macOS and
+/// Linux/Windows repeat rules (`mods.cmd` is Command on macOS and Control on Linux/Windows).
+///
+/// Outside a text field (`in_field == false`), only navigation keys (`Tab`, arrows, `Home`,
+/// `End`, `PageUp`, `PageDown` without `Cmd`) repeat. Inside a text field (`in_field == true`),
+/// plain typing (`Char`, `Space`) and deletion (`Backspace`, `Delete`, including `Opt+Backspace`/
+/// `Opt+Delete` on macOS) repeat, plus `Cmd+Z` / `Cmd+Shift+Z` (undo/redo), `Cmd+V` (paste),
+/// `Cmd+Backspace` / `Cmd+Delete`, macOS Emacs `Ctrl+B`/`F`/`D`/`H` (matching `edit_key_on`),
+/// and on non-macOS (`!mac`) `Ctrl+Y` (redo) and `Ctrl`+arrows/`Home`/`End`/`PageUp`/`PageDown`.
+/// `Enter`, `Escape`, function keys, hotkeys, and all other `Cmd`/`Ctrl` chords never repeat.
+pub fn repeat_acts_on(key: ui.KeyIn, mods: ui.Mods, in_field: bool, mac: bool) -> bool {
+    if mods.cmd {
+        if !in_field || mods.opt || mods.ctrl { return false }
+        return match key {
+            ui.KeyIn.Backspace | ui.KeyIn.Delete => true
+            ui.KeyIn.Left
+            | ui.KeyIn.Right
+            | ui.KeyIn.Up
+            | ui.KeyIn.Down
+            | ui.KeyIn.Home
+            | ui.KeyIn.End
+            | ui.KeyIn.PageUp
+            | ui.KeyIn.PageDown => !mac
+            ui.KeyIn.Char { ch } => {
+                let lower = if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+                lower == 'z'
+                    || (lower == 'v' && !mods.shift)
+                    || (!mac && lower == 'y' && !mods.shift)
+                    || ch == 8u32
+            }
+            ui.KeyIn.Tab
+            | ui.KeyIn.Enter
+            | ui.KeyIn.Escape
+            | ui.KeyIn.Space
+            | ui.KeyIn.F { .. }
+            | ui.KeyIn.Hotkey { .. } => false
+        }
+    }
+    match key {
+        ui.KeyIn.Tab
+        | ui.KeyIn.Left
+        | ui.KeyIn.Right
+        | ui.KeyIn.Up
+        | ui.KeyIn.Down
+        | ui.KeyIn.Home
+        | ui.KeyIn.End
+        | ui.KeyIn.PageUp
+        | ui.KeyIn.PageDown => true
+        ui.KeyIn.Backspace | ui.KeyIn.Delete | ui.KeyIn.Space => in_field && !mods.ctrl
+        ui.KeyIn.Char { ch } => {
+            if !in_field { return false }
+            if !mods.ctrl { return true }
+            if !mac || mods.opt { return false }
+            let lower = if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+            lower == 'b' || lower == 'f' || lower == 'd' || lower == 'h'
+        }
+        ui.KeyIn.Enter | ui.KeyIn.Escape | ui.KeyIn.F { .. } | ui.KeyIn.Hotkey { .. } => false
+    }
 }
 
 // --- 2. Focus modality & deferred focus ---

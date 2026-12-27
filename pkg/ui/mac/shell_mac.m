@@ -4111,20 +4111,106 @@ static bool event_is_close_key(NSEvent *e) {
     return e.keyCode == 13; // kVK_ANSI_W: covers non-Latin layouts where AppKit falls back to ANSI keyCode.
 }
 
+static bool event_is_repeating_edit_chord(NSEvent *e) {
+    if (!e || e.type != NSEventTypeKeyDown) return false;
+    NSEventModifierFlags mods = e.modifierFlags;
+    if ((mods & (NSEventModifierFlagOption | NSEventModifierFlagControl)) != 0) return false;
+    if (e.keyCode == 51 || e.keyCode == 117) return true; // Backspace / Forward Delete
+    // Prefer e.characters (which AppKit maps to Latin under Command on non-Latin and
+    // Dvorak-QWERTY-Cmd layouts), falling back to charactersIgnoringModifiers when empty.
+    NSString *chars = [e.characters lowercaseString];
+    NSString *ign = [e.charactersIgnoringModifiers lowercaseString];
+    NSString *key = chars.length > 0 ? chars : ign;
+    if ([key isEqualToString:@"z"]) return true;
+    if ([key isEqualToString:@"v"] && (mods & NSEventModifierFlagShift) == 0) return true;
+    return false;
+}
+
+static bool responder_is_editing_field(NSResponder *fr) {
+    if (!fr || [fr isKindOfClass:[UiMetalView class]]) return false;
+    if ([fr isKindOfClass:[NSTextView class]]) {
+        NSTextView *tv = (NSTextView *)fr;
+        return tv.isFieldEditor || tv.isEditable;
+    }
+    if ([fr isKindOfClass:[NSTextField class]]) {
+        return ((NSTextField *)fr).isEditable;
+    }
+    if ([fr isKindOfClass:[NSText class]]) return true;
+    if ([fr conformsToProtocol:@protocol(NSTextInputClient)]) return true;
+    return false;
+}
+
+static bool menu_matches_key_equivalent(NSMenu *menu, NSEvent *e, NSMenu *skip_edit) {
+    if (!menu || !e || e.type != NSEventTypeKeyDown) return false;
+    NSString *chars = [e.characters lowercaseString];
+    NSString *unmod = [e.charactersIgnoringModifiers lowercaseString];
+    NSString *base = [[e charactersByApplyingModifiers:0] lowercaseString];
+    NSString *cmd_base = [[e charactersByApplyingModifiers:NSEventModifierFlagCommand] lowercaseString];
+    NSEventModifierFlags ev_mods = e.modifierFlags;
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.isHidden) continue;
+        if (item.hasSubmenu && item.submenu) {
+            if (item.submenu == skip_edit) continue;
+            if (menu_matches_key_equivalent(item.submenu, e, skip_edit)) return true;
+            continue;
+        }
+        if (item.isSeparatorItem) continue;
+        NSString *ke = item.keyEquivalent;
+        if (!ke || ke.length == 0) continue;
+        NSString *lower = [ke lowercaseString];
+        bool key_hit = (chars.length > 0 && [lower isEqualToString:chars])
+            || (unmod.length > 0 && [lower isEqualToString:unmod])
+            || (base.length > 0 && [lower isEqualToString:base])
+            || (cmd_base.length > 0 && [lower isEqualToString:cmd_base]);
+        if (!key_hit) continue;
+        bool is_letter = ![lower isEqualToString:[ke uppercaseString]];
+        NSEventModifierFlags asked = item.keyEquivalentModifierMask;
+        if (is_letter && ![ke isEqualToString:lower]) asked |= NSEventModifierFlagShift;
+        NSEventModifierFlags mask = NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl
+            | (is_letter ? NSEventModifierFlagShift : (NSEventModifierFlags)0);
+        if ((ev_mods & mask) == (asked & mask)) return true;
+    }
+    return false;
+}
+
 // Dispatches a Cmd key equivalent through the main menu bar, skipping the Edit submenu when a
 // Blood view (or an active Blood overlay) owns the key so Cmd+Z/X/C/V/A stay routed to Blood
 // fields rather than being swallowed by AppKit or an obscured hosted sibling view. When
 // `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the Window
 // submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
+// Auto-repeated Cmd chords matching a non-Edit menu item are swallowed without firing so holding
+// Cmd+Q, Cmd+W, Cmd+N, etc. never repeats its menu action.
 static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
     NSMenu *bar = [NSApp mainMenu];
     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
     NSMenu *skip_menu = (skip_close_key && g_close_menu_item && event_is_close_key(e))
         ? g_close_menu_item.menu : nil;
+    if (e.isARepeat) {
+        for (NSMenuItem *top in bar.itemArray) {
+            if (top.isHidden) continue;
+            NSMenu *sub = top.submenu;
+            if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
+            if (menu_matches_key_equivalent(sub, e, g_edit_menu)) return true;
+        }
+        return false;
+    }
     for (NSMenuItem *top in bar.itemArray) {
+        if (top.isHidden) continue;
         NSMenu *sub = top.submenu;
         if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
         if ([sub performKeyEquivalent:e]) return true;
+    }
+    return false;
+}
+
+// Returns true when an auto-repeated Cmd keyDown routed to AppKit (hosted sibling view or
+// auxiliary NSWindow) matches a non-repeating menu key equivalent and should be swallowed.
+static bool should_swallow_appkit_repeat_key(NSEvent *e, bool skip_close_key, NSResponder *fr) {
+    if (!e || e.type != NSEventTypeKeyDown || !e.isARepeat) return false;
+    if ((e.modifierFlags & NSEventModifierFlagCommand) == 0) return false;
+    if (menu_bar_perform_key(e, skip_close_key)) return true;
+    if (g_edit_menu && menu_matches_key_equivalent(g_edit_menu, e, nil)) {
+        return !(responder_is_editing_field(fr) && event_is_repeating_edit_chord(e));
     }
     return false;
 }
@@ -4851,9 +4937,12 @@ static uint64_t blood_ui_poll_impl(
                     dst = borrow_shell_for_nswindow([NSApp keyWindow], &dst_handle);
                 }
                 if (!dst) {
-                    tl_live_poll.in_appkit_send = true;
-                    [NSApp sendEvent:e];
-                    tl_live_poll.in_appkit_send = false;
+                    NSResponder *aux_fr = e.window ? e.window.firstResponder : [NSApp keyWindow].firstResponder;
+                    if (!should_swallow_appkit_repeat_key(e, false, aux_fr)) {
+                        tl_live_poll.in_appkit_send = true;
+                        [NSApp sendEvent:e];
+                        tl_live_poll.in_appkit_send = false;
+                    }
                 } else {
                     uint64_t ts = shell_now_ns(dst);
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
@@ -5026,12 +5115,16 @@ static uint64_t blood_ui_poll_impl(
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;
                         bool is_key = (e.window == [NSApp keyWindow]);
+                        bool cmd_down = (translate_mods(e.modifierFlags) & 1u) != 0;
                         bool suppress_nonkey_close = !is_key && pass_close
-                            && (translate_mods(e.modifierFlags) & 1u) != 0 && event_is_close_key(e);
+                            && cmd_down && event_is_close_key(e);
+                        NSResponder *sibling_fr = dst->window.firstResponder;
                         end_shell_borrow(dst);
                         dst = NULL;
                         if (is_key) sync_close_menu_item(pass_close);
-                        if (!suppress_nonkey_close) {
+                        bool swallow_repeat_menu = !suppress_nonkey_close
+                            && should_swallow_appkit_repeat_key(e, !is_key && pass_close, sibling_fr);
+                        if (!suppress_nonkey_close && !swallow_repeat_menu) {
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
@@ -8503,6 +8596,313 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
                 ms->in_live_resize = orig_in_live_resize;
                 ms->in_set_frame_size = orig_in_set_frame_size;
             }
+        }
+        if (!async_wake_clear_inbox(h)) ok = false;
+        blood_ui_close(h);
+        return ok;
+    }
+}
+
+@interface UiMenuRepeatProbe : NSObject
+@property (nonatomic, assign) int hits;
+- (void)onNew:(id)sender;
+@end
+
+@implementation UiMenuRepeatProbe
+- (void)onNew:(id)sender {
+    (void)sender;
+    self.hits += 1;
+}
+@end
+
+@interface UiTextInputClientSibling : NSView <NSTextInputClient>
+@property (nonatomic, assign) int undoHits;
+@property (nonatomic, assign) int redoHits;
+@property (nonatomic, assign) int pasteHits;
+@property (nonatomic, assign) int copyHits;
+@end
+
+@implementation UiTextInputClientSibling
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)undo:(id)sender { (void)sender; self.undoHits += 1; }
+- (void)redo:(id)sender { (void)sender; self.redoHits += 1; }
+- (void)paste:(id)sender { (void)sender; self.pasteHits += 1; }
+- (void)copy:(id)sender { (void)sender; self.copyHits += 1; }
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange { (void)string; (void)replacementRange; }
+- (void)doCommandBySelector:(SEL)selector { (void)selector; }
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange { (void)string; (void)selectedRange; (void)replacementRange; }
+- (void)unmarkText {}
+- (NSRange)selectedRange { return NSMakeRange(0, 0); }
+- (NSRange)markedRange { return NSMakeRange(NSNotFound, 0); }
+- (BOOL)hasMarkedText { return NO; }
+- (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange { (void)range; (void)actualRange; return nil; }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange { (void)range; (void)actualRange; return NSZeroRect; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)point { (void)point; return 0; }
+@end
+
+static NSEvent *menu_repeat_make_key(
+    NSWindow *win, NSString *chars, NSString *unmod, NSEventModifierFlags mods,
+    unsigned short key_code, BOOL is_repeat
+) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown
+                            location:NSZeroPoint
+                       modifierFlags:mods
+                           timestamp:0.0
+                        windowNumber:win ? win.windowNumber : 0
+                             context:nil
+                          characters:chars
+         charactersIgnoringModifiers:unmod
+                           isARepeat:is_repeat
+                             keyCode:key_code];
+}
+
+static unsigned short menu_repeat_keycode_for(NSString *want, unsigned short fallback) {
+    for (unsigned short kc = 0; kc < 128; kc++) {
+        NSEvent *probe = menu_repeat_make_key(nil, want, want, NSEventModifierFlagCommand, kc, NO);
+        if (!probe) continue;
+        NSString *base = [[probe charactersByApplyingModifiers:0] lowercaseString];
+        if (base && [base isEqualToString:want]) return kc;
+    }
+    return fallback;
+}
+
+static bool menu_repeat_post_cmd(NSWindow *win, NSString *chars, unsigned short key_code, BOOL is_repeat) {
+    NSEvent *e = menu_repeat_make_key(win, chars, chars, NSEventModifierFlagCommand, key_code, is_repeat);
+    if (!e) return false;
+    [NSApp postEvent:e atStart:NO];
+    return true;
+}
+
+bool ui_shell_test_menu_key_repeat(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "menu_key_repeat failed: not on main thread\n");
+        return false;
+    }
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (!NSApp) return false;
+        const char title[] = "menu-repeat";
+        uint64_t h = blood_ui_open(200, 100, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+        NSWindow *win = nil;
+        UiMetalView *mv = nil;
+        {
+            BORROW_SHELL(ms, h);
+            if (ms) {
+                win = ms->window;
+                mv = [ms->metal_view isKindOfClass:[UiMetalView class]] ? (UiMetalView *)ms->metal_view : nil;
+            }
+        }
+        if (!win || !mv) {
+            blood_ui_close(h);
+            return false;
+        }
+        (void)[win makeFirstResponder:mv];
+        HostEvent drain[16];
+        for (int i = 0; i < 8; i++) {
+            if (blood_ui_poll(h, 0, drain, 16) == 0u) break;
+        }
+
+        // Add a temporary File -> New (Cmd+N) menu item and a hidden top-level menu (Cmd+K).
+        UiMenuRepeatProbe *probe = [[UiMenuRepeatProbe alloc] init];
+        NSMenu *bar = [NSApp mainMenu];
+        NSMenuItem *file_top = [[NSMenuItem alloc] init];
+        NSMenu *file_menu = [[NSMenu alloc] initWithTitle:@"File"];
+        NSMenuItem *new_item = [file_menu addItemWithTitle:@"New" action:@selector(onNew:) keyEquivalent:@"n"];
+        new_item.target = probe;
+        [file_top setSubmenu:file_menu];
+
+        NSMenuItem *hidden_top = [[NSMenuItem alloc] init];
+        NSMenu *hidden_menu = [[NSMenu alloc] initWithTitle:@"Hidden"];
+        NSMenuItem *hidden_item = [hidden_menu addItemWithTitle:@"Secret" action:@selector(onNew:) keyEquivalent:@"k"];
+        hidden_item.target = probe;
+        [hidden_top setSubmenu:hidden_menu];
+        hidden_top.hidden = YES;
+
+        if (bar) {
+            [bar addItem:file_top];
+            [bar addItem:hidden_top];
+        }
+
+        bool ok = (bar != nil);
+
+        unsigned short kc_n = menu_repeat_keycode_for(@"n", 45);
+        unsigned short kc_q = menu_repeat_keycode_for(@"q", 12);
+        unsigned short kc_w = menu_repeat_keycode_for(@"w", 13);
+        unsigned short kc_h = menu_repeat_keycode_for(@"h", 4);
+        unsigned short kc_k = menu_repeat_keycode_for(@"k", 40);
+        unsigned short kc_z = menu_repeat_keycode_for(@"z", 6);
+        unsigned short kc_v = menu_repeat_keycode_for(@"v", 9);
+        unsigned short kc_c = menu_repeat_keycode_for(@"c", 8);
+
+        // (a) Fresh Cmd+N fires once; 5 auto-repeated Cmd+N events are swallowed (no extra hits, no EV_KEY).
+        if (ok && !menu_repeat_post_cmd(win, @"n", kc_n, NO)) ok = false;
+        for (int i = 0; i < 5 && ok; i++) {
+            if (!menu_repeat_post_cmd(win, @"n", kc_n, YES)) ok = false;
+        }
+        if (ok) {
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool leaked = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 7u && drain[i].a == 'n') leaked = true;
+            }
+            if (probe.hits != 1 || leaked) {
+                fprintf(stderr, "menu_key_repeat failed: Cmd+N hits=%d leaked=%d\n", probe.hits, leaked ? 1 : 0);
+                ok = false;
+            }
+        }
+
+        // (b) Auto-repeated Cmd+Q, Cmd+W, and non-Latin Cmd+Opt+H are swallowed; hidden top menu is skipped.
+        if (ok) {
+            NSEvent *opt_h = menu_repeat_make_key(
+                win, @"\u02d9", @"\u0440",
+                NSEventModifierFlagCommand | NSEventModifierFlagOption, kc_h, YES);
+            if (!opt_h || !menu_bar_perform_key(opt_h, false)) {
+                fprintf(stderr, "menu_key_repeat failed: Cmd+Opt+H non-Latin repeat not swallowed\n");
+                ok = false;
+            }
+            NSEvent *hid_k = menu_repeat_make_key(win, @"k", @"k", NSEventModifierFlagCommand, kc_k, YES);
+            if (!hid_k || menu_bar_perform_key(hid_k, false)) {
+                fprintf(stderr, "menu_key_repeat failed: hidden top menu matched Cmd+K\n");
+                ok = false;
+            }
+        }
+        if (ok && (!menu_repeat_post_cmd(win, @"q", kc_q, YES) || !menu_repeat_post_cmd(win, @"w", kc_w, YES))) ok = false;
+        if (ok) {
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == UI_INBOX_EV_QUIT || (drain[i].kind == 7u && (drain[i].a == 'q' || drain[i].a == 'w'))) {
+                    fprintf(stderr, "menu_key_repeat failed: Cmd+Q/W repeat emitted kind=%u a=%d\n", drain[i].kind, drain[i].a);
+                    ok = false;
+                }
+            }
+        }
+
+        // (c) Auto-repeated Cmd+Z, Cmd+Shift+Z, Cmd+V, and Cmd+Backspace still reach Blood as EV_KEY with UI_MOD_REPEAT.
+        if (ok) {
+            NSEvent *shift_z = menu_repeat_make_key(
+                win, @"Z", @"Z", NSEventModifierFlagCommand | NSEventModifierFlagShift, kc_z, YES);
+            if (!shift_z) ok = false;
+            else [NSApp postEvent:shift_z atStart:NO];
+        }
+        if (ok && (!menu_repeat_post_cmd(win, @"z", kc_z, YES)
+                || !menu_repeat_post_cmd(win, @"v", kc_v, YES)
+                || !menu_repeat_post_cmd(win, @"\x7f", 51, YES))) ok = false;
+        if (ok) {
+            bool saw_z = false, saw_shift_z = false, saw_v = false, saw_bs = false;
+            for (int pass = 0; pass < 4; pass++) {
+                uint64_t n = blood_ui_poll(h, 0, drain, 16);
+                for (uint64_t i = 0; i < n; i++) {
+                    if (drain[i].kind == 7u) {
+                        if (drain[i].mods == (UI_MOD_CMD | UI_MOD_REPEAT)) {
+                            if (drain[i].a == 'z') saw_z = true;
+                            if (drain[i].a == 'v') saw_v = true;
+                            if (drain[i].a == UI_KEY_BACKSPACE) saw_bs = true;
+                        } else if (drain[i].mods == (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_REPEAT) && drain[i].a == 'z') {
+                            saw_shift_z = true;
+                        }
+                    }
+                }
+                if (n == 0u) break;
+            }
+            if (!saw_z || !saw_shift_z || !saw_v || !saw_bs) {
+                fprintf(stderr, "menu_key_repeat failed: edit repeats z=%d sz=%d v=%d bs=%d\n",
+                        saw_z ? 1 : 0, saw_shift_z ? 1 : 0, saw_v ? 1 : 0, saw_bs ? 1 : 0);
+                ok = false;
+            }
+        }
+
+        // (d) Hosted sibling responders: editable NSTextView, read-only NSTextView, and
+        // custom NSTextInputClient (WKWebView-like) with non-Latin mismatched characters vs unmod.
+        if (ok) {
+            NSTextView *ed_tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 80, 40)];
+            ed_tv.editable = YES;
+            NSTextView *ro_tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 80, 40)];
+            ro_tv.editable = NO;
+            UiTextInputClientSibling *tic = [[UiTextInputClientSibling alloc] initWithFrame:NSMakeRect(0, 0, 80, 40)];
+
+            NSEvent *rep_n = menu_repeat_make_key(win, @"n", @"n", NSEventModifierFlagCommand, kc_n, YES);
+            NSEvent *rep_c = menu_repeat_make_key(win, @"c", @"c", NSEventModifierFlagCommand, kc_c, YES);
+            NSEvent *rep_z_cyr = menu_repeat_make_key(win, @"z", @"\u044f", NSEventModifierFlagCommand, kc_z, YES);
+            NSEvent *rep_sz_cyr = menu_repeat_make_key(
+                win, @"Z", @"\u042f", NSEventModifierFlagCommand | NSEventModifierFlagShift, kc_z, YES);
+            NSEvent *rep_v_cyr = menu_repeat_make_key(win, @"v", @"\u043c", NSEventModifierFlagCommand, kc_v, YES);
+
+            if (!responder_is_editing_field(ed_tv) || responder_is_editing_field(ro_tv)
+                || !responder_is_editing_field(tic) || responder_is_editing_field(mv)) {
+                fprintf(stderr, "menu_key_repeat failed: responder_is_editing_field classification\n");
+                ok = false;
+            }
+            if (ok && (!should_swallow_appkit_repeat_key(rep_n, false, ed_tv)
+                    || !should_swallow_appkit_repeat_key(rep_c, false, ed_tv)
+                    || should_swallow_appkit_repeat_key(rep_z_cyr, false, ed_tv)
+                    || should_swallow_appkit_repeat_key(rep_sz_cyr, false, ed_tv)
+                    || should_swallow_appkit_repeat_key(rep_v_cyr, false, ed_tv))) {
+                fprintf(stderr, "menu_key_repeat failed: editable NSTextView repeat policy\n");
+                ok = false;
+            }
+            if (ok && (!should_swallow_appkit_repeat_key(rep_z_cyr, false, ro_tv)
+                    || !should_swallow_appkit_repeat_key(rep_v_cyr, false, ro_tv))) {
+                fprintf(stderr, "menu_key_repeat failed: read-only NSTextView did not swallow Cmd+Z/V repeat\n");
+                ok = false;
+            }
+            if (ok && (!should_swallow_appkit_repeat_key(rep_n, false, tic)
+                    || !should_swallow_appkit_repeat_key(rep_c, false, tic)
+                    || should_swallow_appkit_repeat_key(rep_z_cyr, false, tic)
+                    || should_swallow_appkit_repeat_key(rep_sz_cyr, false, tic)
+                    || should_swallow_appkit_repeat_key(rep_v_cyr, false, tic))) {
+                fprintf(stderr, "menu_key_repeat failed: NSTextInputClient sibling repeat policy\n");
+                ok = false;
+            }
+
+            // Live poll through the hosted-sibling path with tic as first responder above metal_view.
+            if (ok) {
+                [win.contentView addSubview:tic];
+                (void)[win makeFirstResponder:tic];
+                int hits_before = probe.hits;
+                [NSApp postEvent:rep_n atStart:NO];
+                (void)blood_ui_poll(h, 0, drain, 16);
+                if (probe.hits != hits_before) {
+                    fprintf(stderr, "menu_key_repeat failed: hosted sibling Cmd+N repeat fired (%d -> %d)\n",
+                            hits_before, probe.hits);
+                    ok = false;
+                }
+                [tic removeFromSuperview];
+                (void)[win makeFirstResponder:mv];
+            }
+        }
+
+        // (e) Auxiliary non-Blood NSWindow (!dst path): fresh Cmd+N fires once, repeat is swallowed.
+        if (ok) {
+            NSWindow *aux = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
+                                                        styleMask:NSWindowStyleMaskTitled
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+            aux.releasedWhenClosed = NO;
+            int hits_before = probe.hits;
+            NSEvent *aux_fresh = menu_repeat_make_key(aux, @"n", @"n", NSEventModifierFlagCommand, kc_n, NO);
+            NSEvent *aux_rep = menu_repeat_make_key(aux, @"n", @"n", NSEventModifierFlagCommand, kc_n, YES);
+            if (!aux_fresh || !aux_rep) {
+                ok = false;
+            } else {
+                [NSApp postEvent:aux_fresh atStart:NO];
+                [NSApp postEvent:aux_rep atStart:NO];
+                [NSApp postEvent:aux_rep atStart:NO];
+                (void)blood_ui_poll(h, 0, drain, 16);
+                if (probe.hits != hits_before + 1) {
+                    fprintf(stderr, "menu_key_repeat failed: aux window Cmd+N hits=%d want=%d\n",
+                            probe.hits, hits_before + 1);
+                    ok = false;
+                }
+            }
+            [aux close];
+        }
+
+        if (bar) {
+            [bar removeItem:hidden_top];
+            [bar removeItem:file_top];
         }
         if (!async_wake_clear_inbox(h)) ok = false;
         blood_ui_close(h);

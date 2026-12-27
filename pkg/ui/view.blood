@@ -2938,10 +2938,11 @@ pub fn View.on_key<Msg>(mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, move 
 
 namespace ui.engine
 
-/// What `View.describe` / `View.identify` / `View.landmark` said about node `node`: its flags,
-/// optional value (`value_len` bytes of `Decl.bytes` from `value_at`), optional explicit
-/// accessibility identifier (`a11y_id_len` bytes from `a11y_id_at`), and optional landmark label
-/// (`a11y_label_len` bytes from `a11y_label_at`).
+/// What `View.describe` / `View.identify` / `View.landmark` / `View.role` / `View.heading` said
+/// about node `node`: its flags, optional value (`value_len` bytes of `Decl.bytes` from
+/// `value_at`), optional explicit accessibility identifier (`a11y_id_len` bytes from `a11y_id_at`),
+/// optional landmark label (`a11y_label_len` bytes from `a11y_label_at`), optional role override
+/// (`a11y_role`), 1-based heading level (`heading_level`), and landmark kind (`landmark_kind`).
 @derive(Copy)
 pub struct Mark {
     node: u32
@@ -2959,6 +2960,9 @@ pub struct Mark {
     a11y_id_len: u16 = 0u16
     a11y_label_at: u32 = 0u32
     a11y_label_len: u32 = 0u32
+    a11y_role: Option<ui.engine.Role> = Option.None
+    heading_level: u8 = 0u8
+    landmark_kind: ui.Landmark = ui.Landmark.None
 }
 
 namespace ui
@@ -2988,12 +2992,14 @@ pub fn View.identify<Msg>(mut v: ui.View<Msg>, id: str) {
 }
 
 /// Marks the target node (open container, just-closed container, or leaf) as a named accessibility
-/// landmark with explicit identifier `id` and accessible label `label` (preserving its role).
-pub fn View.landmark<Msg>(mut v: ui.View<Msg>, id: str, label: str) {
+/// landmark with explicit identifier `id`, accessible label `label`, and explicit landmark `kind`
+/// (`ui.Landmark`) carried in `A11yNode.pos_in_set` on `Role.Group` nodes for VoiceOver's
+/// Landmarks rotor without growing `A11yNode`.
+pub fn View.landmark_as<Msg>(mut v: ui.View<Msg>, id: str, label: str, kind: ui.Landmark) {
     let .Some(node) = last_scoped_node(v) else { return }
     let id_take = clamp_a11y_id_len(id)
     let lbl_len = label.len()
-    if id_take == 0u64 && lbl_len == 0u64 { return }
+    if id_take == 0u64 && lbl_len == 0u64 && kind is ui.Landmark.None { return }
     let id_at = if id_take > 0u64 {
         let at = v.decl.bytes.len().to_u32()
         std.buf.push_str(mut v.decl.bytes.items, id[0u64..id_take])
@@ -3008,6 +3014,43 @@ pub fn View.landmark<Msg>(mut v: ui.View<Msg>, id: str, label: str) {
         node, flags: 0u8, value_at: 0u32, value_len: 0u32,
         a11y_id_at: id_at, a11y_id_len: id_take.to_u16(),
         a11y_label_at: lbl_at, a11y_label_len: lbl_len.to_u32(),
+        landmark_kind: kind,
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// Marks the target node (open container, just-closed container, or leaf) as a named accessibility
+/// landmark with explicit identifier `id` and accessible label `label`, preserving its role and
+/// leaving `landmark_kind` as `ui.Landmark.None`. Use `View.landmark_as` to assign a VoiceOver
+/// Landmarks rotor subrole (`ui.Landmark.Navigation`, `Main`, `Search`, etc.).
+pub fn View.landmark<Msg>(mut v: ui.View<Msg>, id: str, label: str) {
+    let id_take = clamp_a11y_id_len(id)
+    if id_take == 0u64 && label.len() == 0u64 { return }
+    v.landmark_as(id, label, ui.Landmark.None)
+}
+
+/// Overrides the accessibility role of the target node (open container before children,
+/// just-closed container, or leaf) without changing its layout or key identity. Non-decorative
+/// `Spacer`, `Image`, and `Icon` leaves given an explicit role are exposed in the semantic tree.
+pub fn View.role<Msg>(mut v: ui.View<Msg>, role: ui.engine.Role) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, flags: 0u8, value_at: 0u32, value_len: 0u32,
+        a11y_role: Option<ui.engine.Role>.Some { value: role },
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// Marks the target node (open container before children, just-closed container, or leaf) as a
+/// heading (`Role.Heading`) at 1-based outline `level` (clamped to `1..=6`), stored in
+/// `A11yNode.pos_in_set` with zero struct growth for VoiceOver's Headings rotor.
+pub fn View.heading<Msg>(mut v: ui.View<Msg>, level: u32) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let clamped: u8 = if level == 0u32 { 1u8 } else if level > 6u32 { 6u8 } else { level.to_u8() }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, flags: 0u8, value_at: 0u32, value_len: 0u32,
+        a11y_role: Option<ui.engine.Role>.Some { value: ui.engine.Role.Heading },
+        heading_level: clamped,
     })
     v.memo_edit(node.to_u64())
 }

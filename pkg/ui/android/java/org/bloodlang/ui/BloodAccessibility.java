@@ -20,8 +20,29 @@ import static android.view.accessibility.AccessibilityNodeInfo.*;
 /** Virtual descendants in Blood's reading order. Android ids survive re-layout. */
 final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final String[] CLASSES = {
-        "ViewGroup", "GridView", "ScrollView", "ListView", "TextView", "TextView",
-        "TextView", "Button", "EditText", "Switch", "ViewGroup", "View"
+        "android.view.ViewGroup",     // 0: Group
+        "android.widget.GridView",    // 1: Grid
+        "android.widget.ScrollView",  // 2: ScrollView
+        "android.widget.ListView",    // 3: List
+        "android.widget.TextView",    // 4: ListItem
+        "android.widget.TextView",    // 5: Heading
+        "android.widget.TextView",    // 6: Label
+        "android.widget.Button",      // 7: Button
+        "android.widget.EditText",    // 8: TextField
+        "android.widget.Switch",      // 9: Switch
+        "android.view.ViewGroup",     // 10: Dialog
+        "android.view.View",          // 11: Embed
+        "android.widget.SeekBar",     // 12: Slider
+        "android.view.View",          // 13: Splitter
+        "android.widget.TextView",    // 14: Link
+        "android.widget.ImageView",   // 15: Image
+        "android.widget.CheckBox",    // 16: Checkbox
+        "android.widget.RadioButton", // 17: Radio
+        "android.widget.RadioGroup",  // 18: RadioGroup
+        "android.view.ViewGroup",     // 19: Menu
+        "android.widget.TextView",    // 20: MenuItem
+        "android.widget.Spinner",     // 21: PopUpButton
+        "android.widget.ProgressBar"  // 22: Progress
     };
     private static final int CUSTOM = 0x01000001;
     private static final class Node {
@@ -138,7 +159,8 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         info.setSource(host, id);
         info.setParent(host);
         info.setPackageName(host.getContext().getPackageName());
-        info.setClassName((n.role == 0 || n.role >= 10 ? "android.view." : "android.widget.") + CLASSES[n.role]);
+        String cls = (n.role >= 0 && n.role < CLASSES.length) ? CLASSES[n.role] : "android.view.View";
+        info.setClassName(cls);
         info.setBoundsInParent(n.bounds);
         Rect screen = new Rect(n.bounds);
         int[] xy = new int[2];
@@ -166,15 +188,18 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         info.setEnabled((n.flags & 8) == 0);
         info.setHeading(n.role == 5);
         info.setSelected((n.flags & 4) != 0);
-        info.setCheckable(n.role == 9);
-        info.setChecked((n.flags & 1) != 0);
+        boolean checkable = n.role == 9 || n.role == 16 || n.role == 17;
+        info.setCheckable(checkable);
+        info.setChecked((n.flags & 1) != 0 || (n.role == 17 && (n.flags & 4) != 0));
         if ((n.flags & 2) != 0) info.addAction(ACTION_COLLAPSE);
         info.setFocusable(true);
         info.setFocused(id == input);
         info.addAction(ACTION_FOCUS);
         info.setAccessibilityFocused(id == focused);
         info.addAction(id == focused ? ACTION_CLEAR_ACCESSIBILITY_FOCUS : ACTION_ACCESSIBILITY_FOCUS);
-        if (n.role == 7 || n.role == 8 || n.role == 9 || n.role == 4) {
+        if (n.role == 4 || n.role == 7 || n.role == 8 || n.role == 9
+                || n.role == 14 || n.role == 16 || n.role == 17
+                || n.role == 20 || n.role == 21) {
             info.setClickable(true);
             info.addAction(ACTION_CLICK);
         }

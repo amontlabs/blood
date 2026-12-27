@@ -253,6 +253,9 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['group', 'Group'], ['grid', 'Grid'], ['scrollView', 'ScrollView'], ['list', 'List'],
     ['listItem', 'ListItem'], ['heading', 'Heading'], ['label', 'Label'], ['button', 'Button'],
     ['textField', 'TextField'], ['switch', 'Switch'], ['dialog', 'Dialog'], ['embed', 'Embed'],
+    ['slider', 'Slider'], ['splitter', 'Splitter'], ['link', 'Link'], ['image', 'Image'],
+    ['checkbox', 'Checkbox'], ['radio', 'Radio'], ['radioGroup', 'RadioGroup'], ['menu', 'Menu'],
+    ['menuItem', 'MenuItem'], ['popUpButton', 'PopUpButton'], ['progress', 'Progress'],
   ]) assert.equal(abi.ROLE[k], roleMap.get(v), `Role.${v} drift`)
 
   const evConsts = parseBloodConsts(shellCore)

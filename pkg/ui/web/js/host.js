@@ -607,27 +607,62 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         }
         if (b.ariaLabel !== c.name) b.ariaLabel = c.name
         if (input) b.syncEditor(c, frame)
-        const isPlainButton = !input && c.role !== ROLE.switch
+        const isMixedCheck = (c.role === ROLE.switch || c.role === ROLE.checkbox) && c.value === 'mixed'
+        let wantRole = ''
+        let wantChecked = null
+        if (c.role === ROLE.switch) {
+          wantRole = isMixedCheck ? 'checkbox' : 'switch'
+          wantChecked = (c.flags & A11Y_FLAG.checked) ? 'true' : (isMixedCheck ? 'mixed' : 'false')
+        } else if (c.role === ROLE.checkbox) {
+          wantRole = 'checkbox'
+          wantChecked = (c.flags & A11Y_FLAG.checked) ? 'true' : (isMixedCheck ? 'mixed' : 'false')
+        } else if (c.role === ROLE.radio) {
+          wantRole = 'radio'
+          wantChecked = String(!!(c.flags & (A11Y_FLAG.selected | A11Y_FLAG.checked)))
+        } else if (c.role === ROLE.link) {
+          wantRole = 'link'
+        } else if (c.role === ROLE.menuItem) {
+          wantRole = 'menuitem'
+        } else if (c.role === ROLE.slider) {
+          wantRole = 'slider'
+        } else if (c.role === ROLE.splitter) {
+          wantRole = 'separator'
+        } else if (c.role === ROLE.image) {
+          wantRole = 'img'
+        } else if (c.role === ROLE.radioGroup) {
+          wantRole = 'radiogroup'
+        } else if (c.role === ROLE.menu) {
+          wantRole = 'menu'
+        } else if (c.role === ROLE.progress) {
+          wantRole = 'progressbar'
+        }
+        const isPlainButton = !input && wantRole === ''
         if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
         else b.removeAttribute('aria-pressed')
-        // Only emit aria-expanded="true" on plain buttons: the 6-bit A11Y_FLAG ABI has no EXPANDABLE
-        // bit, and ARIA 1.2 disallows aria-expanded on textbox/switch (and aria-posinset/aria-setsize
-        // on button/switch/checkbox/textbox; posInSet/setSize stay decoded for Phase 1 set roles).
-        if (isPlainButton && (c.flags & A11Y_FLAG.expanded)) b.setAttribute('aria-expanded', 'true')
+        // Only emit aria-expanded="true" on buttons/links/menuitems: the 6-bit A11Y_FLAG ABI has
+        // no EXPANDABLE bit, and ARIA 1.2 disallows aria-expanded on textbox/switch/checkbox/radio
+        // (and aria-posinset/aria-setsize on button/switch/checkbox/textbox; posInSet/setSize stay
+        // decoded for Phase 1 set roles).
+        const allowsExpanded = isPlainButton || c.role === ROLE.link || c.role === ROLE.menuItem
+        if (allowsExpanded && (c.flags & A11Y_FLAG.expanded)) b.setAttribute('aria-expanded', 'true')
         else b.removeAttribute('aria-expanded')
+        if (!input && c.role === ROLE.popUpButton) b.setAttribute('aria-haspopup', 'menu')
+        else b.removeAttribute('aria-haspopup')
         b.removeAttribute('aria-posinset')
         b.removeAttribute('aria-setsize')
-        const isMixedSwitch = c.role === ROLE.switch && c.value === 'mixed'
-        if (c.role === ROLE.switch) {
-          const wantRole = isMixedSwitch ? 'checkbox' : 'switch'
-          const checked = isMixedSwitch ? 'mixed' : String(!!(c.flags & A11Y_FLAG.checked))
+        if (wantRole) {
           if (b.role !== wantRole) b.role = wantRole
-          if (b.ariaChecked !== checked) b.ariaChecked = checked
         } else if (b.role) {
+          b.role = null
           b.removeAttribute('role')
+        }
+        if (wantChecked !== null) {
+          if (b.ariaChecked !== wantChecked) b.ariaChecked = wantChecked
+        } else if (b.ariaChecked !== undefined && b.ariaChecked !== null) {
+          b.ariaChecked = null
           b.removeAttribute('aria-checked')
         }
-        const desc = !input && c.value && c.value !== c.name && !isMixedSwitch ? c.value : ''
+        const desc = !input && c.value && c.value !== c.name && !isMixedCheck ? c.value : ''
         if (desc) b.setAttribute('aria-description', desc)
         else b.removeAttribute('aria-description')
         const ref = host.children[idx] ?? null

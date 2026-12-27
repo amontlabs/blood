@@ -62,12 +62,12 @@ test "checkbox dispatches on activation and exposes all three a11y states" {
 
     // Two-state checkbox toggles unchecked -> checked.
     let .Some(off) = w.a11y.node(flag_id) else { assert false; return }
-    assert off.role is .Switch && (off.flags & ui.CHECKED) == 0 && off.value_len == 0
+    assert off.role is .Checkbox && (off.flags & ui.CHECKED) == 0 && off.value_len == 0
     w.input_with(mut app, .Activate { id: flag_id }, check_app_draw, check_app_on)
     let _ = w.step_with(app, mut sh, text, check_app_draw)
     assert app.checked && app.toggles == 1
     let .Some(on) = w.a11y.node(flag_id) else { assert false; return }
-    assert on.role is .Switch && (on.flags & ui.CHECKED) != 0
+    assert on.role is .Checkbox && (on.flags & ui.CHECKED) != 0
 
     // Pointer click over the 16x16 box itself hits the same single action target.
     w.input_with(mut app, .Down { x: box_rect.x + 8.0, y: box_rect.y + 8.0 }, check_app_draw, check_app_on)
@@ -76,23 +76,23 @@ test "checkbox dispatches on activation and exposes all three a11y states" {
 
     // Three-state checkbox: Unchecked -> Checked -> Indeterminate -> Unchecked.
     let .Some(t0) = w.a11y.node(tri_id) else { assert false; return }
-    assert (t0.flags & ui.CHECKED) == 0 && t0.value_len == 0
+    assert t0.role is .Checkbox && (t0.flags & ui.CHECKED) == 0 && t0.value_len == 0
 
     w.input_with(mut app, .Activate { id: tri_id }, check_app_draw, check_app_on)
     let _ = w.step_with(app, mut sh, text, check_app_draw)
     let .Some(t1) = w.a11y.node(tri_id) else { assert false; return }
-    assert app.state == .Checked && (t1.flags & ui.CHECKED) != 0 && t1.value_len == 0
+    assert app.state == .Checked && t1.role is .Checkbox && (t1.flags & ui.CHECKED) != 0 && t1.value_len == 0
 
     w.input_with(mut app, .Activate { id: tri_id }, check_app_draw, check_app_on)
     let _ = w.step_with(app, mut sh, text, check_app_draw)
     let .Some(t2) = w.a11y.node(tri_id) else { assert false; return }
-    assert app.state == .Indeterminate && (t2.flags & ui.CHECKED) == 0 && t2.value_len == 5
+    assert app.state == .Indeterminate && t2.role is .Checkbox && (t2.flags & ui.CHECKED) == 0 && t2.value_len == 5
     assert w.a11y.speak(tri_id).contains("mixed")
 
     w.input_with(mut app, .Activate { id: tri_id }, check_app_draw, check_app_on)
     let _ = w.step_with(app, mut sh, text, check_app_draw)
     let .Some(t3) = w.a11y.node(tri_id) else { assert false; return }
-    assert app.state == .Unchecked && (t3.flags & ui.CHECKED) == 0 && t3.value_len == 0
+    assert app.state == .Unchecked && t3.role is .Checkbox && (t3.flags & ui.CHECKED) == 0 && t3.value_len == 0
     assert app.cycles == 3
 }
 

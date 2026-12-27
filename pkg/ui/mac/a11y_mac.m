@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xlocale.h>
 #include "ui_abi.h"
 
 typedef struct {
@@ -25,22 +26,122 @@ _Static_assert(sizeof(UiCursorRect) == 16, "UiCursorRect must have no padding");
 
 @class UiA11yStore;
 
+// Standard macOS AXHeading role string (matches kAXHeadingRole / macOS 26+ NSAccessibilityHeadingRole
+// while compiling cleanly against macOS 14/15 deployment targets without weak-symbol guards).
+static NSAccessibilityRole const kUiAXHeadingRole = @"AXHeading";
+
 static NSAccessibilityRole ns_role_for(uint8_t role) {
     switch (role) {
-        case UI_A11Y_ROLE_GROUP:       return NSAccessibilityGroupRole;
-        case UI_A11Y_ROLE_GRID:        return NSAccessibilityGridRole;
-        case UI_A11Y_ROLE_SCROLL_VIEW: return NSAccessibilityScrollAreaRole;
-        case UI_A11Y_ROLE_LIST:        return NSAccessibilityListRole;
-        case UI_A11Y_ROLE_LIST_ITEM:   return NSAccessibilityRowRole;
-        case UI_A11Y_ROLE_HEADING:     return NSAccessibilityStaticTextRole;
-        case UI_A11Y_ROLE_LABEL:       return NSAccessibilityStaticTextRole;
-        case UI_A11Y_ROLE_BUTTON:      return NSAccessibilityButtonRole;
-        case UI_A11Y_ROLE_TEXT_FIELD:  return NSAccessibilityTextFieldRole;
-        case UI_A11Y_ROLE_SWITCH:      return NSAccessibilityCheckBoxRole;
-        case UI_A11Y_ROLE_DIALOG:      return NSAccessibilityGroupRole;
-        case UI_A11Y_ROLE_EMBED:       return NSAccessibilityGroupRole;
-        default:                       return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_GROUP:        return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_GRID:         return NSAccessibilityGridRole;
+        case UI_A11Y_ROLE_SCROLL_VIEW:  return NSAccessibilityScrollAreaRole;
+        case UI_A11Y_ROLE_LIST:         return NSAccessibilityTableRole;
+        case UI_A11Y_ROLE_LIST_ITEM:    return NSAccessibilityRowRole;
+        case UI_A11Y_ROLE_HEADING:      return kUiAXHeadingRole;
+        case UI_A11Y_ROLE_LABEL:        return NSAccessibilityStaticTextRole;
+        case UI_A11Y_ROLE_BUTTON:       return NSAccessibilityButtonRole;
+        case UI_A11Y_ROLE_TEXT_FIELD:   return NSAccessibilityTextFieldRole;
+        case UI_A11Y_ROLE_SWITCH:       return NSAccessibilityCheckBoxRole;
+        case UI_A11Y_ROLE_DIALOG:       return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_EMBED:        return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_SLIDER:       return NSAccessibilitySliderRole;
+        case UI_A11Y_ROLE_SPLITTER:     return NSAccessibilitySplitterRole;
+        case UI_A11Y_ROLE_LINK:         return NSAccessibilityLinkRole;
+        case UI_A11Y_ROLE_IMAGE:        return NSAccessibilityImageRole;
+        case UI_A11Y_ROLE_CHECKBOX:     return NSAccessibilityCheckBoxRole;
+        case UI_A11Y_ROLE_RADIO:        return NSAccessibilityRadioButtonRole;
+        case UI_A11Y_ROLE_RADIO_GROUP:  return NSAccessibilityRadioGroupRole;
+        case UI_A11Y_ROLE_MENU:         return NSAccessibilityMenuRole;
+        case UI_A11Y_ROLE_MENU_ITEM:    return NSAccessibilityMenuItemRole;
+        case UI_A11Y_ROLE_POPUP_BUTTON: return NSAccessibilityPopUpButtonRole;
+        case UI_A11Y_ROLE_PROGRESS:     return NSAccessibilityProgressIndicatorRole;
+        default:                        return NSAccessibilityGroupRole;
     }
+}
+
+static NSAccessibilitySubrole ns_landmark_subrole(uint32_t kind) {
+    switch (kind) {
+        case UI_A11Y_LANDMARK_REGION:        return @"AXLandmarkRegion";
+        case UI_A11Y_LANDMARK_NAVIGATION:    return @"AXLandmarkNavigation";
+        case UI_A11Y_LANDMARK_MAIN:          return @"AXLandmarkMain";
+        case UI_A11Y_LANDMARK_SEARCH:        return @"AXLandmarkSearch";
+        case UI_A11Y_LANDMARK_COMPLEMENTARY: return @"AXLandmarkComplementary";
+        case UI_A11Y_LANDMARK_CONTENT_INFO:  return @"AXLandmarkContentInfo";
+        case UI_A11Y_LANDMARK_BANNER:        return @"AXLandmarkBanner";
+        default:                             return nil;
+    }
+}
+
+static bool role_uses_title(uint8_t role) {
+    switch (role) {
+        case UI_A11Y_ROLE_BUTTON:
+        case UI_A11Y_ROLE_SWITCH:
+        case UI_A11Y_ROLE_CHECKBOX:
+        case UI_A11Y_ROLE_RADIO:
+        case UI_A11Y_ROLE_HEADING:
+        case UI_A11Y_ROLE_LINK:
+        case UI_A11Y_ROLE_MENU_ITEM:
+        case UI_A11Y_ROLE_POPUP_BUTTON:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static NSNumber *parse_numeric_value(NSString *text) {
+    if (!text || text.length == 0) return nil;
+    const char *s = [text UTF8String];
+    if (!s || !s[0]) return nil;
+    const char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\v' || *p == '\f') p++;
+    if (*p == '+' || *p == '-') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) return nil;
+    char *end = NULL;
+    double v = strtod_l(s, &end, NULL);
+    if (!end || end == s || *end != '\0' || !isfinite(v)) return nil;
+    return @(v);
+}
+
+static void apply_claimed_parent(NSView *sub, id owner) {
+    if (!sub || !owner || ![NSThread isMainThread]) return;
+    if ([sub accessibilityParent] != owner) {
+        [sub setAccessibilityParent:owner];
+    }
+}
+
+static void restore_claimed_parent(NSView *sub, id prevOwner) {
+    if (!sub || !prevOwner) return;
+    if ([NSThread isMainThread]) {
+        if ([sub accessibilityParent] == prevOwner) {
+            [sub setAccessibilityParent:NSAccessibilityUnignoredAncestor(sub.superview)];
+        }
+    } else {
+        NSView *v = sub;
+        id prev = prevOwner;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([v accessibilityParent] == prev) {
+                [v setAccessibilityParent:NSAccessibilityUnignoredAncestor(v.superview)];
+            }
+        });
+    }
+}
+
+static bool view_is_overlay_metal(NSView *v) {
+    static Class ov_cls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ov_cls = NSClassFromString(@"UiOverlayMetalView"); });
+    return ov_cls != Nil && [v isKindOfClass:ov_cls];
+}
+
+static bool view_is_hostable_for(NSView *host, NSView *sub) {
+    if (!host || !sub || sub == host || sub.isHidden || view_is_overlay_metal(sub)) return false;
+    if (sub.superview == host) return true;
+    NSView *parent = host.superview;
+    if (!parent || sub.superview != parent) return false;
+    NSArray<NSView *> *subs = parent.subviews;
+    NSUInteger host_ix = [subs indexOfObjectIdenticalTo:host];
+    NSUInteger sub_ix = [subs indexOfObjectIdenticalTo:sub];
+    return host_ix != NSNotFound && sub_ix != NSNotFound && sub_ix > host_ix;
 }
 
 static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, uint32_t len) {
@@ -98,8 +199,15 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *order;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *roots;
 @property (nonatomic, strong) NSMutableSet<UiA11yElement *> *textFields;
+@property (nonatomic, strong) NSMutableSet<UiA11yElement *> *embeds;
+@property (nonatomic, strong) NSMapTable<NSView *, UiA11yElement *> *claimedOwners;
 - (NSRect)viewFrameForElement:(UiA11yElement *)el;
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
+- (UiA11yElement *)owningEmbedForView:(NSView *)sub;
+- (NSArray<NSView *> *)hostedViewsForEmbed:(UiA11yElement *)embed;
+- (bool)claimsHostedView:(NSView *)sub;
+- (void)reconcileClaimedViews;
+- (void)releaseAllClaimedViews;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
 - (void)rebuildLinks;
 @end
@@ -127,10 +235,12 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
                                                   UI_A11Y_FLAG_EXPANDED |
                                                   UI_A11Y_FLAG_SELECTED |
                                                   UI_A11Y_FLAG_SELECTABLE)) != 0u;
+        BOOL isLandmark = (self.setSize == 0u && ns_landmark_subrole(self.posInSet) != nil);
         if (self.labelText.length == 0 &&
             self.valueText.length == 0 &&
             self.explicitIdentifier.length == 0 &&
             !hasSemanticFlags &&
+            !isLandmark &&
             !self.isAccessibilityFocused) {
             return NO;
         }
@@ -152,29 +262,26 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (NSAccessibilitySubrole)accessibilitySubrole {
     if (self.roleRaw == UI_A11Y_ROLE_LIST_ITEM) return NSAccessibilityTableRowSubrole;
+    if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return NSAccessibilitySwitchSubrole;
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return NSAccessibilityDialogSubrole;
+    if (self.roleRaw == UI_A11Y_ROLE_GROUP && self.setSize == 0u) {
+        return ns_landmark_subrole(self.posInSet);
+    }
     return nil;
 }
 
 - (NSString *)accessibilityRoleDescription {
-    if (self.roleRaw == UI_A11Y_ROLE_HEADING) return @"heading";
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return @"dialog";
-    if (self.setSize > 0u && self.posInSet > 0u) {
-        return [NSString stringWithFormat:@"%u of %u", self.posInSet, self.setSize];
-    }
     return NSAccessibilityRoleDescription(self.accessibilityRole, self.accessibilitySubrole);
 }
 
-// Avoid duplicate VoiceOver speech: buttons speak via accessibilityTitle, static text
-// (label/heading) speaks via accessibilityValue when valueText is empty, and matching
+// Avoid duplicate VoiceOver speech: title-bearing controls speak via accessibilityTitle,
+// static text speaks via accessibilityValue when valueText is empty, and matching
 // labelText/valueText pairs are exposed only once.
 - (NSString *)accessibilityLabel {
     if (self.labelText.length == 0) return nil;
-    if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;
-    // A switch speaks its label through accessibilityTitle and its state through the @0/@1 value.
-    if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return nil;
-    if ((self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) &&
-        self.valueText.length == 0) {
+    if (role_uses_title(self.roleRaw)) return nil;
+    if (self.roleRaw == UI_A11Y_ROLE_LABEL && self.valueText.length == 0) {
         return nil;
     }
     if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD &&
@@ -185,27 +292,38 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSString *)accessibilityTitle {
-    if ((self.roleRaw == UI_A11Y_ROLE_BUTTON || self.roleRaw == UI_A11Y_ROLE_SWITCH) &&
-        self.labelText.length > 0) {
+    if (role_uses_title(self.roleRaw) && self.labelText.length > 0) {
         return self.labelText;
     }
     return nil;
 }
 
 - (id)accessibilityValue {
-    // A check box value is always an explicit NSNumber: 0 = off, 1 = on, 2 = mixed.
-    if (self.roleRaw == UI_A11Y_ROLE_SWITCH) {
+    // Headings expose their 1-based outline level as an NSNumber for VoiceOver's Headings rotor.
+    if (self.roleRaw == UI_A11Y_ROLE_HEADING) {
+        return (self.setSize == 0u && self.posInSet > 0u) ? @(self.posInSet) : nil;
+    }
+    // Switches and checkboxes expose an explicit NSNumber: 0 = off, 1 = on, 2 = mixed.
+    if (self.roleRaw == UI_A11Y_ROLE_SWITCH || self.roleRaw == UI_A11Y_ROLE_CHECKBOX) {
         if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
         if ([self.valueText isEqualToString:@"mixed"]) return @2;
         return @0;
     }
+    // Radio buttons expose @1 when selected or checked, @0 otherwise.
+    if (self.roleRaw == UI_A11Y_ROLE_RADIO) {
+        return ((self.flagsRaw & (UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED)) != 0u) ? @1 : @0;
+    }
     if (self.valueText.length > 0) {
-        if (self.roleRaw == UI_A11Y_ROLE_BUTTON && [self.valueText isEqualToString:self.labelText]) {
+        if (role_uses_title(self.roleRaw) && [self.valueText isEqualToString:self.labelText]) {
             return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : nil;
+        }
+        if (self.roleRaw == UI_A11Y_ROLE_PROGRESS || self.roleRaw == UI_A11Y_ROLE_SLIDER) {
+            NSNumber *num = parse_numeric_value(self.valueText);
+            if (num) return num;
         }
         return self.valueText;
     }
-    if (self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) {
+    if (self.roleRaw == UI_A11Y_ROLE_LABEL) {
         return self.labelText.length > 0 ? self.labelText : nil;
     }
     if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
@@ -268,17 +386,57 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSInteger)accessibilityIndex {
-    return self.posInSet > 0u ? (NSInteger)(self.posInSet - 1u) : 0;
+    if (self.posInSet > 0u) return (NSInteger)(self.posInSet - 1u);
+    UiA11yStore *st = self.store;
+    if (st && self.parentId != 0uLL) {
+        UiA11yElement *p = st.byId[@(self.parentId)];
+        if (p) {
+            NSInteger rowIdx = 0;
+            for (UiA11yElement *sib in p.childList) {
+                if (sib == self) return rowIdx;
+                if (sib.roleRaw == UI_A11Y_ROLE_LIST_ITEM) rowIdx++;
+            }
+        }
+    }
+    return 0;
 }
 
 - (NSInteger)accessibilityRowCount {
-    if (self.roleRaw == UI_A11Y_ROLE_LIST && self.childList.count > 0) {
+    if ((self.roleRaw == UI_A11Y_ROLE_LIST || self.roleRaw == UI_A11Y_ROLE_GRID) &&
+        self.childList.count > 0) {
+        NSInteger rowCount = 0;
         for (UiA11yElement *child in self.childList) {
+            if (child.roleRaw != UI_A11Y_ROLE_LIST_ITEM) continue;
             if (child.setSize > 0u) return (NSInteger)child.setSize;
+            rowCount++;
         }
-        return (NSInteger)self.childList.count;
+        return rowCount;
     }
     return 0;
+}
+
+- (NSArray *)accessibilityRows {
+    if (self.roleRaw != UI_A11Y_ROLE_LIST && self.roleRaw != UI_A11Y_ROLE_GRID) return nil;
+    NSMutableArray<UiA11yElement *> *rows = [NSMutableArray arrayWithCapacity:self.childList.count];
+    for (UiA11yElement *child in self.childList) {
+        if (child.roleRaw == UI_A11Y_ROLE_LIST_ITEM) [rows addObject:child];
+    }
+    return rows;
+}
+
+- (NSArray *)accessibilityVisibleRows {
+    return [self accessibilityRows];
+}
+
+- (NSArray *)accessibilitySelectedRows {
+    if (self.roleRaw != UI_A11Y_ROLE_LIST && self.roleRaw != UI_A11Y_ROLE_GRID) return nil;
+    NSMutableArray<UiA11yElement *> *selected = [NSMutableArray array];
+    for (UiA11yElement *child in self.childList) {
+        if (child.roleRaw == UI_A11Y_ROLE_LIST_ITEM && [child isAccessibilitySelected]) {
+            [selected addObject:child];
+        }
+    }
+    return selected;
 }
 
 - (id)accessibilityParent {
@@ -292,6 +450,17 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSArray *)accessibilityChildren {
+    if (self.roleRaw == UI_A11Y_ROLE_EMBED) {
+        UiA11yStore *st = self.store;
+        NSArray<NSView *> *hosted = st ? [st hostedViewsForEmbed:self] : nil;
+        if (hosted.count > 0) {
+            if (self.childList.count == 0) return hosted;
+            NSMutableArray *combined = [NSMutableArray arrayWithCapacity:self.childList.count + hosted.count];
+            [combined addObjectsFromArray:self.childList];
+            [combined addObjectsFromArray:hosted];
+            return combined;
+        }
+    }
     return [self.childList copy];
 }
 
@@ -323,10 +492,36 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
                (self.flagsRaw & UI_A11Y_FLAG_DISABLED) == 0u &&
                self.store != nil;
     }
+    if (selector == @selector(accessibilityRows) ||
+        selector == @selector(accessibilityVisibleRows) ||
+        selector == @selector(accessibilitySelectedRows) ||
+        selector == @selector(accessibilityRowCount)) {
+        return self.roleRaw == UI_A11Y_ROLE_LIST || self.roleRaw == UI_A11Y_ROLE_GRID;
+    }
+    if (selector == @selector(accessibilityIndex)) {
+        return self.roleRaw == UI_A11Y_ROLE_LIST_ITEM;
+    }
     return [super isAccessibilitySelectorAllowed:selector];
 }
 
 - (id)accessibilityHitTest:(NSPoint)point {
+    if (self.roleRaw == UI_A11Y_ROLE_EMBED) {
+        UiA11yStore *st = self.store;
+        NSArray<NSView *> *hosted = st ? [st hostedViewsForEmbed:self] : nil;
+        NSView *host = st.hostView;
+        for (NSInteger i = (NSInteger)hosted.count - 1; i >= 0; i--) {
+            NSView *sub = hosted[(NSUInteger)i];
+            if (host.window) {
+                NSRect subScreen = [host.window convertRectToScreen:[sub convertRect:sub.bounds toView:nil]];
+                if (!NSPointInRect(point, subScreen)) continue;
+                id hit = [sub accessibilityHitTest:point];
+                if (hit) return hit;
+            } else if (host) {
+                NSRect sr = [host convertRect:sub.bounds fromView:sub];
+                if (NSPointInRect(point, sr)) return NSAccessibilityUnignoredDescendant(sub) ?: sub;
+            }
+        }
+    }
     NSArray<UiA11yElement *> *kids = self.childList;
     for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
         UiA11yElement *child = kids[(NSUInteger)i];
@@ -366,8 +561,152 @@ static uint64_t next_update_seq(UiA11yStore *st) {
         _order = [NSMutableArray array];
         _roots = [NSMutableArray array];
         _textFields = [NSMutableSet set];
+        _embeds = [NSMutableSet set];
+        _claimedOwners = [NSMapTable weakToStrongObjectsMapTable];
     }
     return self;
+}
+
+// Single deterministic Embed owner selection shared by hostedViewsForEmbed: and claimsHostedView:.
+// Matches when the hosted view intersects the embed rect and either its midpoint lies within
+// NSInsetRect(er, -2, -2) or overlap exceeds 50% of its visible area (so scroll-clipped embeds
+// stay claimed), breaking ties by smallest embed area then highest orderIndex (topmost).
+- (UiA11yElement *)owningEmbedForView:(NSView *)sub {
+    NSView *host = self.hostView;
+    if (self.embeds.count == 0 || !view_is_hostable_for(host, sub)) return nil;
+    NSRect sr = [host convertRect:sub.bounds fromView:sub];
+    if (!(sr.size.width > 0.0 && sr.size.height > 0.0)) return nil;
+    double subArea = (double)sr.size.width * (double)sr.size.height;
+    NSPoint mid = NSMakePoint(NSMidX(sr), NSMidY(sr));
+    NSRect hostBounds = host.bounds;
+    NSRect visSub = NSIsEmptyRect(hostBounds) ? sr : NSIntersectionRect(sr, hostBounds);
+    double visArea = (!NSIsEmptyRect(visSub) && visSub.size.width > 0.0 && visSub.size.height > 0.0)
+        ? ((double)visSub.size.width * (double)visSub.size.height)
+        : subArea;
+    UiA11yElement *best = nil;
+    double bestArea = 0.0;
+    NSUInteger bestOrder = 0;
+    for (UiA11yElement *embed in self.embeds) {
+        NSRect er = [self viewFrameForElement:embed];
+        if (!(er.size.width > 0.0 && er.size.height > 0.0)) continue;
+        NSRect tol = NSInsetRect(er, -2.0, -2.0);
+        NSRect inter = NSIntersectionRect(tol, sr);
+        if (NSIsEmptyRect(inter) || !(inter.size.width > 0.0 && inter.size.height > 0.0)) continue;
+        double interArea = (double)inter.size.width * (double)inter.size.height;
+        bool midInside = NSPointInRect(mid, tol) && (interArea >= 0.25 * subArea);
+        bool majorityOverlap = (interArea > 0.5 * visArea) || (interArea > 0.5 * subArea);
+        if (!midInside && !majorityOverlap) continue;
+        double erArea = (double)er.size.width * (double)er.size.height;
+        if (!best || erArea < bestArea || (erArea == bestArea && embed.orderIndex > bestOrder)) {
+            best = embed;
+            bestArea = erArea;
+            bestOrder = embed.orderIndex;
+        }
+    }
+    return best;
+}
+
+- (void)syncOwnerForView:(NSView *)sub owner:(UiA11yElement *)owner {
+    UiA11yElement *prev = [self.claimedOwners objectForKey:sub];
+    if (owner) {
+        if (prev != owner) {
+            [self.claimedOwners setObject:owner forKey:sub];
+        }
+        apply_claimed_parent(sub, owner);
+    } else if (prev) {
+        [self.claimedOwners removeObjectForKey:sub];
+        restore_claimed_parent(sub, prev);
+    }
+}
+
+- (void)reconcileClaimedViews {
+    NSArray<NSView *> *prevViews = [self.claimedOwners.keyEnumerator allObjects];
+    if (![NSThread isMainThread]) {
+        for (NSView *v in prevViews) {
+            UiA11yElement *prev = [self.claimedOwners objectForKey:v];
+            if (prev && ![self.embeds containsObject:prev]) {
+                [self.claimedOwners removeObjectForKey:v];
+                restore_claimed_parent(v, prev);
+            }
+        }
+        return;
+    }
+    NSView *host = self.hostView;
+    NSMutableSet<NSView *> *seen = nil;
+    if (host && self.embeds.count > 0) {
+        seen = [NSMutableSet set];
+        for (NSView *sub in host.subviews) {
+            UiA11yElement *owner = [self owningEmbedForView:sub];
+            if (owner) {
+                [seen addObject:sub];
+                [self syncOwnerForView:sub owner:owner];
+            }
+        }
+        NSView *parent = host.superview;
+        if (parent) {
+            NSArray<NSView *> *subs = parent.subviews;
+            NSUInteger host_ix = [subs indexOfObjectIdenticalTo:host];
+            if (host_ix != NSNotFound) {
+                for (NSUInteger i = host_ix + 1; i < subs.count; i++) {
+                    NSView *sub = subs[i];
+                    UiA11yElement *owner = [self owningEmbedForView:sub];
+                    if (owner) {
+                        [seen addObject:sub];
+                        [self syncOwnerForView:sub owner:owner];
+                    }
+                }
+            }
+        }
+    }
+    for (NSView *v in prevViews) {
+        if (!seen || ![seen containsObject:v]) {
+            [self syncOwnerForView:v owner:nil];
+        }
+    }
+}
+
+- (void)releaseAllClaimedViews {
+    NSArray<NSView *> *prevViews = [self.claimedOwners.keyEnumerator allObjects];
+    for (NSView *v in prevViews) {
+        UiA11yElement *prev = [self.claimedOwners objectForKey:v];
+        [self.claimedOwners removeObjectForKey:v];
+        if (prev) restore_claimed_parent(v, prev);
+    }
+}
+
+- (NSArray<NSView *> *)hostedViewsForEmbed:(UiA11yElement *)embed {
+    NSView *host = self.hostView;
+    if (!host || !embed || ![self.embeds containsObject:embed]) return nil;
+    NSMutableArray<NSView *> *found = nil;
+    for (NSView *sub in host.subviews) {
+        if ([self owningEmbedForView:sub] == embed) {
+            [self syncOwnerForView:sub owner:embed];
+            if (!found) found = [NSMutableArray array];
+            [found addObject:sub];
+        }
+    }
+    NSView *parent = host.superview;
+    if (parent) {
+        NSArray<NSView *> *subs = parent.subviews;
+        NSUInteger host_ix = [subs indexOfObjectIdenticalTo:host];
+        if (host_ix != NSNotFound) {
+            for (NSUInteger i = host_ix + 1; i < subs.count; i++) {
+                NSView *sub = subs[i];
+                if ([self owningEmbedForView:sub] == embed) {
+                    [self syncOwnerForView:sub owner:embed];
+                    if (!found) found = [NSMutableArray array];
+                    [found addObject:sub];
+                }
+            }
+        }
+    }
+    return found;
+}
+
+- (bool)claimsHostedView:(NSView *)sub {
+    UiA11yElement *owner = [self owningEmbedForView:sub];
+    [self syncOwnerForView:sub owner:owner];
+    return owner != nil;
 }
 
 - (NSRect)viewFrameForElement:(UiA11yElement *)el {
@@ -478,6 +817,7 @@ struct UiMacA11y {
     size_t        cursor_rect_cap;
 #ifdef UI_METAL_TEST
     uint64_t      layout_notifications;
+    uint64_t      selected_rows_notifications;
 #endif
 };
 
@@ -622,6 +962,8 @@ bool ui_mac_a11y_update(
         bool bounds_changed = false;
         bool field_bounds_changed = false;
         bool ancestor_geometry_changed = false;
+        bool embeds_dirty = false;
+        NSMutableSet<NSNumber *> *selected_row_parents = nil;
         NSMutableIndexSet *deleted = nil;
         for (uint64_t i = 0; i < removed_count; i++) {
             NSNumber *key = @(removed[i]);
@@ -632,6 +974,16 @@ bool ui_mac_a11y_update(
                     [st.textFields removeObject:el];
                 } else {
                     ancestor_geometry_changed = true;
+                }
+                if (el.roleRaw == UI_A11Y_ROLE_EMBED) {
+                    embeds_dirty = true;
+                    [st.embeds removeObject:el];
+                }
+                if (el.roleRaw == UI_A11Y_ROLE_LIST_ITEM &&
+                    (el.flagsRaw & UI_A11Y_FLAG_SELECTED) != 0u &&
+                    el.parentId != 0uLL) {
+                    if (!selected_row_parents) selected_row_parents = [NSMutableSet set];
+                    [selected_row_parents addObject:@(el.parentId)];
                 }
                 if (!deleted) deleted = [NSMutableIndexSet indexSet];
                 [deleted addIndex:el.orderIndex];
@@ -702,25 +1054,58 @@ bool ui_mac_a11y_update(
                 if (el.roleRaw == UI_A11Y_ROLE_GROUP && n->role == UI_A11Y_ROLE_GROUP) {
                     bool next_has_sem = (n->flags & (UI_A11Y_FLAG_CHECKED | UI_A11Y_FLAG_EXPANDED |
                                                      UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_SELECTABLE)) != 0u;
+                    bool next_landmark = (n->set_size == 0u && ns_landmark_subrole(n->pos_in_set) != nil);
                     bool next_exposed = next_label.length > 0 || next_value.length > 0 ||
-                                        next_id.length > 0 || next_has_sem || el.isAccessibilityFocused;
-                    if (was_exposed != next_exposed) bounds_changed = true;
+                                        next_id.length > 0 || next_has_sem || next_landmark || el.isAccessibilityFocused;
+                    if (was_exposed != next_exposed ||
+                        el.posInSet != n->pos_in_set ||
+                        (el.setSize == 0u) != (n->set_size == 0u)) {
+                        bounds_changed = true;
+                    }
                 }
                 if (view) {
                     bool label_diff = ![el.labelText isEqualToString:next_label];
                     bool value_diff = ![el.valueText isEqualToString:next_value];
                     bool checked_diff = ((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_CHECKED) != 0u;
-                    if ((n->role == UI_A11Y_ROLE_BUTTON || n->role == UI_A11Y_ROLE_SWITCH) && label_diff) {
+                    bool radio_sel_diff = (n->role == UI_A11Y_ROLE_RADIO) &&
+                                          (((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_SELECTED) != 0u);
+                    uint32_t old_h_lvl = (el.roleRaw == UI_A11Y_ROLE_HEADING && el.setSize == 0u) ? el.posInSet : 0u;
+                    uint32_t new_h_lvl = (n->role == UI_A11Y_ROLE_HEADING && n->set_size == 0u) ? n->pos_in_set : 0u;
+                    bool heading_level_diff = (n->role == UI_A11Y_ROLE_HEADING) && (old_h_lvl != new_h_lvl);
+                    if (role_uses_title(n->role) && label_diff) {
                         if (!title_changed_els) title_changed_els = [NSMutableArray array];
                         [title_changed_els addObject:el];
                     }
-                    bool static_text_diff = (n->role == UI_A11Y_ROLE_LABEL || n->role == UI_A11Y_ROLE_HEADING) &&
+                    bool static_text_diff = (n->role == UI_A11Y_ROLE_LABEL) &&
                                             label_diff && next_value.length == 0;
-                    if (value_diff || checked_diff || static_text_diff) {
+                    if (value_diff || checked_diff || radio_sel_diff || heading_level_diff || static_text_diff) {
                         if (!value_changed_els) value_changed_els = [NSMutableArray array];
                         [value_changed_els addObject:el];
                     }
                 }
+            }
+            bool was_sel_row = !is_new && (el.roleRaw == UI_A11Y_ROLE_LIST_ITEM) &&
+                               ((el.flagsRaw & UI_A11Y_FLAG_SELECTED) != 0u);
+            bool is_sel_row = (n->role == UI_A11Y_ROLE_LIST_ITEM) &&
+                              ((n->flags & UI_A11Y_FLAG_SELECTED) != 0u);
+            if (was_sel_row != is_sel_row || (was_sel_row && is_sel_row && el.parentId != n->parent)) {
+                if (was_sel_row && el.parentId != 0uLL) {
+                    if (!selected_row_parents) selected_row_parents = [NSMutableSet set];
+                    [selected_row_parents addObject:@(el.parentId)];
+                }
+                if (is_sel_row && n->parent != 0uLL) {
+                    if (!selected_row_parents) selected_row_parents = [NSMutableSet set];
+                    [selected_row_parents addObject:@(n->parent)];
+                }
+            }
+            bool was_embed = !is_new && (el.roleRaw == UI_A11Y_ROLE_EMBED);
+            bool is_embed = (n->role == UI_A11Y_ROLE_EMBED);
+            if (was_embed || is_embed) {
+                bool embed_geom_diff = is_new || el.parentId != n->parent ||
+                    el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h;
+                if (was_embed != is_embed || embed_geom_diff) embeds_dirty = true;
+                if (is_embed && !was_embed) [st.embeds addObject:el];
+                else if (!is_embed && was_embed) [st.embeds removeObject:el];
             }
             bool was_field = !is_new && (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD);
             bool is_field = (n->role == UI_A11Y_ROLE_TEXT_FIELD);
@@ -823,6 +1208,10 @@ bool ui_mac_a11y_update(
         }
 
         if (structure_changed) [st rebuildLinks];
+        if (embeds_dirty || ((ancestor_geometry_changed || structure_changed) &&
+                             (st.embeds.count > 0u || st.claimedOwners.count > 0u))) {
+            [st reconcileClaimedViews];
+        }
         if (!view || !view.window) {
             a->cursor_rect_count = 0u;
         } else if (!atomic_load_explicit(&a->cursor_override, memory_order_acquire) &&
@@ -861,6 +1250,15 @@ bool ui_mac_a11y_update(
             }
             for (UiA11yElement *vel in value_changed_els) {
                 NSAccessibilityPostNotification(vel, NSAccessibilityValueChangedNotification);
+            }
+            for (NSNumber *pid in selected_row_parents) {
+                UiA11yElement *tbl = st.byId[pid];
+                if (tbl && (tbl.roleRaw == UI_A11Y_ROLE_LIST || tbl.roleRaw == UI_A11Y_ROLE_GRID)) {
+#ifdef UI_METAL_TEST
+                    a->selected_rows_notifications++;
+#endif
+                    NSAccessibilityPostNotification(tbl, NSAccessibilitySelectedRowsChangedNotification);
+                }
             }
             if (did_focus_change) {
                 id target = next_focus_el ? (id)next_focus_el : (id)view;
@@ -945,9 +1343,16 @@ void *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y) {
     for (NSInteger i = (NSInteger)roots.count - 1; i >= 0; i--) {
         UiA11yElement *r = roots[(NSUInteger)i];
         id hit = [r accessibilityHitTest:pt];
-        if (hit) return (__bridge void *)hit;
+        if (hit) return (void *)CFAutorelease(CFBridgingRetain(hit));
     }
     return NULL;
+}
+
+bool ui_mac_a11y_claims_view(UiMacA11y *a, void *ns_view) {
+    UiA11yStore *st = store_of(a);
+    if (!st || !ns_view) return false;
+    NSView *sub = (__bridge NSView *)ns_view;
+    return [st claimsHostedView:sub];
 }
 
 uint64_t ui_mac_a11y_node_count(UiMacA11y *a) {
@@ -958,6 +1363,7 @@ uint64_t ui_mac_a11y_node_count(UiMacA11y *a) {
 void ui_mac_a11y_detach(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
     if (!st) return;
+    [st releaseAllClaimedViews];
     st.hostView = nil;
     st.actionCb = NULL;
     st.actionCtx = NULL;
@@ -970,6 +1376,7 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
         if (a->store_ref) {
             UiA11yStore *st = (UiA11yStore *)CFBridgingRelease(a->store_ref);
             a->store_ref = NULL;
+            [st releaseAllClaimedViews];
             st.hostView = nil;
             st.actionCb = NULL;
             st.actionCtx = NULL;
@@ -977,6 +1384,7 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
                 [el invalidateElement];
             }
             [st.textFields removeAllObjects];
+            [st.embeds removeAllObjects];
             [st.roots removeAllObjects];
             [st.order removeAllObjects];
             [st.byId removeAllObjects];
@@ -989,5 +1397,9 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
 #ifdef UI_METAL_TEST
 uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *a) {
     return a ? a->layout_notifications : 0uLL;
+}
+
+uint64_t ui_mac_a11y_test_selected_rows_notifications(UiMacA11y *a) {
+    return a ? a->selected_rows_notifications : 0uLL;
 }
 #endif

@@ -17,6 +17,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <Foundation/Foundation.h>
+#import <AppKit/NSAccessibility.h>
 #import <AppKit/NSAccessibilityElement.h>
 #import <AppKit/NSApplication.h>
 #import <AppKit/NSCursor.h>
@@ -24,6 +25,8 @@
 #import <AppKit/NSMenu.h>
 #import <AppKit/NSMenuItem.h>
 #import <AppKit/NSPasteboard.h>
+#import <AppKit/NSScrollView.h>
+#import <AppKit/NSSecureTextField.h>
 #import <AppKit/NSTextInputClient.h>
 #import <AppKit/NSTextView.h>
 #import <AppKit/NSUserInterfaceValidation.h>
@@ -340,6 +343,7 @@ extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *
 extern uint64_t ui_metal_test_atlas_clear_passes(UiMetal *);
 extern uint64_t ui_metal_test_mat_lib_loads(UiMetal *);
 extern uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *);
+extern uint64_t ui_mac_a11y_test_selected_rows_notifications(UiMacA11y *);
 extern bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len);
 extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
@@ -3076,9 +3080,10 @@ static bool verify_a11y_headless(void) {
             && [[roots[1] accessibilityValue] isEqualToString:@"Hello"]
             && [roots[1] accessibilityLabel] == nil
             && [roots[1] accessibilityTitle] == nil
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"]
+            && [[roots[2] accessibilityRole] isEqualToString:@"AXHeading"]
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"]
             && [roots[2] accessibilityLabel] == nil
-            && [roots[2] accessibilityTitle] == nil;
+            && [roots[2] accessibilityValue] == nil;
 
         // 2. Single-node property update preserves its declaration slot (middle stays middle).
         UiA11yNode upd_mid[1] = {
@@ -3090,7 +3095,7 @@ static bool verify_a11y_headless(void) {
             && [[roots[0] accessibilityTitle] isEqualToString:@"Flag"]
             && [[roots[1] accessibilityLabel] isEqualToString:@"Status"]
             && [[roots[1] accessibilityValue] isEqualToString:@"Online"]
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"];
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"];
 
         // 3. Matching label == value speaks only once (for LABEL and BUTTON).
         UiA11yNode dup_speech[3] = {
@@ -3104,7 +3109,7 @@ static bool verify_a11y_headless(void) {
         ok = ok && roots.count == 4
             && [roots[0] accessibilityLabel] == nil && [[roots[0] accessibilityValue] isEqualToString:@"Same"]
             && [[roots[1] accessibilityTitle] isEqualToString:@"Flag"] && [roots[1] accessibilityValue] == nil
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"]
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"]
             && [[roots[3] accessibilityLabel] isEqualToString:@"Row"] && [roots[3] accessibilityValue] == nil;
 
         // 4. Insert new node before existing node in same batch anchors it before that node.
@@ -3115,8 +3120,8 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(ax, ins_before, 2u, NULL, 0u, tb, tl, 0uLL, false);
         roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
         ok = ok && roots.count == 5
-            && [[roots[2] accessibilityValue] isEqualToString:@"Hello"]
-            && [[roots[3] accessibilityValue] isEqualToString:@"Title"];
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Hello"]
+            && [[roots[3] accessibilityTitle] isEqualToString:@"Title"];
 
         // 5. Focus guard: live focus returns element; unknown/removed focus clears to NULL.
         ok = ok && ui_mac_a11y_focused_element(ax) != NULL;
@@ -3300,6 +3305,327 @@ static bool verify_a11y_headless(void) {
             && [[id_btn accessibilityIdentifier] isEqualToString:@"0000000000000102"];
 
         ui_mac_a11y_destroy(eax);
+
+        // 10. Expanded VoiceOver roles (12..22), AXHeading + level, AXLandmark* subroles, AXTable/AXRow,
+        //     AXSwitch vs AXCheckBox, and inline Embed children without contentView duplication.
+        _Static_assert(sizeof(UiA11yNode) == 64, "UiA11yNode must remain 64 bytes");
+        _Static_assert(UI_A11Y_ROLE_SLIDER == 12u && UI_A11Y_ROLE_SPLITTER == 13u &&
+                       UI_A11Y_ROLE_LINK == 14u && UI_A11Y_ROLE_IMAGE == 15u &&
+                       UI_A11Y_ROLE_CHECKBOX == 16u && UI_A11Y_ROLE_RADIO == 17u &&
+                       UI_A11Y_ROLE_RADIO_GROUP == 18u && UI_A11Y_ROLE_MENU == 19u &&
+                       UI_A11Y_ROLE_MENU_ITEM == 20u && UI_A11Y_ROLE_POPUP_BUTTON == 21u &&
+                       UI_A11Y_ROLE_PROGRESS == 22u, "role constants 12..22");
+        NSView *rview = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 400)];
+        UiMacA11y *rax = ui_mac_a11y_create((__bridge void *)rview, NULL, NULL);
+        if (!rax) return false;
+        // Bytes: [0..4)="Item" [4..7)="0.5" [7..12)="mixed" [12..19)="Heading" [19..24)="Row 3" [24..29)="0x1p0"
+        static const char rtxt[] = "Item" "0.5" "mixed" "Heading" "Row 3" "0x1p0";
+        const uint8_t *rtb = (const uint8_t *)rtxt;
+        uint64_t rtl = sizeof(rtxt) - 1u;
+
+        UiA11yNode rnodes[35] = {
+            // [0..10] Roles 12..22 in exact order
+            make_ax_node(0x201uLL, 0uLL, UI_A11Y_ROLE_SLIDER, 0u, 0u, 4u, 4u, 3u, 0u, 0u),
+            make_ax_node(0x202uLL, 0uLL, UI_A11Y_ROLE_SPLITTER, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x203uLL, 0uLL, UI_A11Y_ROLE_LINK, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x204uLL, 0uLL, UI_A11Y_ROLE_IMAGE, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x205uLL, 0uLL, UI_A11Y_ROLE_CHECKBOX, UI_A11Y_FLAG_CHECKED, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x206uLL, 0uLL, UI_A11Y_ROLE_RADIO, UI_A11Y_FLAG_SELECTED, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x207uLL, 0uLL, UI_A11Y_ROLE_RADIO_GROUP, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x208uLL, 0uLL, UI_A11Y_ROLE_MENU, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x209uLL, 0uLL, UI_A11Y_ROLE_MENU_ITEM, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x20AuLL, 0uLL, UI_A11Y_ROLE_POPUP_BUTTON, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x20BuLL, 0uLL, UI_A11Y_ROLE_PROGRESS, 0u, 0u, 4u, 4u, 3u, 0u, 0u),
+            // [11] Switch with AXSwitch subrole vs [4] Checkbox with nil subrole
+            make_ax_node(0x20CuLL, 0uLL, UI_A11Y_ROLE_SWITCH, UI_A11Y_FLAG_CHECKED, 0u, 4u, 0u, 0u, 0u, 0u),
+            // [12..13] Headings: leveled (level 2) and unleveled (level 0)
+            make_ax_node(0x20DuLL, 0uLL, UI_A11Y_ROLE_HEADING, 0u, 12u, 7u, 0u, 0u, 2u, 0u),
+            make_ax_node(0x20EuLL, 0uLL, UI_A11Y_ROLE_HEADING, 0u, 12u, 7u, 0u, 0u, 0u, 0u),
+            // [14..20] All 7 landmark subroles + [21] plain non-landmark group
+            make_ax_node(0x20FuLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_REGION, 0u),
+            make_ax_node(0x210uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_NAVIGATION, 0u),
+            make_ax_node(0x211uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, UI_A11Y_LANDMARK_MAIN, 0u),
+            make_ax_node(0x212uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_SEARCH, 0u),
+            make_ax_node(0x213uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_COMPLEMENTARY, 0u),
+            make_ax_node(0x214uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_CONTENT_INFO, 0u),
+            make_ax_node(0x215uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_BANNER, 0u),
+            make_ax_node(0x216uLL, 0uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 4u, 0u, 0u, UI_A11Y_LANDMARK_NONE, 0u),
+            // [22..25] AXTable (List) with sticky Heading + 2 AXRow items (one selected)
+            make_ax_node(0x217uLL, 0uLL, UI_A11Y_ROLE_LIST, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x218uLL, 0x217uLL, UI_A11Y_ROLE_HEADING, 0u, 12u, 7u, 0u, 0u, 3u, 0u),
+            make_ax_node(0x219uLL, 0x217uLL, UI_A11Y_ROLE_LIST_ITEM, 0u, 19u, 5u, 0u, 0u, 3u, 19u),
+            make_ax_node(0x21AuLL, 0x217uLL, UI_A11Y_ROLE_LIST_ITEM, UI_A11Y_FLAG_SELECTED, 19u, 5u, 0u, 0u, 4u, 19u),
+            // [26..31] Edge cases: unchecked/mixed Checkbox, unselected Radio, hex-float Slider,
+            //          Heading with non-zero setSize (guard), title-bearing Link with duplicate value == label
+            make_ax_node(0x21BuLL, 0uLL, UI_A11Y_ROLE_CHECKBOX, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x21CuLL, 0uLL, UI_A11Y_ROLE_CHECKBOX, 0u, 0u, 4u, 7u, 5u, 0u, 0u),
+            make_ax_node(0x21DuLL, 0uLL, UI_A11Y_ROLE_RADIO, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x21EuLL, 0uLL, UI_A11Y_ROLE_SLIDER, 0u, 0u, 4u, 24u, 5u, 0u, 0u),
+            make_ax_node(0x21FuLL, 0uLL, UI_A11Y_ROLE_HEADING, 0u, 12u, 7u, 0u, 0u, 2u, 5u),
+            make_ax_node(0x220uLL, 0uLL, UI_A11Y_ROLE_LINK, 0u, 0u, 4u, 0u, 4u, 0u, 0u),
+            // [32..34] AXTable with pos_in_set == 0 rows to verify fallback accessibilityIndex (0, 1)
+            make_ax_node(0x221uLL, 0uLL, UI_A11Y_ROLE_LIST, 0u, 0u, 4u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x222uLL, 0x221uLL, UI_A11Y_ROLE_LIST_ITEM, 0u, 19u, 5u, 0u, 0u, 0u, 0u),
+            make_ax_node(0x223uLL, 0x221uLL, UI_A11Y_ROLE_LIST_ITEM, 0u, 19u, 5u, 0u, 0u, 0u, 0u),
+        };
+        ok = ok && ui_mac_a11y_update(rax, rnodes, 35u, NULL, 0u, rtb, rtl, 0uLL, false);
+        NSArray<NSAccessibilityElement *> *rroots = (__bridge NSArray *)ui_mac_a11y_root_children(rax);
+        ok = ok && rroots.count == 30;
+        NSAccessibilityRole expected_roles[11] = {
+            NSAccessibilitySliderRole,
+            NSAccessibilitySplitterRole,
+            NSAccessibilityLinkRole,
+            NSAccessibilityImageRole,
+            NSAccessibilityCheckBoxRole,
+            NSAccessibilityRadioButtonRole,
+            NSAccessibilityRadioGroupRole,
+            NSAccessibilityMenuRole,
+            NSAccessibilityMenuItemRole,
+            NSAccessibilityPopUpButtonRole,
+            NSAccessibilityProgressIndicatorRole,
+        };
+        for (NSUInteger i = 0; i < 11; i++) {
+            ok = ok && [[rroots[i] accessibilityRole] isEqualToString:expected_roles[i]];
+        }
+        // Slider/Progress numeric values, hex float rejection, Checkbox vs Switch, Radio states, dup title/value
+        ok = ok && [[rroots[0] accessibilityValue] isEqual:@0.5]
+            && [rroots[4] accessibilitySubrole] == nil
+            && [[rroots[4] accessibilityTitle] isEqualToString:@"Item"]
+            && [rroots[4] accessibilityLabel] == nil
+            && [[rroots[4] accessibilityValue] isEqual:@1]
+            && [[rroots[5] accessibilityTitle] isEqualToString:@"Item"]
+            && [rroots[5] accessibilityLabel] == nil
+            && [[rroots[5] accessibilityValue] isEqual:@1]
+            && [[rroots[10] accessibilityValue] isEqual:@0.5]
+            && [[rroots[11] accessibilityRole] isEqualToString:NSAccessibilityCheckBoxRole]
+            && [[rroots[11] accessibilitySubrole] isEqualToString:NSAccessibilitySwitchSubrole]
+            && [[rroots[11] accessibilityValue] isEqual:@1]
+            && [[rroots[23] accessibilityValue] isEqual:@0]
+            && [[rroots[24] accessibilityValue] isEqual:@2]
+            && [[rroots[25] accessibilityValue] isEqual:@0]
+            && [[rroots[26] accessibilityValue] isEqualToString:@"0x1p0"]
+            && [rroots[27] accessibilityValue] == nil
+            && [[rroots[28] accessibilityTitle] isEqualToString:@"Item"]
+            && [rroots[28] accessibilityValue] == nil;
+        // Headings rotor: AXHeading + AXTitle + NSNumber level value (only when setSize == 0)
+        ok = ok && [[rroots[12] accessibilityRole] isEqualToString:@"AXHeading"]
+            && [[rroots[12] accessibilityTitle] isEqualToString:@"Heading"]
+            && [rroots[12] accessibilityLabel] == nil
+            && [[rroots[12] accessibilityValue] isEqual:@2]
+            && [[rroots[13] accessibilityRole] isEqualToString:@"AXHeading"]
+            && [[rroots[13] accessibilityTitle] isEqualToString:@"Heading"]
+            && [rroots[13] accessibilityValue] == nil;
+        // Landmarks rotor: all 7 subroles + unlabeled landmark exposed + plain group nil subrole
+        ok = ok && [[rroots[14] accessibilitySubrole] isEqualToString:@"AXLandmarkRegion"]
+            && [[rroots[15] accessibilitySubrole] isEqualToString:@"AXLandmarkNavigation"]
+            && [[rroots[16] accessibilitySubrole] isEqualToString:@"AXLandmarkMain"]
+            && [rroots[16] isAccessibilityElement]
+            && [[rroots[17] accessibilitySubrole] isEqualToString:@"AXLandmarkSearch"]
+            && [[rroots[18] accessibilitySubrole] isEqualToString:@"AXLandmarkComplementary"]
+            && [[rroots[19] accessibilitySubrole] isEqualToString:@"AXLandmarkContentInfo"]
+            && [[rroots[20] accessibilitySubrole] isEqualToString:@"AXLandmarkBanner"]
+            && [rroots[21] accessibilitySubrole] == nil;
+        // List -> AXTable, ListItem -> AXRow with real & fallback accessibilityIndex and no "N of M" roleDescription override
+        NSAccessibilityElement *tbl = rroots[22];
+        NSArray *tbl_rows = [tbl accessibilityRows];
+        NSArray *tbl_sel = [tbl accessibilitySelectedRows];
+        NSAccessibilityElement *fb_tbl = rroots[29];
+        NSArray *fb_rows = [fb_tbl accessibilityRows];
+        ok = ok && [[tbl accessibilityRole] isEqualToString:NSAccessibilityTableRole]
+            && [tbl accessibilityRowCount] == 19
+            && tbl_rows.count == 2
+            && tbl_sel.count == 1
+            && tbl_sel[0] == tbl_rows[1]
+            && [tbl isAccessibilitySelectorAllowed:@selector(accessibilityRows)]
+            && ![rroots[2] isAccessibilitySelectorAllowed:@selector(accessibilityRows)]
+            && [[tbl_rows[0] accessibilityRole] isEqualToString:NSAccessibilityRowRole]
+            && [[tbl_rows[0] accessibilitySubrole] isEqualToString:NSAccessibilityTableRowSubrole]
+            && [tbl_rows[0] accessibilityIndex] == 2
+            && [tbl_rows[1] accessibilityIndex] == 3
+            && ![[tbl_rows[0] accessibilityRoleDescription] isEqualToString:@"3 of 19"]
+            && fb_rows.count == 2
+            && [fb_rows[0] accessibilityIndex] == 0
+            && [fb_rows[1] accessibilityIndex] == 1;
+        // Toggling row selection posts NSAccessibilitySelectedRowsChangedNotification on parent AXTable,
+        // and flipping set_size 0 <-> non-0 on a landmark AXGroup posts AXLayoutChanged.
+#ifdef UI_METAL_TEST
+        uint64_t sr0 = ui_mac_a11y_test_selected_rows_notifications(rax);
+        uint64_t gln0 = ui_mac_a11y_test_layout_notifications(rax);
+#endif
+        NSAccessibilityElement *main_lm = rroots[16];
+        UiA11yNode sel_flip[2] = { rnodes[16], rnodes[24] };
+        sel_flip[0].set_size = 2u;
+        sel_flip[1].flags = UI_A11Y_FLAG_SELECTED;
+        ok = ok && ui_mac_a11y_update(rax, sel_flip, 2u, NULL, 0u, rtb, rtl, 0uLL, false)
+            && [tbl accessibilitySelectedRows].count == 2
+            && [main_lm accessibilitySubrole] == nil;
+#ifdef UI_METAL_TEST
+        ok = ok && ui_mac_a11y_test_selected_rows_notifications(rax) == sr0 + 1uLL
+            && ui_mac_a11y_test_layout_notifications(rax) == gln0 + 1uLL;
+#endif
+        ui_mac_a11y_destroy(rax);
+
+        // 11. Inline Embed reading order, real NSWindow hit-testing, parent-child AX symmetry,
+        //     overlapping embed tie-breaking, and scroll-clipped embed retention.
+        Class content_cls = NSClassFromString(@"UiContentView");
+        Class metal_cls = NSClassFromString(@"UiMetalView");
+        ok = ok && content_cls != Nil && metal_cls != Nil;
+        if (ok) {
+            NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, 400, 300)
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+            NSView *content = [[content_cls alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+            win.contentView = content;
+            NSView *backing = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+            NSView *mv = [[metal_cls alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+            // Hosted secret field placed in unflipped contentView coords corresponding to
+            // Blood rect (20, 40, 200, 32) vertically centered at height 18 -> y_blood=47..65 -> y_unflipped=235..253.
+            NSSecureTextField *secret = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(20, 300 - 65, 200, 18)];
+            NSView *hidden_sub = [[NSView alloc] initWithFrame:NSMakeRect(20, 300 - 65, 200, 18)];
+            hidden_sub.hidden = YES;
+            NSScrollView *outside = [[NSScrollView alloc] initWithFrame:NSMakeRect(20, 300 - 260, 200, 40)];
+            [content addSubview:backing];
+            [content addSubview:mv];
+            [content addSubview:secret];
+            [content addSubview:hidden_sub];
+            [content addSubview:outside];
+
+            UiMacA11y *emax = ui_mac_a11y_create((__bridge void *)mv, NULL, NULL);
+            // Embed at (20, 40, 200, 32) + sibling Blood button at (20, 110, 120, 30) outside Embed.
+            static const char emtxt[] = "Submit";
+            UiA11yNode em_nodes[2] = {
+                { .id = 0x901uLL, .parent = 0uLL, .x = 20.0f, .y = 40.0f, .w = 200.0f, .h = 32.0f, .role = UI_A11Y_ROLE_EMBED },
+                { .id = 0x902uLL, .parent = 0uLL, .x = 20.0f, .y = 110.0f, .w = 120.0f, .h = 30.0f,
+                  .label_at = 0u, .label_len = 6u, .role = UI_A11Y_ROLE_BUTTON },
+            };
+            ok = ok && emax != NULL && ui_mac_a11y_update(emax, em_nodes, 2u, NULL, 0u, (const uint8_t *)emtxt, 6u, 0uLL, false);
+
+            NSArray<NSAccessibilityElement *> *ero = (__bridge NSArray *)ui_mac_a11y_root_children(emax);
+            NSAccessibilityElement *embed_el = ero.count == 2 ? ero[0] : nil;
+            NSAccessibilityElement *sib_btn = ero.count == 2 ? ero[1] : nil;
+            NSArray *embed_kids = embed_el ? [embed_el accessibilityChildren] : @[];
+            NSArray *embed_unignored = NSAccessibilityUnignoredChildren(embed_kids);
+            // Parent-child AX symmetry: secret & its cell report embed_el as accessibilityParent.
+            ok = ok && embed_kids.count == 1 && embed_kids[0] == secret
+                && embed_unignored.count == 1 && embed_unignored[0] == secret.cell
+                && [secret accessibilityParent] == embed_el
+                && [secret.cell accessibilityParent] == embed_el
+                && ui_mac_a11y_claims_view(emax, (__bridge void *)secret)
+                && !ui_mac_a11y_claims_view(emax, (__bridge void *)backing)
+                && !ui_mac_a11y_claims_view(emax, (__bridge void *)hidden_sub)
+                && !ui_mac_a11y_claims_view(emax, (__bridge void *)outside);
+
+            // Real NSWindow screen-coordinate hit-testing:
+            // - inside secret -> hits secret or secret.cell
+            // - on sibling Blood button -> hits sib_btn (MUST NOT be hijacked by secret!)
+            // - on empty space -> NULL (MUST NOT be hijacked by secret!)
+            NSPoint pt_secret = [win convertPointToScreen:[mv convertPoint:NSMakePoint(50.0, 56.0) toView:nil]];
+            NSPoint pt_btn = [win convertPointToScreen:[mv convertPoint:NSMakePoint(60.0, 125.0) toView:nil]];
+            NSPoint pt_empty = [win convertPointToScreen:[mv convertPoint:NSMakePoint(350.0, 280.0) toView:nil]];
+            id hit_secret = (__bridge id)ui_mac_a11y_hit_test(emax, (float)pt_secret.x, (float)pt_secret.y);
+            id hit_btn = (__bridge id)ui_mac_a11y_hit_test(emax, (float)pt_btn.x, (float)pt_btn.y);
+            id hit_empty = (__bridge id)ui_mac_a11y_hit_test(emax, (float)pt_empty.x, (float)pt_empty.y);
+            ok = ok && (hit_secret == secret || hit_secret == secret.cell)
+                && hit_btn == sib_btn
+                && hit_empty == nil;
+
+            // Overlapping embeds: smaller embed wins deterministically, larger does NOT duplicate secret.
+            UiA11yNode overlap[2] = {
+                { .id = 0x903uLL, .parent = 0uLL, .x = 0.0f, .y = 0.0f, .w = 300.0f, .h = 100.0f, .role = UI_A11Y_ROLE_EMBED },
+                em_nodes[0],
+            };
+            ok = ok && ui_mac_a11y_update(emax, overlap, 2u, NULL, 0u, (const uint8_t *)emtxt, 6u, 0uLL, false);
+            NSArray<NSAccessibilityElement *> *ero_ov = (__bridge NSArray *)ui_mac_a11y_root_children(emax);
+            NSAccessibilityElement *big_em = nil, *small_em = nil;
+            for (NSAccessibilityElement *e in ero_ov) {
+                if ([[e accessibilityIdentifier] isEqualToString:@"0000000000000903"]) big_em = e;
+                if ([[e accessibilityIdentifier] isEqualToString:@"0000000000000901"]) small_em = e;
+            }
+            ok = ok && big_em != nil && small_em != nil
+                && [small_em accessibilityChildren].count == 1
+                && [small_em accessibilityChildren][0] == secret
+                && [big_em accessibilityChildren].count == 0
+                && [secret accessibilityParent] == small_em;
+            uint64_t rem_big = 0x903uLL;
+            ok = ok && ui_mac_a11y_update(emax, NULL, 0u, &rem_big, 1u, NULL, 0u, 0uLL, false);
+
+            // Tiny 100x100 centered embed overlapping ~8% of a full-window container must NOT claim it.
+            NSScrollView *full_box = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+            [content addSubview:full_box];
+            UiA11yNode tiny_em = { .id = 0x904uLL, .parent = 0uLL, .x = 150.0f, .y = 100.0f, .w = 100.0f, .h = 100.0f, .role = UI_A11Y_ROLE_EMBED };
+            ok = ok && ui_mac_a11y_update(emax, &tiny_em, 1u, NULL, 0u, NULL, 0u, 0uLL, false)
+                && !ui_mac_a11y_claims_view(emax, (__bridge void *)full_box);
+            uint64_t rem_tiny = 0x904uLL;
+            ok = ok && ui_mac_a11y_update(emax, NULL, 0u, &rem_tiny, 1u, NULL, 0u, 0uLL, false);
+            [full_box removeFromSuperview];
+
+            // Scroll-clipped embed (10 pt clipped off top: secret y=47..65, embed clipped to y=54..72 -> 11/18 = 61% overlap).
+            UiA11yNode clipped_em = em_nodes[0];
+            clipped_em.y = 54.0f;
+            clipped_em.h = 18.0f;
+            ok = ok && ui_mac_a11y_update(emax, &clipped_em, 1u, NULL, 0u, NULL, 0u, 0uLL, false)
+                && ui_mac_a11y_claims_view(emax, (__bridge void *)secret)
+                && [small_em accessibilityChildren].count == 1
+                && [small_em accessibilityChildren][0] == secret;
+            // Restore full embed rect.
+            ok = ok && ui_mac_a11y_update(emax, &em_nodes[0], 1u, NULL, 0u, NULL, 0u, 0uLL, false);
+
+#ifdef UI_METAL_TEST
+            extern void ui_shell_test_set_cursor_view(uint64_t host, void *window_or_null, void *view_or_null, UiMacA11y *a11y_or_null);
+            uint64_t sh = blood_ui_open(400, 300, (const uint8_t *)"embed", 5, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+            ok = ok && sh != 0uLL;
+            if (sh) {
+                [(id)content setValue:@(sh) forKey:@"shellHandle"];
+                [(id)mv setValue:@(sh) forKey:@"shellHandle"];
+                ui_shell_test_set_cursor_view(sh, (__bridge void *)win, (__bridge void *)mv, emax);
+                NSArray *content_kids = [content accessibilityChildren];
+                ok = ok && ![content_kids containsObject:secret]
+                    && ![content_kids containsObject:secret.cell]
+                    && [content_kids containsObject:embed_el]
+                    && [content_kids containsObject:outside];
+
+                // Removing Embed releases claim AND restores secret/cell accessibilityParent back to win.
+                uint64_t rem_em = 0x901uLL;
+                ok = ok && ui_mac_a11y_update(emax, NULL, 0u, &rem_em, 1u, NULL, 0u, 0uLL, false)
+                    && !ui_mac_a11y_claims_view(emax, (__bridge void *)secret)
+                    && [secret accessibilityParent] == win
+                    && [secret.cell accessibilityParent] == win
+                    && [[content accessibilityChildren] containsObject:secret.cell];
+
+                // Re-add Embed, re-claim, then verify detach restores accessibilityParent back to win.
+                ok = ok && ui_mac_a11y_update(emax, &em_nodes[0], 1u, NULL, 0u, NULL, 0u, 0uLL, false)
+                    && ui_mac_a11y_claims_view(emax, (__bridge void *)secret)
+                    && [secret accessibilityParent] != win;
+                ui_mac_a11y_detach(emax);
+                ok = ok && [secret accessibilityParent] == win
+                    && [secret.cell accessibilityParent] == win;
+
+                // Moving a previously claimed view to a second window refreshes accessibilityParent to win2.
+                NSWindow *win2 = [[NSWindow alloc] initWithContentRect:NSMakeRect(200, 200, 300, 200)
+                                                             styleMask:NSWindowStyleMaskBorderless
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:NO];
+                NSView *content2 = [[content_cls alloc] initWithFrame:NSMakeRect(0, 0, 300, 200)];
+                win2.contentView = content2;
+                [secret removeFromSuperview];
+                [content2 addSubview:secret];
+                ok = ok && [secret accessibilityParent] == win2
+                    && [secret.cell accessibilityParent] == win2;
+
+                ui_shell_test_set_cursor_view(sh, NULL, NULL, NULL);
+                blood_ui_close(sh);
+            } else {
+                ui_mac_a11y_destroy(emax);
+            }
+#else
+            uint64_t rem_em = 0x901uLL;
+            ok = ok && ui_mac_a11y_update(emax, NULL, 0u, &rem_em, 1u, NULL, 0u, 0uLL, false)
+                && !ui_mac_a11y_claims_view(emax, (__bridge void *)secret)
+                && [secret accessibilityParent] == win;
+            ui_mac_a11y_destroy(emax);
+#endif
+        }
         return ok && verify_a11y_row_updates();
     }
 }

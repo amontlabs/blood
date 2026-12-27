@@ -45,13 +45,22 @@
 #define UI_UIA_ProviderDescriptionPropertyId    30107
 #define UI_UIA_PositionInSetPropertyId          30152
 #define UI_UIA_SizeOfSetPropertyId              30153
-#define UI_UIA_EditControlTypeId                50004
 #define UI_UIA_ButtonControlTypeId              50000
 #define UI_UIA_CheckBoxControlTypeId            50002
+#define UI_UIA_ComboBoxControlTypeId            50003
+#define UI_UIA_EditControlTypeId                50004
+#define UI_UIA_HyperlinkControlTypeId           50005
+#define UI_UIA_ImageControlTypeId               50006
 #define UI_UIA_ListItemControlTypeId            50007
 #define UI_UIA_ListControlTypeId                50008
+#define UI_UIA_MenuControlTypeId                50009
+#define UI_UIA_MenuItemControlTypeId            50011
+#define UI_UIA_ProgressBarControlTypeId         50012
+#define UI_UIA_RadioButtonControlTypeId         50013
+#define UI_UIA_SliderControlTypeId              50015
 #define UI_UIA_TextControlTypeId                50020
 #define UI_UIA_GroupControlTypeId               50026
+#define UI_UIA_ThumbControlTypeId               50027
 #define UI_UIA_DataGridControlTypeId            50028
 #define UI_UIA_WindowControlTypeId              50032
 #define UI_UIA_PaneControlTypeId                50033
@@ -360,28 +369,44 @@ static void a11y_abs_origin_locked(const UiWinA11y *a, int32_t ix, double *out_x
 
 static LONG role_to_uia_control_type(uint8_t role) {
     switch (role) {
-        case UI_A11Y_ROLE_GROUP:       return UI_UIA_GroupControlTypeId;
-        case UI_A11Y_ROLE_GRID:        return UI_UIA_DataGridControlTypeId;
-        case UI_A11Y_ROLE_SCROLL_VIEW: return UI_UIA_PaneControlTypeId;
-        case UI_A11Y_ROLE_LIST:        return UI_UIA_ListControlTypeId;
-        case UI_A11Y_ROLE_LIST_ITEM:   return UI_UIA_ListItemControlTypeId;
-        case UI_A11Y_ROLE_HEADING:     return UI_UIA_TextControlTypeId;
-        case UI_A11Y_ROLE_LABEL:       return UI_UIA_TextControlTypeId;
-        case UI_A11Y_ROLE_BUTTON:      return UI_UIA_ButtonControlTypeId;
-        case UI_A11Y_ROLE_TEXT_FIELD:  return UI_UIA_EditControlTypeId;
-        case UI_A11Y_ROLE_SWITCH:      return UI_UIA_CheckBoxControlTypeId;
-        case UI_A11Y_ROLE_DIALOG:      return UI_UIA_WindowControlTypeId;
-        case UI_A11Y_ROLE_EMBED:       return UI_UIA_PaneControlTypeId;
-        default:                       return UI_UIA_PaneControlTypeId;
+        case UI_A11Y_ROLE_GROUP:        return UI_UIA_GroupControlTypeId;
+        case UI_A11Y_ROLE_GRID:         return UI_UIA_DataGridControlTypeId;
+        case UI_A11Y_ROLE_SCROLL_VIEW:  return UI_UIA_PaneControlTypeId;
+        case UI_A11Y_ROLE_LIST:         return UI_UIA_ListControlTypeId;
+        case UI_A11Y_ROLE_LIST_ITEM:    return UI_UIA_ListItemControlTypeId;
+        case UI_A11Y_ROLE_HEADING:      return UI_UIA_TextControlTypeId;
+        case UI_A11Y_ROLE_LABEL:        return UI_UIA_TextControlTypeId;
+        case UI_A11Y_ROLE_BUTTON:       return UI_UIA_ButtonControlTypeId;
+        case UI_A11Y_ROLE_TEXT_FIELD:   return UI_UIA_EditControlTypeId;
+        case UI_A11Y_ROLE_SWITCH:       return UI_UIA_CheckBoxControlTypeId;
+        case UI_A11Y_ROLE_DIALOG:       return UI_UIA_WindowControlTypeId;
+        case UI_A11Y_ROLE_EMBED:        return UI_UIA_PaneControlTypeId;
+        case UI_A11Y_ROLE_SLIDER:       return UI_UIA_SliderControlTypeId;
+        case UI_A11Y_ROLE_SPLITTER:     return UI_UIA_ThumbControlTypeId;
+        case UI_A11Y_ROLE_LINK:         return UI_UIA_HyperlinkControlTypeId;
+        case UI_A11Y_ROLE_IMAGE:        return UI_UIA_ImageControlTypeId;
+        case UI_A11Y_ROLE_CHECKBOX:     return UI_UIA_CheckBoxControlTypeId;
+        case UI_A11Y_ROLE_RADIO:        return UI_UIA_RadioButtonControlTypeId;
+        case UI_A11Y_ROLE_RADIO_GROUP:  return UI_UIA_GroupControlTypeId;
+        case UI_A11Y_ROLE_MENU:         return UI_UIA_MenuControlTypeId;
+        case UI_A11Y_ROLE_MENU_ITEM:    return UI_UIA_MenuItemControlTypeId;
+        case UI_A11Y_ROLE_POPUP_BUTTON: return UI_UIA_ComboBoxControlTypeId;
+        case UI_A11Y_ROLE_PROGRESS:     return UI_UIA_ProgressBarControlTypeId;
+        default:                        return UI_UIA_PaneControlTypeId;
     }
 }
 
-// Switches expose IToggleProvider and keep IInvokeProvider so callers that only dispatch
-// InvokePattern (without a TogglePattern fallback) continue to activate them.
+// Switches and checkboxes expose IToggleProvider and keep IInvokeProvider so callers that only
+// dispatch InvokePattern (without a TogglePattern fallback) continue to activate them.
 static bool role_is_invokable(uint8_t role) {
     return role == UI_A11Y_ROLE_BUTTON
         || role == UI_A11Y_ROLE_LIST_ITEM
-        || role == UI_A11Y_ROLE_SWITCH;
+        || role == UI_A11Y_ROLE_SWITCH
+        || role == UI_A11Y_ROLE_LINK
+        || role == UI_A11Y_ROLE_CHECKBOX
+        || role == UI_A11Y_ROLE_RADIO
+        || role == UI_A11Y_ROLE_MENU_ITEM
+        || role == UI_A11Y_ROLE_POPUP_BUTTON;
 }
 
 static bool role_is_focusable(uint8_t role) {
@@ -389,13 +414,22 @@ static bool role_is_focusable(uint8_t role) {
         || role == UI_A11Y_ROLE_TEXT_FIELD
         || role == UI_A11Y_ROLE_SWITCH
         || role == UI_A11Y_ROLE_LIST_ITEM
-        || role == UI_A11Y_ROLE_EMBED;
+        || role == UI_A11Y_ROLE_EMBED
+        || role == UI_A11Y_ROLE_SLIDER
+        || role == UI_A11Y_ROLE_SPLITTER
+        || role == UI_A11Y_ROLE_LINK
+        || role == UI_A11Y_ROLE_CHECKBOX
+        || role == UI_A11Y_ROLE_RADIO
+        || role == UI_A11Y_ROLE_MENU_ITEM
+        || role == UI_A11Y_ROLE_POPUP_BUTTON;
 }
 
 static bool role_is_value_role(uint8_t role) {
     return role == UI_A11Y_ROLE_LABEL
         || role == UI_A11Y_ROLE_HEADING
-        || role == UI_A11Y_ROLE_LIST_ITEM;
+        || role == UI_A11Y_ROLE_LIST_ITEM
+        || role == UI_A11Y_ROLE_SLIDER
+        || role == UI_A11Y_ROLE_PROGRESS;
 }
 
 static bool role_supports_value(uint8_t role) {
@@ -403,7 +437,8 @@ static bool role_supports_value(uint8_t role) {
 }
 
 static bool role_supports_toggle(uint8_t role) {
-    return role == UI_A11Y_ROLE_SWITCH;
+    return role == UI_A11Y_ROLE_SWITCH
+        || role == UI_A11Y_ROLE_CHECKBOX;
 }
 
 // UiWinA11yActionFn / WindowHost carry only (action, node_id) with no text payload, so
@@ -950,9 +985,9 @@ static HRESULT STDMETHODCALLTYPE node_simple_get_prop(IRawElementProviderSimple 
                     }
                     break;
                 case UI_UIA_HelpTextPropertyId:
-                    // Do not duplicate ValueValue or a switch's "mixed" toggle state into HelpText.
+                    // Do not duplicate ValueValue or a toggle's "mixed" state into HelpText.
                     if (e->value && !role_is_value_role(n->role) && !role_supports_value(n->role) &&
-                        !(n->role == UI_A11Y_ROLE_SWITCH && wcscmp(e->value, L"mixed") == 0) &&
+                        !(role_supports_toggle(n->role) && wcscmp(e->value, L"mixed") == 0) &&
                         (!e->label || wcscmp(e->label, e->value) != 0)) {
                         pRetVal->vt = VT_BSTR;
                         pRetVal->bstrVal = SysAllocString(e->value);
@@ -1541,7 +1576,7 @@ bool ui_win_a11y_update(
             bool name_chg = !wstr_eq(e->label, new_label);
             // node_simple_get_prop exposes ValueValuePropertyId when e->value != NULL (or L"" for ValuePattern roles).
             bool val_chg = !wstr_eq(e->value, new_value);
-            bool tog_chg = (n->role == UI_A11Y_ROLE_SWITCH && old_role == UI_A11Y_ROLE_SWITCH)
+            bool tog_chg = (role_supports_toggle(n->role) && role_supports_toggle(old_role))
                 && (switch_toggle_state(old_flags, e->value) != switch_toggle_state(n->flags, new_value));
             if (a->hwnd != NULL && (name_chg || val_chg || tog_chg)) {
                 uia_record_prop_change(&pb, &structure_changed, n->id, name_chg, val_chg, tog_chg);
@@ -1606,7 +1641,7 @@ bool ui_win_a11y_update(
                             // Emit VT_BSTR(L"") when cleared to NULL (rather than VT_EMPTY, VT_EMPTY).
                             if (ch->name) { nb = SysAllocString(ce->label ? ce->label : L""); emit_name = (nb != NULL); }
                             if (ch->value) { vb = SysAllocString(ce->value ? ce->value : L""); emit_value = (vb != NULL); }
-                            if (ch->toggle && ce->node.role == UI_A11Y_ROLE_SWITCH) {
+                            if (ch->toggle && role_supports_toggle(ce->node.role)) {
                                 ts = switch_toggle_state(ce->node.flags, ce->value);
                                 emit_toggle = true;
                             }

@@ -127,18 +127,39 @@
 #define UI_A11Y_ACT_FOCUS 2u
 #define UI_A11Y_ACT_VOICE 3u
 // UiA11yNode.role discriminants matching pkg/ui/a11y.blood's Role.raw().
-#define UI_A11Y_ROLE_GROUP       0u
-#define UI_A11Y_ROLE_GRID        1u
-#define UI_A11Y_ROLE_SCROLL_VIEW 2u
-#define UI_A11Y_ROLE_LIST        3u
-#define UI_A11Y_ROLE_LIST_ITEM   4u
-#define UI_A11Y_ROLE_HEADING     5u
-#define UI_A11Y_ROLE_LABEL       6u
-#define UI_A11Y_ROLE_BUTTON      7u
-#define UI_A11Y_ROLE_TEXT_FIELD  8u
-#define UI_A11Y_ROLE_SWITCH      9u
-#define UI_A11Y_ROLE_DIALOG      10u
-#define UI_A11Y_ROLE_EMBED       11u
+#define UI_A11Y_ROLE_GROUP        0u
+#define UI_A11Y_ROLE_GRID         1u
+#define UI_A11Y_ROLE_SCROLL_VIEW  2u
+#define UI_A11Y_ROLE_LIST         3u
+#define UI_A11Y_ROLE_LIST_ITEM    4u
+#define UI_A11Y_ROLE_HEADING      5u
+#define UI_A11Y_ROLE_LABEL        6u
+#define UI_A11Y_ROLE_BUTTON       7u
+#define UI_A11Y_ROLE_TEXT_FIELD   8u
+#define UI_A11Y_ROLE_SWITCH       9u
+#define UI_A11Y_ROLE_DIALOG       10u
+#define UI_A11Y_ROLE_EMBED        11u
+#define UI_A11Y_ROLE_SLIDER       12u
+#define UI_A11Y_ROLE_SPLITTER     13u
+#define UI_A11Y_ROLE_LINK         14u
+#define UI_A11Y_ROLE_IMAGE        15u
+#define UI_A11Y_ROLE_CHECKBOX     16u
+#define UI_A11Y_ROLE_RADIO        17u
+#define UI_A11Y_ROLE_RADIO_GROUP  18u
+#define UI_A11Y_ROLE_MENU         19u
+#define UI_A11Y_ROLE_MENU_ITEM    20u
+#define UI_A11Y_ROLE_POPUP_BUTTON 21u
+#define UI_A11Y_ROLE_PROGRESS     22u
+// UiA11yNode.pos_in_set landmark discriminants on UI_A11Y_ROLE_GROUP (set_size == 0)
+// matching pkg/ui/a11y.blood's Landmark.raw().
+#define UI_A11Y_LANDMARK_NONE          0u
+#define UI_A11Y_LANDMARK_REGION        1u
+#define UI_A11Y_LANDMARK_NAVIGATION    2u
+#define UI_A11Y_LANDMARK_MAIN          3u
+#define UI_A11Y_LANDMARK_SEARCH        4u
+#define UI_A11Y_LANDMARK_COMPLEMENTARY 5u
+#define UI_A11Y_LANDMARK_CONTENT_INFO  6u
+#define UI_A11Y_LANDMARK_BANNER        7u
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u

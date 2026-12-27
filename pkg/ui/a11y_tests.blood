@@ -2006,3 +2006,251 @@ test "View.identify and View.landmark expose non-interactive Icon, Canvas, Image
     }
     assert saw_ico && saw_chart && saw_hero && saw_sep
 }
+
+@derive(Copy)
+priv struct RolesApp { level: u32 = 2u32, as_radio: bool = false, rev: u64 = 1u64 }
+
+priv fn roles_app_draw(s: RolesApp, mut v: ui.View<u64>) {
+    v.col("rroot", ui.Box {}, |mut v| {
+        v.landmark_as("hdr.top", "Banner", ui.Landmark.Banner)
+        v.text("h_main", "Overview", ui.StyleId.none())
+        v.heading(s.level)
+        v.text("h_lo", "ClampedLow", ui.StyleId.none())
+        v.heading(0u32)
+        v.text("h_hi", "ClampedHigh", ui.StyleId.none())
+        v.heading(9u32)
+
+        v.rect("sl", ui.Box { w: .Fixed(80.0), h: .Fixed(16.0) })
+        v.role(.Slider)
+        v.describe(0u8, "0.5")
+
+        v.spacer("sp", .Fixed(4.0), .Fixed(40.0))
+        v.role(.Splitter)
+
+        v.button("lnk", "Docs", 1u64)
+        v.role(.Link)
+
+        v.image("pic", ui.Size { w: 24.0, h: 24.0 }, ui.ImageId { raw: 1u32 })
+        v.role(.Image)
+
+        v.button("cb", "Agree", 2u64)
+        v.role(if s.as_radio { .Radio } else { .Checkbox })
+        v.describe(ui.CHECKED, "")
+
+        v.col("rg", ui.Box {}, |mut v| {
+            v.role(.RadioGroup)
+            v.button("opt1", "Fast", 3u64)
+            v.role(.Radio)
+            v.describe(ui.SELECTED, "")
+        })
+
+        v.col("mn", ui.Box {}, |mut v| {
+            v.role(.Menu)
+            v.row("mi", ui.Box { w: .Fixed(100.0), h: .Fixed(24.0) }, |mut v| {
+                v.on_click(4u64)
+                v.role(.MenuItem)
+                v.text("mi_lbl", "Open File", ui.StyleId.none())
+            })
+        })
+
+        v.button("pop", "Choose", 5u64)
+        v.role(.PopUpButton)
+
+        v.rect("prog", ui.Box { w: .Fixed(120.0), h: .Fixed(8.0) })
+        v.role(.Progress)
+        v.describe(0u8, "0.75")
+
+        v.col("lm_nav", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark_as("nav.primary", "Primary Nav", ui.Landmark.Navigation)
+        })
+        v.col("lm_main", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark_as("workspace.body", "Workspace", ui.Landmark.Main)
+        })
+        v.col("lm_search", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark_as("find.box", "Find", ui.Landmark.Search)
+        })
+        v.col("lm_comp", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark_as("inspector.pane", "Inspector", ui.Landmark.Complementary)
+        })
+        v.col("lm_info", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark_as("status.bar", "Footer", ui.Landmark.ContentInfo)
+        })
+        v.col("lm_reg", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark_as("custom.area", "Custom", ui.Landmark.Region)
+        })
+        // Plain View.landmark(id, label) must NOT auto-guess ARIA landmark kinds from IDs like
+        // "nav.*" or "table.header" — landmark_kind stays Landmark.None (pos_in_set == 0).
+        v.col("lm_plain_nav", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark("nav.untyped", "Untyped Nav")
+        })
+        v.col("lm_plain_hdr", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.landmark("table.header", "Table Header")
+        })
+        v.col("plain_id", ui.Box { h: .Fixed(12.0) }, |mut v| {
+            v.identify("panel.main")
+        })
+
+        // Overriding a virtual list row to Heading or Landmark Group must NOT leak Seat.Row pos/set_size.
+        let l_at = ui.ListAt { end: 2u64, count: 10u64, ..ui.ListAt.none() }
+        v.list("ovr_list", ui.Box { h: .Fixed(48.0) }, l_at, |mut v| {
+            v.text("row_h", "Group Header", ui.StyleId.none())
+            v.heading(2u32)
+            v.col("row_lm", ui.Box { h: .Fixed(20.0) }, |mut v| {
+                v.role(.Group)
+                v.landmark_as("row.aside", "Row Aside", ui.Landmark.Complementary)
+            })
+        })
+
+        if v.begin_memo("memo_roles", s.rev) is .Some(mg) {
+            v.col("mgrp", ui.Box {}, |mut v| {
+                v.landmark_as("memo.aside", "Details", ui.Landmark.Complementary)
+                v.text("mh", "Section", ui.StyleId.none())
+                v.heading(3u32)
+                v.spacer("msp", .Fixed(2.0), .Fixed(20.0))
+                v.role(.Splitter)
+            })
+            v.end_memo(move mg)
+        }
+    })
+}
+
+priv fn roles_app_on(mut s: RolesApp, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    if msg == 1u64 { s.level = 4u32 }
+    if msg == 2u64 { s.as_radio = !s.as_radio }
+    cmds
+}
+
+test "View.role, View.heading, and View.landmark_as pack roles 12..22, heading levels, and landmark kinds into 64-byte A11yNode and survive memo replay" {
+    assert std.mem.size_of<ui.engine.A11yNode>() == 64u64
+    assert Role.Slider.raw() == 12u8
+    assert Role.Splitter.raw() == 13u8
+    assert Role.Link.raw() == 14u8
+    assert Role.Image.raw() == 15u8
+    assert Role.Checkbox.raw() == 16u8
+    assert Role.Radio.raw() == 17u8
+    assert Role.RadioGroup.raw() == 18u8
+    assert Role.Menu.raw() == 19u8
+    assert Role.MenuItem.raw() == 20u8
+    assert Role.PopUpButton.raw() == 21u8
+    assert Role.Progress.raw() == 22u8
+    assert ui.Landmark.None.raw() == 0u8
+    assert ui.Landmark.Region.raw() == 1u8
+    assert ui.Landmark.Navigation.raw() == 2u8
+    assert ui.Landmark.Main.raw() == 3u8
+    assert ui.Landmark.Search.raw() == 4u8
+    assert ui.Landmark.Complementary.raw() == 5u8
+    assert ui.Landmark.ContentInfo.raw() == 6u8
+    assert ui.Landmark.Banner.raw() == 7u8
+
+    let app = RolesApp {}
+    let w = ui.Scene.open<u64>(128u64, 400.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, roles_app_draw)
+
+    let root = ui.key("rroot")
+    assert w.a11y.speak(root.child("h_main")) == "Overview, heading, level 2"
+    assert w.a11y.speak(root.child("h_lo")) == "ClampedLow, heading, level 1"
+    assert w.a11y.speak(root.child("h_hi")) == "ClampedHigh, heading, level 6"
+    assert w.a11y.speak(root.child("mn").child("mi")) == "Open File, menu item"
+
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(64u64)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(512u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+
+    let checks: u64 = 0u64
+    for n in nodes {
+        if n.id == root.bits { assert n.role == Role.Group.raw() && n.pos_in_set == 7u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("h_main").bits { assert n.role == Role.Heading.raw() && n.pos_in_set == 2u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("h_lo").bits { assert n.role == Role.Heading.raw() && n.pos_in_set == 1u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("h_hi").bits { assert n.role == Role.Heading.raw() && n.pos_in_set == 6u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("sl").bits { assert n.role == Role.Slider.raw(); checks += 1 }
+        else if n.id == root.child("sp").bits { assert n.role == Role.Splitter.raw(); checks += 1 }
+        else if n.id == root.child("lnk").bits { assert n.role == Role.Link.raw(); checks += 1 }
+        else if n.id == root.child("pic").bits { assert n.role == Role.Image.raw(); checks += 1 }
+        else if n.id == root.child("cb").bits { assert n.role == Role.Checkbox.raw() && (n.flags & ui.CHECKED) != 0u8; checks += 1 }
+        else if n.id == root.child("rg").bits { assert n.role == Role.RadioGroup.raw(); checks += 1 }
+        else if n.id == root.child("rg").child("opt1").bits { assert n.role == Role.Radio.raw() && (n.flags & ui.SELECTED) != 0u8; checks += 1 }
+        else if n.id == root.child("mn").bits { assert n.role == Role.Menu.raw(); checks += 1 }
+        else if n.id == root.child("mn").child("mi").bits { assert n.role == Role.MenuItem.raw(); checks += 1 }
+        else if n.id == root.child("pop").bits { assert n.role == Role.PopUpButton.raw(); checks += 1 }
+        else if n.id == root.child("prog").bits { assert n.role == Role.Progress.raw(); checks += 1 }
+        else if n.id == root.child("lm_nav").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 2u32; checks += 1 }
+        else if n.id == root.child("lm_main").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 3u32; checks += 1 }
+        else if n.id == root.child("lm_search").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 4u32; checks += 1 }
+        else if n.id == root.child("lm_comp").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 5u32; checks += 1 }
+        else if n.id == root.child("lm_info").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 6u32; checks += 1 }
+        else if n.id == root.child("lm_reg").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 1u32; checks += 1 }
+        else if n.id == root.child("lm_plain_nav").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 0u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("lm_plain_hdr").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 0u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("plain_id").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 0u32; checks += 1 }
+        else if n.id == root.child("ovr_list").child("row_h").bits { assert n.role == Role.Heading.raw() && n.pos_in_set == 2u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("ovr_list").child("row_lm").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 5u32 && n.set_size == 0u32; checks += 1 }
+        else if n.id == root.child("mgrp").bits { assert n.role == Role.Group.raw() && n.pos_in_set == 5u32; checks += 1 }
+        else if n.id == root.child("mgrp").child("mh").bits { assert n.role == Role.Heading.raw() && n.pos_in_set == 3u32; checks += 1 }
+        else if n.id == root.child("mgrp").child("msp").bits { assert n.role == Role.Splitter.raw(); checks += 1 }
+    }
+    assert checks == 29u64
+
+    // Changing heading level and explicit role triggers incremental diffs while memo replay stays intact.
+    ui.dispatch_with(mut w, mut app, 1u64, roles_app_draw, roles_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, roles_app_draw)
+    let _ = w.a11y.pack_update(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 1u64 && nodes[0u64].id == root.child("h_main").bits && nodes[0u64].pos_in_set == 4u32
+
+    ui.dispatch_with(mut w, mut app, 2u64, roles_app_draw, roles_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, roles_app_draw)
+    let _ = w.a11y.pack_update(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 1u64 && nodes[0u64].id == root.child("cb").bits && nodes[0u64].role == Role.Radio.raw()
+
+    // In-place mark mutations (a11y_role, heading_level, landmark_kind) must bust mark_signature
+    // so paint-only Access.sync(laid_out = false) rebuilds and emits incremental updates.
+    let .Some(h_ix) = w.slab.v.decl.find(root.child("h_main")) else { assert false; return }
+    let .Some(sl_ix) = w.slab.v.decl.find(root.child("sl")) else { assert false; return }
+    let .Some(lm_ix) = w.slab.v.decl.find(root.child("lm_nav")) else { assert false; return }
+    let sig0 = mark_signature(w.slab.v.decl)
+    for k in 0u64..w.slab.v.decl.marks.len() {
+        if w.slab.v.decl.marks[k].node == h_ix && w.slab.v.decl.marks[k].heading_level != 0u8 {
+            w.slab.v.decl.marks[k].heading_level = 5u8
+        }
+    }
+    assert mark_signature(w.slab.v.decl) != sig0
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, false)
+    let _ = w.a11y.pack_update(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 1u64 && nodes[0u64].id == root.child("h_main").bits && nodes[0u64].pos_in_set == 5u32
+
+    let sig1 = mark_signature(w.slab.v.decl)
+    for k in 0u64..w.slab.v.decl.marks.len() {
+        if w.slab.v.decl.marks[k].node == sl_ix && w.slab.v.decl.marks[k].a11y_role is .Some(_) {
+            w.slab.v.decl.marks[k].a11y_role = .Some(Role.Progress)
+        }
+    }
+    assert mark_signature(w.slab.v.decl) != sig1
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, false)
+    let _ = w.a11y.pack_update(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 1u64 && nodes[0u64].id == root.child("sl").bits && nodes[0u64].role == Role.Progress.raw()
+
+    let sig2 = mark_signature(w.slab.v.decl)
+    for k in 0u64..w.slab.v.decl.marks.len() {
+        if w.slab.v.decl.marks[k].node == lm_ix && !(w.slab.v.decl.marks[k].landmark_kind is ui.Landmark.None) {
+            w.slab.v.decl.marks[k].landmark_kind = ui.Landmark.Banner
+        }
+    }
+    assert mark_signature(w.slab.v.decl) != sig2
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, false)
+    let _ = w.a11y.pack_update(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 1u64 && nodes[0u64].id == root.child("lm_nav").bits && nodes[0u64].pos_in_set == 7u32
+
+    // Verify memoized section survived both replays with exact landmark, heading level, and splitter role.
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let memo_ok: u64 = 0u64
+    for n in nodes {
+        if n.id == root.child("mgrp").bits && n.pos_in_set == 5u32 { memo_ok += 1 }
+        if n.id == root.child("mgrp").child("mh").bits && n.role == Role.Heading.raw() && n.pos_in_set == 3u32 { memo_ok += 1 }
+        if n.id == root.child("mgrp").child("msp").bits && n.role == Role.Splitter.raw() { memo_ok += 1 }
+    }
+    assert memo_ok == 3u64
+}

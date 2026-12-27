@@ -1979,6 +1979,95 @@ static _Thread_local int      tl_test_ime_skip_hits = 0;
 static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 #endif
 
+@interface UiContentView : NSView
+@property (nonatomic, assign) uint64_t shellHandle;
+@end
+
+@implementation UiContentView
+// Hosted NSViews claimed by an inline UI_A11Y_ROLE_EMBED element are vended directly inside
+// that Embed element's accessibilityChildren; filter them out of self.subviews before
+// NSAccessibilityUnignoredChildren so both NSControl cells (e.g. NSSecureTextFieldCell) and
+// NSView containers (e.g. NSScrollView) are visited once in logical reading order.
+- (NSArray *)accessibilityChildren {
+    NSArray<NSView *> *subs = self.subviews;
+    if (subs.count == 0) return [super accessibilityChildren];
+    NSMutableArray<NSView *> *unclaimed = nil;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s) {
+            pthread_mutex_lock(&s->a11y_mu);
+            if (s->a11y) {
+                for (NSUInteger i = 0; i < subs.count; i++) {
+                    NSView *sub = subs[i];
+                    if (ui_mac_a11y_claims_view(s->a11y, (__bridge void *)sub)) {
+                        if (!unclaimed) {
+                            unclaimed = [NSMutableArray arrayWithCapacity:subs.count - 1];
+                            for (NSUInteger j = 0; j < i; j++) [unclaimed addObject:subs[j]];
+                        }
+                    } else if (unclaimed) {
+                        [unclaimed addObject:sub];
+                    }
+                }
+            }
+            pthread_mutex_unlock(&s->a11y_mu);
+        }
+    }
+    if (!unclaimed) return [super accessibilityChildren];
+    return NSAccessibilityUnignoredChildren(unclaimed);
+}
+
+// AppKit retains explicit setAccessibilityParent: overrides even after a view leaves its prior
+// window, so refresh any unclaimed subview whose cached parent no longer matches this window.
+- (void)didAddSubview:(NSView *)subview {
+    [super didAddSubview:subview];
+    if (!subview || !self.window) return;
+    id expected = NSAccessibilityUnignoredAncestor(self);
+    if (!expected) return;
+    bool claimed = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s) {
+            pthread_mutex_lock(&s->a11y_mu);
+            if (s->a11y) claimed = ui_mac_a11y_claims_view(s->a11y, (__bridge void *)subview);
+            pthread_mutex_unlock(&s->a11y_mu);
+        }
+    }
+    if (!claimed && [subview accessibilityParent] != expected) {
+        [subview setAccessibilityParent:expected];
+    }
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (!self.window) return;
+    id expected = NSAccessibilityUnignoredAncestor(self);
+    if (!expected) return;
+    NSArray<NSView *> *subs = self.subviews;
+    if (subs.count == 0) return;
+    NSMutableArray<NSView *> *toRefresh = nil;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s) {
+            pthread_mutex_lock(&s->a11y_mu);
+            for (NSView *sub in subs) {
+                if (!s->a11y || !ui_mac_a11y_claims_view(s->a11y, (__bridge void *)sub)) {
+                    if (!toRefresh) toRefresh = [NSMutableArray arrayWithCapacity:subs.count];
+                    [toRefresh addObject:sub];
+                }
+            }
+            pthread_mutex_unlock(&s->a11y_mu);
+        } else {
+            toRefresh = [subs mutableCopy];
+        }
+    }
+    for (NSView *sub in toRefresh) {
+        if ([sub accessibilityParent] != expected) {
+            [sub setAccessibilityParent:expected];
+        }
+    }
+}
+@end
+
 @interface UiMetalView : NSView <NSTextInputClient> {
     NSTrackingArea *_trackingArea;
 }
@@ -3392,6 +3481,9 @@ static void detach_appkit(MacShell *s) {
     if (s->a11y) ui_mac_a11y_detach(s->a11y);
     pthread_mutex_unlock(&s->a11y_mu);
     if (s->delegate) s->delegate.shellHandle = 0uLL;
+    if (s->window && [s->window.contentView isKindOfClass:[UiContentView class]]) {
+        ((UiContentView *)s->window.contentView).shellHandle = 0uLL;
+    }
     if ([s->metal_view isKindOfClass:[UiMetalView class]]) ((UiMetalView *)s->metal_view).shellHandle = 0uLL;
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
     if (s->window) {
@@ -3584,7 +3676,12 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     MacShell *s = calloc(1, sizeof(MacShell));
     if (!s) return 0;
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
-    if (pthread_mutex_init(&s->a11y_mu, NULL) != 0) { pthread_mutex_destroy(&s->mu); free(s); return 0; }
+    pthread_mutexattr_t a11y_attr;
+    if (pthread_mutexattr_init(&a11y_attr) != 0) { pthread_mutex_destroy(&s->mu); free(s); return 0; }
+    pthread_mutexattr_settype(&a11y_attr, PTHREAD_MUTEX_RECURSIVE);
+    int a11y_rc = pthread_mutex_init(&s->a11y_mu, &a11y_attr);
+    pthread_mutexattr_destroy(&a11y_attr);
+    if (a11y_rc != 0) { pthread_mutex_destroy(&s->mu); free(s); return 0; }
     if (pthread_cond_init(&s->cv, NULL) != 0) { pthread_mutex_destroy(&s->a11y_mu); pthread_mutex_destroy(&s->mu); free(s); return 0; }
     ui_shell_core_init(&s->core, false);
     bool start_hidden = (kind & UI_WINDOW_START_HIDDEN) != 0;
@@ -3750,7 +3847,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         win.delegate = del;
         [win center];
 
-        NSView *root = [[NSView alloc] initWithFrame:rect];
+        UiContentView *root = [[UiContentView alloc] initWithFrame:rect];
+        root.shellHandle = handle;
         root.wantsLayer = YES;
         win.contentView = root;
 

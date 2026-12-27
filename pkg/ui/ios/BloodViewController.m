@@ -42,6 +42,23 @@ static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node) {
                 traits |= UIAccessibilityTraitToggleButton;
             }
         }
+    } else if (node->role == UI_A11Y_ROLE_CHECKBOX) {
+        traits = UIAccessibilityTraitButton;
+        if (@available(iOS 17.0, *)) {
+            traits |= UIAccessibilityTraitToggleButton;
+        }
+    } else if (node->role == UI_A11Y_ROLE_RADIO ||
+               node->role == UI_A11Y_ROLE_MENU_ITEM ||
+               node->role == UI_A11Y_ROLE_POPUP_BUTTON) {
+        traits = UIAccessibilityTraitButton;
+    } else if (node->role == UI_A11Y_ROLE_LINK) {
+        traits = UIAccessibilityTraitLink;
+    } else if (node->role == UI_A11Y_ROLE_HEADING) {
+        traits = UIAccessibilityTraitHeader;
+    } else if (node->role == UI_A11Y_ROLE_IMAGE) {
+        traits = UIAccessibilityTraitImage;
+    } else if (node->role == UI_A11Y_ROLE_PROGRESS) {
+        traits = UIAccessibilityTraitUpdatesFrequently;
     }
     if (node->flags & UI_A11Y_FLAG_DISABLED) traits |= UIAccessibilityTraitNotEnabled;
     if (node->flags & (UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED)) traits |= UIAccessibilityTraitSelected;
@@ -50,7 +67,8 @@ static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node) {
 
 @implementation BloodElement
 - (BOOL)accessibilityActivate {
-    if (!(self.accessibilityTraits & UIAccessibilityTraitButton) ||
+    if ((!(self.accessibilityTraits & UIAccessibilityTraitButton) &&
+         !(self.accessibilityTraits & UIAccessibilityTraitLink)) ||
         (self.accessibilityTraits & UIAccessibilityTraitNotEnabled)) return NO;
     BloodSurface *surface = self.accessibilityContainer;
     if (surface.elements[@(_node)] != self) return NO;

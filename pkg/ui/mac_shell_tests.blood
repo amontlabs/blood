@@ -636,7 +636,7 @@ test "macOS native host source contracts, shared ui_host_table wiring, and zero 
         assert !ax.contains("sortedArrayUsingSelector:@selector(compare:)")
         assert ax.contains("cur.parentId = 0uLL;")
         assert ax.contains("bool did_focus_change = (next_focus != prev_focus) || (next_focus_el != prev_focus_el);")
-        assert ax.contains("if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;")
+        assert ax.contains("if (role_uses_title(self.roleRaw)) return nil;")
 
         // Single-pass generic-naming check (each file read once instead of across multiple tests).
         let banned: Vec<str> = ["Knife", "knife", "Flit", "flit", "camera", "Camera"]

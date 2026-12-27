@@ -175,6 +175,17 @@ export const ROLE = Object.freeze({
   switch: 9,
   dialog: 10,
   embed: 11,
+  slider: 12,
+  splitter: 13,
+  link: 14,
+  image: 15,
+  checkbox: 16,
+  radio: 17,
+  radioGroup: 18,
+  menu: 19,
+  menuItem: 20,
+  popUpButton: 21,
+  progress: 22,
 })
 
 export const A11Y_FLAG = Object.freeze({

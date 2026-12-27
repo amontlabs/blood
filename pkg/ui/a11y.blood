@@ -7,7 +7,7 @@
 namespace ui.engine
 
 /// What a node is to a screen reader. A list's rows are `ListItem`s and its pinned group
-/// header a `Heading`; spacers are not in the tree.
+/// header a `Heading`; spacers are not in the tree unless explicitly identified or assigned a role.
 @derive(Eq, Show, std.Name, Copy)
 pub enum Role {
     Group
@@ -26,6 +26,21 @@ pub enum Role {
     Switch
     Dialog
     Embed
+    Slider
+    Splitter
+    Link
+    Image
+    Checkbox
+    @std.Name(text: "radio button")
+    Radio
+    @std.Name(text: "radio group")
+    RadioGroup
+    Menu
+    @std.Name(text: "menu item")
+    MenuItem
+    @std.Name(text: "pop-up button")
+    PopUpButton
+    Progress
 }
 
 /// Wire discriminant of `Role` matching `UI_A11Y_ROLE_*` in `ui_host_abi.h`.
@@ -44,6 +59,17 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
         ui.engine.Role.Switch => 9u8
         ui.engine.Role.Dialog => 10u8
         ui.engine.Role.Embed => 11u8
+        ui.engine.Role.Slider => 12u8
+        ui.engine.Role.Splitter => 13u8
+        ui.engine.Role.Link => 14u8
+        ui.engine.Role.Image => 15u8
+        ui.engine.Role.Checkbox => 16u8
+        ui.engine.Role.Radio => 17u8
+        ui.engine.Role.RadioGroup => 18u8
+        ui.engine.Role.Menu => 19u8
+        ui.engine.Role.MenuItem => 20u8
+        ui.engine.Role.PopUpButton => 21u8
+        ui.engine.Role.Progress => 22u8
     }
 }
 
@@ -83,6 +109,35 @@ pub const SELECTED: u8 = 4u8
 pub const DISABLED: u8 = 8u8
 pub const SELECTABLE: u8 = 16u8
 pub const READ_ONLY: u8 = 32u8
+
+/// Semantic landmark kind carried in `A11yNode.pos_in_set` on `Role.Group` nodes (`set_size == 0`)
+/// for VoiceOver's Landmarks rotor without growing `A11yNode`.
+@derive(Eq, Show, Copy)
+pub enum Landmark {
+    None
+    Region
+    Navigation
+    Main
+    Search
+    Complementary
+    ContentInfo
+    Banner
+}
+
+/// Wire discriminant of `Landmark` matching `UI_A11Y_LANDMARK_*` in `ui_host_abi.h`.
+@budget(max_heap_allocs: 0)
+pub fn Landmark.raw(k: ui.Landmark) -> u8 {
+    match k {
+        ui.Landmark.None => 0u8
+        ui.Landmark.Region => 1u8
+        ui.Landmark.Navigation => 2u8
+        ui.Landmark.Main => 3u8
+        ui.Landmark.Search => 4u8
+        ui.Landmark.Complementary => 5u8
+        ui.Landmark.ContentInfo => 6u8
+        ui.Landmark.Banner => 7u8
+    }
+}
 
 namespace ui.engine
 
@@ -892,6 +947,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_draggable = false
         let is_input_handler = false
         let field_label = Option<(u32, u32)>.None
+        let explicit_role = Option<ui.engine.Role>.None
+        let heading_level: u8 = 0u8
+        let landmark_kind = ui.Landmark.None
         let flags: u8 = 0u8
         let vat: u32 = 0u32
         let vlen: u32 = 0u32
@@ -911,6 +969,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_handler
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
+                if mk.a11y_role is .Some(er) { explicit_role = .Some(er) }
+                if mk.heading_level > 0u8 { heading_level = mk.heading_level }
+                if !(mk.landmark_kind is ui.Landmark.None) { landmark_kind = mk.landmark_kind }
                 flags = flags | mk.flags
                 if mk.value_len > 0u32 {
                     vat = mk.value_at
@@ -1023,7 +1084,14 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) && ((decl.has_routes && is_input_handler) || aid_len > 0u16 || albl_len > 0u32) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if explicit_role is .Some(er) {
+                .Some(er)
+            } else if (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon)
+                && ((decl.has_routes && is_input_handler) || aid_len > 0u16 || albl_len > 0u32 || !(landmark_kind is ui.Landmark.None)) {
+                .Some(ui.engine.Role.Group)
+            } else {
+                .None
+            }
         }
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
@@ -1050,11 +1118,28 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 (decl.text_at[i], raw_llen)
             }
             let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
-            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
+            let final_role = if field_label is .Some(_) {
+                ui.engine.Role.TextField
+            } else if explicit_role is .Some(er) {
+                er
+            } else if is_switch {
+                ui.engine.Role.Switch
+            } else if is_dialog {
+                ui.engine.Role.Dialog
+            } else {
+                value
+            }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let (istart, icopied) = if aid_len == 0u16 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, aid_at, aid_len.to_u32()) }
-            let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
-            let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
+            let (pos, of): (u64, u64) = if final_role is ui.engine.Role.Heading && heading_level > 0u8 {
+                (heading_level.to_u64(), 0u64)
+            } else if final_role is ui.engine.Role.ListItem && seat is ui.engine.Seat.Row { pos, of } {
+                (pos, of)
+            } else if final_role is ui.engine.Role.Group && !(landmark_kind is ui.Landmark.None) {
+                (landmark_kind.raw().to_u64(), 0u64)
+            } else {
+                (0u64, 0u64)
+            }
             let id = decl.id[i]
             if id == voice { saw_voice = true }
             a.curr.ids.push(id)
@@ -1083,7 +1168,12 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 && vlen == 0u32
                 && field_label is .None
                 && !is_dialog
-                && final_role is ui.engine.Role.Button
+                && (final_role is ui.engine.Role.Button
+                    | ui.engine.Role.Link
+                    | ui.engine.Role.Checkbox
+                    | ui.engine.Role.Radio
+                    | ui.engine.Role.MenuItem
+                    | ui.engine.Role.PopUpButton)
                 && !(k is ui.engine.Kind.List { at: _ } | ui.engine.Kind.Grid { at: _, cols: _ })
                 && !ui.engine.is_modal_backdrop(decl, i)
                 && sem_ix < ui.NO_NODE.to_u64()
@@ -1223,6 +1313,11 @@ pub fn Access.begin(mut a: ui.engine.Access) {
 fn mark_signature(decl: Decl) -> u64 {
     let h = decl.marks.len()
     for mark in decl.marks {
+        let role_tag: u64 = match mark.a11y_role {
+            .Some(r) => r.raw().to_u64() + 1u64
+            .None => 0u64
+        }
+        let sem_extra = (role_tag << 16u64) | (mark.heading_level.to_u64() << 8u64) | mark.landmark_kind.raw().to_u64()
         let bits: u64 = (if mark.is_switch { 1u64 } else { 0u64 })
             | (if mark.is_dialog { 2u64 } else { 0u64 })
             | (if mark.multiline_field { 4u64 } else { 0u64 })
@@ -1232,8 +1327,12 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.input_handler { 64u64 } else { 0u64 })
             | (if mark.a11y_id_len != 0u16 { 128u64 } else { 0u64 })
             | (if mark.a11y_label_len != 0u32 { 256u64 } else { 0u64 })
+            | (if sem_extra != 0u64 { 512u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
         h = (h ^ ((mark.flags.to_u64() << 10u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        if sem_extra != 0u64 {
+            h = (h ^ sem_extra).wrapping_mul(std.hash.FNV_PRIME)
+        }
         if mark.field_label is .Some((lat, llen)) {
             h = (h ^ llen.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             if llen != 0u32 {
@@ -1435,6 +1534,10 @@ pub fn Access.speak(a: ui.engine.Access, id: ui.Id) -> str {
         if (value.flags & ui.SELECTED) != 0u8 { out.push(", selected") }
         if (value.flags & ui.DISABLED) != 0u8 { out.push(", dimmed") }
         if (value.flags & ui.READ_ONLY) != 0u8 { out.push(", read-only") }
+        if value.role is ui.engine.Role.Heading && value.pos_in_set > 0u64 && value.set_size == 0u64 {
+            out.push(", level ")
+            out.push_u64(value.pos_in_set)
+        }
         if value.set_size > 0 {
             out.push(", ")
             out.push_u64(value.pos_in_set)

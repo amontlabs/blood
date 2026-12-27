@@ -5441,6 +5441,56 @@ function makeMockWindow() {
     assert.equal(i2.readOnly, false)
     assert.equal(b1.readOnly, false)
 
+    // Expanded roles 12..22: checkbox, radio, link, menuitem, popup button, slider, splitter, image, progress.
+    const roleCtrl = (id, role, flags, name, value = '') => ({
+      id, role, flags, value, name, posInSet: 0, setSize: 0, rect: [0, 0, 80, 24],
+    })
+    sync(frame([
+      roleCtrl(20n, ROLE.checkbox, A11Y_FLAG.checked | A11Y_FLAG.expanded, 'Sync'),
+      roleCtrl(21n, ROLE.checkbox, 0, 'Tri', 'mixed'),
+      roleCtrl(22n, ROLE.checkbox, 0, 'Off'),
+      roleCtrl(23n, ROLE.radio, A11Y_FLAG.selected, 'Opt A'),
+      roleCtrl(24n, ROLE.radio, 0, 'Opt B'),
+      roleCtrl(25n, ROLE.link, A11Y_FLAG.expanded, 'Docs'),
+      roleCtrl(26n, ROLE.menuItem, 0, 'Copy'),
+      roleCtrl(27n, ROLE.popUpButton, A11Y_FLAG.expanded, 'Theme'),
+      roleCtrl(28n, ROLE.slider, 0, 'Volume', '0.5'),
+      roleCtrl(29n, ROLE.splitter, 0, 'Resize'),
+      roleCtrl(30n, ROLE.image, 0, 'Logo'),
+      roleCtrl(31n, ROLE.progress, 0, 'Loading', '0.75'),
+    ], 0n), false)
+    const [c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31] = access.children
+    assert.equal(c20.role, 'checkbox')
+    assert.equal(c20.ariaChecked, 'true')
+    assert.equal(c20.getAttribute('aria-expanded'), null)
+    assert.equal(c21.role, 'checkbox')
+    assert.equal(c21.ariaChecked, 'mixed')
+    assert.equal(c21.getAttribute('aria-description'), null)
+    assert.equal(c22.role, 'checkbox')
+    assert.equal(c22.ariaChecked, 'false')
+    assert.equal(c23.role, 'radio')
+    assert.equal(c23.ariaChecked, 'true')
+    assert.equal(c24.role, 'radio')
+    assert.equal(c24.ariaChecked, 'false')
+    assert.equal(c25.role, 'link')
+    assert.equal(c25.getAttribute('aria-expanded'), 'true')
+    assert.equal(c26.role, 'menuitem')
+    assert.equal(c27.role, undefined)
+    assert.equal(c27.getAttribute('aria-haspopup'), 'menu')
+    assert.equal(c27.getAttribute('aria-expanded'), 'true')
+    assert.equal(c28.role, 'slider')
+    assert.equal(c29.role, 'separator')
+    assert.equal(c30.role, 'img')
+    assert.equal(c31.role, 'progressbar')
+    // Role transition checkbox -> link clears stale aria-checked, and link -> button clears role.
+    sync(frame([roleCtrl(20n, ROLE.link, 0, 'Docs')], 0n), false)
+    assert.equal(c20.role, 'link')
+    assert.equal(c20.ariaChecked, null)
+    assert.equal(c20.getAttribute('aria-checked'), null)
+    sync(frame([btn(20n, 0, 'Docs')], 0n), false)
+    assert.equal(c20.role, null)
+    assert.equal(c20.getAttribute('role'), null)
+
     // READ_ONLY sets native readOnly on inputs without disabling them, and never touches buttons.
     sync(frame([
       btn(1n, A11Y_FLAG.readOnly, 'Menu'),

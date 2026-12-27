@@ -48,19 +48,30 @@ static char *dup_utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 static const char *atspi_role_name(uint8_t role) {
     switch (role) {
-        case UI_A11Y_ROLE_GROUP:       return "panel";
-        case UI_A11Y_ROLE_GRID:        return "table";
-        case UI_A11Y_ROLE_SCROLL_VIEW: return "scroll pane";
-        case UI_A11Y_ROLE_LIST:        return "list";
-        case UI_A11Y_ROLE_LIST_ITEM:   return "list item";
-        case UI_A11Y_ROLE_HEADING:     return "heading";
-        case UI_A11Y_ROLE_LABEL:       return "label";
-        case UI_A11Y_ROLE_BUTTON:      return "push button";
-        case UI_A11Y_ROLE_TEXT_FIELD:  return "entry";
-        case UI_A11Y_ROLE_SWITCH:      return "check box";
-        case UI_A11Y_ROLE_DIALOG:      return "dialog";
-        case UI_A11Y_ROLE_EMBED:       return "embedded";
-        default:                       return "panel";
+        case UI_A11Y_ROLE_GROUP:        return "panel";
+        case UI_A11Y_ROLE_GRID:         return "table";
+        case UI_A11Y_ROLE_SCROLL_VIEW:  return "scroll pane";
+        case UI_A11Y_ROLE_LIST:         return "list";
+        case UI_A11Y_ROLE_LIST_ITEM:    return "list item";
+        case UI_A11Y_ROLE_HEADING:      return "heading";
+        case UI_A11Y_ROLE_LABEL:        return "label";
+        case UI_A11Y_ROLE_BUTTON:       return "push button";
+        case UI_A11Y_ROLE_TEXT_FIELD:   return "entry";
+        case UI_A11Y_ROLE_SWITCH:       return "check box";
+        case UI_A11Y_ROLE_DIALOG:       return "dialog";
+        case UI_A11Y_ROLE_EMBED:        return "embedded";
+        case UI_A11Y_ROLE_SLIDER:       return "slider";
+        case UI_A11Y_ROLE_SPLITTER:     return "split pane";
+        case UI_A11Y_ROLE_LINK:         return "link";
+        case UI_A11Y_ROLE_IMAGE:        return "image";
+        case UI_A11Y_ROLE_CHECKBOX:     return "check box";
+        case UI_A11Y_ROLE_RADIO:        return "radio button";
+        case UI_A11Y_ROLE_RADIO_GROUP:  return "panel";
+        case UI_A11Y_ROLE_MENU:         return "menu";
+        case UI_A11Y_ROLE_MENU_ITEM:    return "menu item";
+        case UI_A11Y_ROLE_POPUP_BUTTON: return "combo box";
+        case UI_A11Y_ROLE_PROGRESS:     return "progress bar";
+        default:                        return "panel";
     }
 }
 
@@ -165,11 +176,13 @@ bool ui_linux_a11y_update(
             added = true;
         }
         UiLinuxA11yEntry *e = &a->entries[ix];
-        // A switch reports AT-SPI's check box role; its checked state rides the existing
-        // StateChanged signal (the same path as focus) because this adapter has no action path.
+        // Switches and checkboxes report AT-SPI's check box role; their checked/indeterminate
+        // state (and radio button checked/selected state) rides the existing StateChanged signal.
         bool was_checked = !added && (e->node.flags & UI_A11Y_FLAG_CHECKED) != 0u;
         bool was_mixed = !added && !was_checked && e->value && strcmp(e->value, "mixed") == 0;
+        bool was_radio_checked = !added && (e->node.flags & (UI_A11Y_FLAG_CHECKED | UI_A11Y_FLAG_SELECTED)) != 0u;
         bool is_checked = (n->flags & UI_A11Y_FLAG_CHECKED) != 0u;
+        bool is_radio_checked = (n->flags & (UI_A11Y_FLAG_CHECKED | UI_A11Y_FLAG_SELECTED)) != 0u;
         free(e->label);
         free(e->value);
         e->node = *n;
@@ -183,11 +196,15 @@ bool ui_linux_a11y_update(
             format_node_path(path, sizeof(path), n->id);
             (void)emit_atspi_signal(a->bus, path, "PropertyChange", atspi_role_name(n->role), 0, 0);
         }
-        if (n->role == UI_A11Y_ROLE_SWITCH && (added || was_checked != is_checked)) {
+        bool is_toggle = (n->role == UI_A11Y_ROLE_SWITCH || n->role == UI_A11Y_ROLE_CHECKBOX);
+        if (is_toggle && (added || was_checked != is_checked)) {
             format_node_path(path, sizeof(path), n->id);
             (void)emit_atspi_signal(a->bus, path, "StateChanged", "checked", is_checked ? 1 : 0, 0);
+        } else if (n->role == UI_A11Y_ROLE_RADIO && (added || was_radio_checked != is_radio_checked)) {
+            format_node_path(path, sizeof(path), n->id);
+            (void)emit_atspi_signal(a->bus, path, "StateChanged", "checked", is_radio_checked ? 1 : 0, 0);
         }
-        if (n->role == UI_A11Y_ROLE_SWITCH && (added ? is_mixed : was_mixed != is_mixed)) {
+        if (is_toggle && (added ? is_mixed : was_mixed != is_mixed)) {
             format_node_path(path, sizeof(path), n->id);
             (void)emit_atspi_signal(a->bus, path, "StateChanged", "indeterminate", is_mixed ? 1 : 0, 0);
         }

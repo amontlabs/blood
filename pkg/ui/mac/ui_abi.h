@@ -51,12 +51,13 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *msl_src, uint64_t msl_len, const char *fn_name, uint64_t fn_len);
 uint32_t blood_mac_register_material_metallib(uint64_t host, uint32_t slot, const uint8_t *data, size_t len, const char *frag_name, size_t frag_len);
 
-// Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
+// Native macOS accessibility adapter internal C interface (a11y_mac.m <-> shell_mac.m).
 // UI_A11Y_ACT_CANCEL is macOS-internal (AXCancel on Role.Dialog, translated to UI_KEY_ESCAPE in shell_mac.m).
 #define UI_A11Y_ACT_CANCEL 4u
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx);
+void       ui_mac_a11y_set_shell_handle(UiMacA11y *a, uint64_t host);
 void       ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale);
 bool       ui_mac_a11y_update(
     UiMacA11y *a,
@@ -66,6 +67,7 @@ bool       ui_mac_a11y_update(
     uint64_t focus_id, bool focus_changed
 );
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
+void       ui_mac_a11y_notify_selected_text_changed(UiMacA11y *a, uint64_t node_id);
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
 void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
@@ -76,6 +78,30 @@ bool       ui_mac_a11y_claims_view(UiMacA11y *a, void *ns_view);
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
 void       ui_mac_a11y_detach(UiMacA11y *a);
 void       ui_mac_a11y_destroy(UiMacA11y *a);
+
+// macOS shell text-context bridge for a11y_mac.m (handle-borrowed, lock-ordered).
+uint64_t   ui_mac_shell_handle_for_view(void *ns_view);
+bool       ui_mac_shell_a11y_can_edit_node(uint64_t host, uint64_t node_id);
+void      *ui_mac_shell_a11y_copy_text(uint64_t host, uint64_t node_id);
+bool       ui_mac_shell_a11y_get_selection(
+    uint64_t host, uint64_t node_id, bool is_focused,
+    size_t *loc_u16_out, size_t *len_u16_out,
+    void **selected_cfstr_out, bool *from_ime_cursor_out
+);
+bool       ui_mac_shell_a11y_frame_for_range(
+    uint64_t host, uint64_t node_id,
+    size_t loc_u16, size_t len_u16,
+    double clip_x, double clip_y, double clip_w, double clip_h,
+    double out_rect[4]
+);
+bool       ui_mac_shell_a11y_set_selected_range(
+    uint64_t host, uint64_t node_id,
+    size_t loc_u16, size_t len_u16
+);
+bool       ui_mac_shell_a11y_replace_text(
+    uint64_t host, uint64_t node_id,
+    void *cf_str, bool replace_all
+);
 
 // Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 typedef struct UiMetal UiMetal;

@@ -28,6 +28,7 @@
 #import <AppKit/NSScrollView.h>
 #import <AppKit/NSSecureTextField.h>
 #import <AppKit/NSTextInputClient.h>
+#import <AppKit/NSTextInputContext.h>
 #import <AppKit/NSTextView.h>
 #import <AppKit/NSUserInterfaceValidation.h>
 #import <AppKit/NSView.h>
@@ -3664,6 +3665,7 @@ extern bool ui_shell_test_async_wakes(void);
 extern bool ui_shell_test_icon_ready_wake(void);
 extern bool ui_shell_test_ime_repeat(void);
 extern bool ui_shell_test_modal_present_no_glyph_budget(void);
+extern uint64_t ui_shell_test_a11y_selected_text_notifications(uint64_t host);
 #endif
 
 // Exercises UiWinDelegate's failed full-screen transition callbacks without touching WindowServer.
@@ -6131,6 +6133,998 @@ static bool verify_text_context(void) {
         return ok;
     }
 }
+
+typedef void (*SmokeDiscardImp)(id, SEL);
+static SmokeDiscardImp g_smoke_orig_discard_imp = NULL;
+static __unsafe_unretained NSTextInputContext *g_smoke_watch_input_ctx = nil;
+static uint32_t g_smoke_discard_hits = 0u;
+
+static void smoke_spy_discard_marked_text(id self, SEL _cmd) {
+    if (self == g_smoke_watch_input_ctx) g_smoke_discard_hits++;
+    if (g_smoke_orig_discard_imp) g_smoke_orig_discard_imp(self, _cmd);
+}
+
+static bool smoke_rect_valid_inside(NSRect r, NSRect container) {
+    if (!isfinite(r.origin.x) || !isfinite(r.origin.y) ||
+        !isfinite(r.size.width) || !isfinite(r.size.height)) return false;
+    if (!(r.size.width > 0.0 && r.size.height > 0.0)) return false;
+    return r.origin.x >= container.origin.x - 0.01 &&
+           r.origin.y >= container.origin.y - 0.01 &&
+           (r.origin.x + r.size.width) <= (container.origin.x + container.size.width) + 0.01 &&
+           (r.origin.y + r.size.height) <= (container.origin.y + container.size.height) + 0.01;
+}
+
+static bool verify_a11y_text(void) {
+    @autoreleasepool {
+        static const char title[] = "a11y-text-test";
+        uint64_t h = blood_ui_open(320, 180, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        if (!h) {
+            fprintf(stderr, "a11y_text failed: blood_ui_open returned 0\n");
+            return false;
+        }
+        NSWindow *win = (__bridge NSWindow *)blood_mac_nswindow(h);
+        Class mvCls = NSClassFromString(@"UiMetalView");
+        NSView<NSTextInputClient> *mv = nil;
+        if (win && mvCls) {
+            for (NSView *sub in win.contentView.subviews) {
+                if ([sub isKindOfClass:mvCls]) { mv = (NSView<NSTextInputClient> *)sub; break; }
+            }
+        }
+        if (!win || !mv) {
+            fprintf(stderr, "a11y_text failed: missing NSWindow or UiMetalView\n");
+            blood_ui_close(h);
+            return false;
+        }
+        (void)[win makeFirstResponder:mv];
+        NSTextInputContext *mv_ic = mv.inputContext;
+        Method discard_m = class_getInstanceMethod([NSTextInputContext class], @selector(discardMarkedText));
+        if (!mv_ic || !discard_m) {
+            fprintf(stderr, "a11y_text failed: missing NSTextInputContext/discardMarkedText\n");
+            blood_ui_close(h);
+            return false;
+        }
+        g_smoke_watch_input_ctx = mv_ic;
+        g_smoke_discard_hits = 0u;
+        g_smoke_orig_discard_imp = (SmokeDiscardImp)method_setImplementation(discard_m, (IMP)smoke_spy_discard_marked_text);
+
+        // String pool offsets:
+        // [0..5)="Input" [5..10)="stale" [10..15)="Other" [15..27)="other😀val" (5+4+3=12)
+        // [27..33)="Locked" [33..41)="readonly" [41..47)="Dimmed" [47..55)="disabled"
+        // [55..68)="hi\na😀b\nend" (3+6+4=13) [68..78)="Title 😀" (6+4=10)
+        // [78..82)="Save" [82..86)="Icon" [86..89)="Box" [89..94)="a\r\nb\n"
+        static const char pool[] =
+            "Input" "stale" "Other" "other\xF0\x9F\x98\x80val"
+            "Locked" "readonly" "Dimmed" "disabled"
+            "hi\na\xF0\x9F\x98\x80" "b\nend"
+            "Title \xF0\x9F\x98\x80"
+            "Save" "Icon" "Box" "a\r\nb\n";
+        const uint8_t *pb = (const uint8_t *)pool;
+        uint64_t plen = sizeof(pool) - 1u;
+
+        UiA11yNode nodes[10] = {
+            { .id = 0x501uLL, .parent = 0uLL, .x = 20.0f, .y = 14.0f, .w = 200.0f, .h = 24.0f,
+              .label_at = 0u, .label_len = 5u, .value_at = 5u, .value_len = 5u, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            { .id = 0x502uLL, .parent = 0uLL, .x = 20.0f, .y = 44.0f, .w = 200.0f, .h = 24.0f,
+              .label_at = 10u, .label_len = 5u, .value_at = 15u, .value_len = 12u, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            { .id = 0x503uLL, .parent = 0uLL, .x = 20.0f, .y = 74.0f, .w = 200.0f, .h = 24.0f,
+              .label_at = 27u, .label_len = 6u, .value_at = 33u, .value_len = 8u,
+              .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_READ_ONLY },
+            { .id = 0x504uLL, .parent = 0uLL, .x = 20.0f, .y = 104.0f, .w = 200.0f, .h = 24.0f,
+              .label_at = 41u, .label_len = 6u, .value_at = 47u, .value_len = 8u,
+              .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_DISABLED },
+            { .id = 0x505uLL, .parent = 0uLL, .x = 20.0f, .y = 134.0f, .w = 140.0f, .h = 24.0f,
+              .label_at = 55u, .label_len = 13u, .role = UI_A11Y_ROLE_LABEL },
+            { .id = 0x506uLL, .parent = 0uLL, .x = 170.0f, .y = 134.0f, .w = 120.0f, .h = 24.0f,
+              .label_at = 68u, .label_len = 10u, .pos_in_set = 2u, .role = UI_A11Y_ROLE_HEADING },
+            { .id = 0x507uLL, .parent = 0uLL, .x = 230.0f, .y = 14.0f, .w = 70.0f, .h = 24.0f,
+              .label_at = 78u, .label_len = 4u, .role = UI_A11Y_ROLE_BUTTON },
+            { .id = 0x508uLL, .parent = 0uLL, .x = 230.0f, .y = 44.0f, .w = 40.0f, .h = 40.0f,
+              .label_at = 82u, .label_len = 4u, .role = UI_A11Y_ROLE_IMAGE },
+            { .id = 0x509uLL, .parent = 0uLL, .x = 230.0f, .y = 90.0f, .w = 70.0f, .h = 30.0f,
+              .label_at = 86u, .label_len = 3u, .role = UI_A11Y_ROLE_GROUP },
+            { .id = 0x50AuLL, .parent = 0uLL, .x = 20.0f, .y = 158.0f, .w = 140.0f, .h = 20.0f,
+              .label_at = 89u, .label_len = 5u, .role = UI_A11Y_ROLE_LABEL },
+        };
+        bool ok = blood_ui_a11y_update(h, nodes, 10u, NULL, 0u, pb, plen, 0x501uLL, 1u) == 1uLL;
+        NSArray<NSAccessibilityElement *> *roots = [mv accessibilityChildren];
+        if (!ok || roots.count != 10u) {
+            fprintf(stderr, "a11y_text failed: setup roots=%lu\n", (unsigned long)roots.count);
+            g_smoke_watch_input_ctx = nil;
+            if (g_smoke_orig_discard_imp) {
+                (void)method_setImplementation(discard_m, (IMP)g_smoke_orig_discard_imp);
+                g_smoke_orig_discard_imp = NULL;
+            }
+            blood_ui_close(h);
+            return false;
+        }
+        NSAccessibilityElement *tf = roots[0];
+        NSAccessibilityElement *tf_other = roots[1];
+        NSAccessibilityElement *tf_ro = roots[2];
+        NSAccessibilityElement *tf_dis = roots[3];
+        NSAccessibilityElement *lbl = roots[4];
+        NSAccessibilityElement *hdg = roots[5];
+        NSAccessibilityElement *btn = roots[6];
+        NSAccessibilityElement *img = roots[7];
+        NSAccessibilityElement *grp = roots[8];
+        NSAccessibilityElement *lbl_crlf = roots[9];
+
+        // Sync live TextContext for focused field 0x501: "a😀b" (UTF-8 len 6, UTF-16 len 4), sel = "😀" [1..5).
+        const uint8_t emoji_bytes[] = "a\xF0\x9F\x98\x80" "b";
+        UiTextContext ctx = {
+            .id = 0x501uLL, .rev = 17uLL,
+            .x = 20.0f, .y = 14.0f, .h = 20.0f, .size_pt = 14.0f,
+            .sel_start = 1u, .sel_end = 5u, .face = 0u,
+            .flags = UI_TEXT_CTX_EDITABLE,
+        };
+        ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+        smoke_drain_all_events(h);
+
+        // (a) Role gating & range text queries (live TextContext, emoji surrogate safety, clamping,
+        //     location+length overflow, \r\n + trailing \n lines).
+        const SEL readSels[8] = {
+            @selector(accessibilityNumberOfCharacters),
+            @selector(accessibilityVisibleCharacterRange),
+            @selector(accessibilityStringForRange:),
+            @selector(accessibilityFrameForRange:),
+            @selector(accessibilitySelectedTextRange),
+            @selector(accessibilitySelectedText),
+            @selector(accessibilityRangeForLine:),
+            @selector(accessibilityLineForIndex:),
+        };
+        NSArray<NSAccessibilityElement *> *textEls = @[tf, tf_other, tf_ro, tf_dis, lbl, hdg, lbl_crlf];
+        NSArray<NSAccessibilityElement *> *nonTextEls = @[btn, img, grp];
+        for (NSAccessibilityElement *el in textEls) {
+            for (int i = 0; i < 8; i++) {
+                if (![el isAccessibilitySelectorAllowed:readSels[i]]) {
+                    fprintf(stderr, "a11y_text failed: text el %s disallowed read sel %s\n",
+                            el.accessibilityIdentifier.UTF8String, sel_getName(readSels[i]));
+                    ok = false;
+                }
+            }
+        }
+        for (NSAccessibilityElement *el in nonTextEls) {
+            for (int i = 0; i < 8; i++) {
+                if ([el isAccessibilitySelectorAllowed:readSels[i]]) {
+                    fprintf(stderr, "a11y_text failed: non-text el %s allowed read sel %s\n",
+                            el.accessibilityIdentifier.UTF8String, sel_getName(readSels[i]));
+                    ok = false;
+                }
+            }
+        }
+
+        if (ok) {
+            NSRange vis_tf = [tf accessibilityVisibleCharacterRange];
+            NSString *s_a = [tf accessibilityStringForRange:NSMakeRange(0, 1)];
+            NSString *s_em = [tf accessibilityStringForRange:NSMakeRange(1, 2)];
+            NSString *s_mid_hi = [tf accessibilityStringForRange:NSMakeRange(1, 1)];
+            NSString *s_mid_lo = [tf accessibilityStringForRange:NSMakeRange(2, 1)];
+            NSString *s_ovf = [tf accessibilityStringForRange:NSMakeRange(0, 99)];
+            NSString *s_max = [tf accessibilityStringForRange:NSMakeRange(2, NSUIntegerMax)];
+            NSString *s_end0 = [tf accessibilityStringForRange:NSMakeRange(4, 0)];
+            NSString *s_oob = [tf accessibilityStringForRange:NSMakeRange(5, 1)];
+            NSString *s_nf = [tf accessibilityStringForRange:NSMakeRange(NSNotFound, 0)];
+            NSRange l0 = [tf accessibilityRangeForLine:0];
+            NSRange l1 = [tf accessibilityRangeForLine:1];
+            NSRange ln = [tf accessibilityRangeForLine:-1];
+            if (!([tf accessibilityNumberOfCharacters] == 4 &&
+                  vis_tf.location == 0u && vis_tf.length == 4u &&
+                  [s_a isEqualToString:@"a"] &&
+                  [s_em isEqualToString:@"\U0001F600"] &&
+                  [s_mid_hi isEqualToString:@"\U0001F600"] &&
+                  [s_mid_lo isEqualToString:@"\U0001F600"] &&
+                  [s_ovf isEqualToString:@"a\U0001F600b"] &&
+                  [s_max isEqualToString:@"\U0001F600b"] &&
+                  [s_end0 isEqualToString:@""] &&
+                  s_oob == nil && s_nf == nil &&
+                  l0.location == 0u && l0.length == 4u &&
+                  l1.location == NSNotFound && ln.location == NSNotFound &&
+                  [tf accessibilityLineForIndex:0] == 0 &&
+                  [tf accessibilityLineForIndex:4] == 0 &&
+                  [tf accessibilityLineForIndex:-1] == NSNotFound &&
+                  [tf accessibilityLineForIndex:5] == NSNotFound)) {
+                fprintf(stderr, "a11y_text failed: focused field range/line queries n=%ld\n",
+                        (long)[tf accessibilityNumberOfCharacters]);
+                ok = false;
+            }
+        }
+
+        // Multiline static label ("hi\na😀b\nend"), CRLF + trailing LF ("a\r\nb\n"), heading, unfocused field, button.
+        if (ok) {
+            NSRange ll0 = [lbl accessibilityRangeForLine:0];
+            NSRange ll1 = [lbl accessibilityRangeForLine:1];
+            NSRange ll2 = [lbl accessibilityRangeForLine:2];
+            NSRange ll3 = [lbl accessibilityRangeForLine:3];
+            NSRange cr0 = [lbl_crlf accessibilityRangeForLine:0];
+            NSRange cr1 = [lbl_crlf accessibilityRangeForLine:1];
+            NSRange cr2 = [lbl_crlf accessibilityRangeForLine:2];
+            NSRange cr3 = [lbl_crlf accessibilityRangeForLine:3];
+            if (!([lbl accessibilityNumberOfCharacters] == 11 &&
+                  [lbl accessibilityVisibleCharacterRange].length == 11u &&
+                  [[lbl accessibilityStringForRange:NSMakeRange(3, 4)] isEqualToString:@"a\U0001F600b"] &&
+                  ll0.location == 0u && ll0.length == 3u &&
+                  ll1.location == 3u && ll1.length == 5u &&
+                  ll2.location == 8u && ll2.length == 3u &&
+                  ll3.location == NSNotFound &&
+                  [lbl accessibilityLineForIndex:0] == 0 &&
+                  [lbl accessibilityLineForIndex:2] == 0 &&
+                  [lbl accessibilityLineForIndex:3] == 1 &&
+                  [lbl accessibilityLineForIndex:7] == 1 &&
+                  [lbl accessibilityLineForIndex:8] == 2 &&
+                  [lbl accessibilityLineForIndex:11] == 2 &&
+                  [lbl accessibilityLineForIndex:12] == NSNotFound &&
+                  [lbl_crlf accessibilityNumberOfCharacters] == 5 &&
+                  cr0.location == 0u && cr0.length == 3u &&
+                  cr1.location == 3u && cr1.length == 2u &&
+                  cr2.location == 5u && cr2.length == 0u &&
+                  cr3.location == NSNotFound &&
+                  [lbl_crlf accessibilityLineForIndex:0] == 0 &&
+                  [lbl_crlf accessibilityLineForIndex:2] == 0 &&
+                  [lbl_crlf accessibilityLineForIndex:3] == 1 &&
+                  [lbl_crlf accessibilityLineForIndex:4] == 1 &&
+                  [lbl_crlf accessibilityLineForIndex:5] == 2 &&
+                  [lbl_crlf accessibilityLineForIndex:6] == NSNotFound &&
+                  [hdg accessibilityNumberOfCharacters] == 8 &&
+                  [[hdg accessibilityStringForRange:NSMakeRange(6, 2)] isEqualToString:@"\U0001F600"] &&
+                  [tf_other accessibilityNumberOfCharacters] == 10 &&
+                  [[tf_other accessibilityStringForRange:NSMakeRange(5, 2)] isEqualToString:@"\U0001F600"] &&
+                  [btn accessibilityNumberOfCharacters] == 0 &&
+                  [btn accessibilityStringForRange:NSMakeRange(0, 1)] == nil &&
+                  [btn accessibilitySelectedText] == nil &&
+                  [btn accessibilitySelectedTextRange].location == NSNotFound)) {
+                fprintf(stderr, "a11y_text failed: label/crlf/heading/unfocused/button queries\n");
+                ok = false;
+            }
+        }
+
+        // (b) accessibilityFrameForRange: matches CoreText firstRectForCharacterRange: on focused field
+        //     (including EOF caret & NSUIntegerMax length), rejects NSNotFound/OOB/scrolled-offscreen
+        //     with NSZeroRect, and returns whole element frame on unfocused field & static label/heading.
+        if (ok) {
+            NSRect ax_a = [tf accessibilityFrameForRange:NSMakeRange(0, 1)];
+            NSRect ax_em = [tf accessibilityFrameForRange:NSMakeRange(1, 2)];
+            NSRect ax_b = [tf accessibilityFrameForRange:NSMakeRange(3, 1)];
+            NSRect ax_eof = [tf accessibilityFrameForRange:NSMakeRange(4, 0)];
+            NSRect ax_max = [tf accessibilityFrameForRange:NSMakeRange(2, NSUIntegerMax)];
+            NSRect ct_a = [mv firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
+            NSRect ct_em = [mv firstRectForCharacterRange:NSMakeRange(1, 2) actualRange:NULL];
+            NSRect ct_b = [mv firstRectForCharacterRange:NSMakeRange(3, 1) actualRange:NULL];
+            NSRect ct_eof = [mv firstRectForCharacterRange:NSMakeRange(4, 0) actualRange:NULL];
+            if (!(fabs(ax_a.origin.x - ct_a.origin.x) < 0.01 && fabs(ax_a.origin.y - ct_a.origin.y) < 0.01 &&
+                  fabs(ax_a.size.width - ct_a.size.width) < 0.01 && fabs(ax_a.size.height - ct_a.size.height) < 0.01 &&
+                  fabs(ax_em.origin.x - ct_em.origin.x) < 0.01 && fabs(ax_em.size.width - ct_em.size.width) < 0.01 &&
+                  fabs(ax_b.origin.x - ct_b.origin.x) < 0.01 && fabs(ax_b.size.width - ct_b.size.width) < 0.01 &&
+                  fabs(ax_eof.origin.x - ct_eof.origin.x) < 0.01 && fabs(ax_eof.size.height - ct_eof.size.height) < 0.01 &&
+                  smoke_rect_valid_inside(ax_max, [tf accessibilityFrame]) &&
+                  ax_em.origin.x > ax_a.origin.x + 1.0 && ax_b.origin.x > ax_em.origin.x + 2.0 &&
+                  NSIsEmptyRect([tf accessibilityFrameForRange:NSMakeRange(NSNotFound, 0)]) &&
+                  NSIsEmptyRect([tf accessibilityFrameForRange:NSMakeRange(5, 1)]))) {
+                fprintf(stderr, "a11y_text failed: focused accessibilityFrameForRange mismatch/OOB\n");
+                ok = false;
+            }
+            // Partially scrolled text inside visible field clamps inside tf's accessibilityFrame.
+            UiTextContext ctx_scr = ctx;
+            ctx_scr.x = -200.0f;
+            ok = ok && blood_ui_set_text_context(h, &ctx_scr, 1u, emoji_bytes, 6u) == 1uLL;
+            NSRect ax_clipped = [tf accessibilityFrameForRange:NSMakeRange(0, 1)];
+            if (!smoke_rect_valid_inside(ax_clipped, [tf accessibilityFrame])) {
+                fprintf(stderr, "a11y_text failed: scrolled focused frame escaped field bounds\n");
+                ok = false;
+            }
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+
+            // Focused field scrolled completely offscreen returns NSZeroRect (does not fall back to view.bounds).
+            UiA11yNode off_tf = nodes[0];
+            off_tf.x = -300.0f;
+            ok = ok && blood_ui_a11y_update(h, &off_tf, 1u, NULL, 0u, pb, plen, 0x501uLL, 0u) == 1uLL;
+            if (!NSIsEmptyRect([tf accessibilityFrameForRange:NSMakeRange(0, 1)])) {
+                fprintf(stderr, "a11y_text failed: completely offscreen focused field returned non-empty frame\n");
+                ok = false;
+            }
+            ok = ok && blood_ui_a11y_update(h, &nodes[0], 1u, NULL, 0u, pb, plen, 0x501uLL, 0u) == 1uLL;
+
+            // Unfocused field, static label, heading return exact whole element frame (NSZeroRect on NSNotFound/OOB).
+            NSRect r_unfoc = [tf_other accessibilityFrameForRange:NSMakeRange(0, 3)];
+            NSRect r_unfoc_eof = [tf_other accessibilityFrameForRange:NSMakeRange(10, 0)];
+            NSRect r_lbl = [lbl accessibilityFrameForRange:NSMakeRange(3, 4)];
+            NSRect r_hdg = [hdg accessibilityFrameForRange:NSMakeRange(0, 5)];
+            NSRect r_btn = [btn accessibilityFrameForRange:NSMakeRange(0, 1)];
+            if (!(NSEqualRects(r_unfoc, [tf_other accessibilityFrame]) &&
+                  NSEqualRects(r_unfoc_eof, [tf_other accessibilityFrame]) &&
+                  NSEqualRects(r_lbl, [lbl accessibilityFrame]) &&
+                  NSEqualRects(r_hdg, [hdg accessibilityFrame]) &&
+                  NSIsEmptyRect([lbl accessibilityFrameForRange:NSMakeRange(NSNotFound, 0)]) &&
+                  NSIsEmptyRect([lbl accessibilityFrameForRange:NSMakeRange(12, 1)]) &&
+                  NSIsEmptyRect(r_btn))) {
+                fprintf(stderr, "a11y_text failed: unfocused/static accessibilityFrameForRange\n");
+                ok = false;
+            }
+        }
+
+        // (c) accessibilitySelectedTextRange & accessibilitySelectedText match -[UiMetalView selectedRange]
+        //     (live emoji, active composition, UiImeCursor fallback, and multi-line NSNotFound/nil).
+        if (ok) {
+            NSRange sr = [tf accessibilitySelectedTextRange];
+            NSString *st = [tf accessibilitySelectedText];
+            if (!(sr.location == 1u && sr.length == 2u && [st isEqualToString:@"\U0001F600"])) {
+                fprintf(stderr, "a11y_text failed: live emoji selection (%lu,%lu)\n",
+                        (unsigned long)sr.location, (unsigned long)sr.length);
+                ok = false;
+            }
+            // Active IME preedit on "ab" (sel [1,1]) + "wxyz": matches -[UiMetalView selectedRange] ({4, 0}, not {0, 0}!).
+            UiTextContext ctx_comp = ctx;
+            ctx_comp.sel_start = 1u; ctx_comp.sel_end = 1u; ctx_comp.rev = 40uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_comp, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            NSRange pre_sr = [tf accessibilitySelectedTextRange];
+            NSRange mv_sr = [mv selectedRange];
+            NSString *pre_st = [tf accessibilitySelectedText];
+            NSString *pre_str = [tf accessibilityStringForRange:NSMakeRange(0, 6)];
+            if (!([tf accessibilityNumberOfCharacters] == 6 &&
+                  [pre_str isEqualToString:@"awxyzb"] &&
+                  NSEqualRanges(pre_sr, mv_sr) &&
+                  pre_sr.location == 4u && pre_sr.length == 0u &&
+                  pre_st != nil && [pre_st isEqualToString:@""])) {
+                fprintf(stderr, "a11y_text failed: composing selection (%lu,%lu) vs mv (%lu,%lu)\n",
+                        (unsigned long)pre_sr.location, (unsigned long)pre_sr.length,
+                        (unsigned long)mv_sr.location, (unsigned long)mv_sr.length);
+                ok = false;
+            }
+            // Non-empty selection inside preedit ("xy" at {2, 2}).
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(1, 2) replacementRange:NSMakeRange(NSNotFound, 0)];
+            NSRange pre_sr2 = [tf accessibilitySelectedTextRange];
+            NSString *pre_st2 = [tf accessibilitySelectedText];
+            if (!(pre_sr2.location == 2u && pre_sr2.length == 2u && [pre_st2 isEqualToString:@"xy"])) {
+                fprintf(stderr, "a11y_text failed: composing non-empty selection (%lu,%lu)\n",
+                        (unsigned long)pre_sr2.location, (unsigned long)pre_sr2.length);
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+
+            // Focused field without TextContext (multi-line or >1 MiB): refuses writable setters,
+            // returns NSNotFound/nil when ime_cursor is inactive, and uses ime_cursor fallback when active.
+            ok = ok && blood_ui_set_text_context(h, NULL, 0u, NULL, 0u) == 1uLL;
+            UiImeCursor ic_off = { 0 };
+            ok = ok && blood_ui_set_ime_cursor(h, &ic_off, 1u) == 1uLL;
+            smoke_drain_all_events(h);
+            if (!([tf accessibilitySelectedTextRange].location == NSNotFound &&
+                  [tf accessibilitySelectedText] == nil &&
+                  ![tf isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)] &&
+                  ![tf isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedTextRange:)] &&
+                  ![tf isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedText:)])) {
+                fprintf(stderr, "a11y_text failed: focused multi-line without TextContext\n");
+                ok = false;
+            }
+            [tf setAccessibilityValue:@"nope"];
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
+            [tf setAccessibilitySelectedText:@"nope"];
+            HostEvent ev_check[8] = { 0 };
+            if (blood_ui_poll(h, 0, ev_check, 8) != 0uLL) {
+                fprintf(stderr, "a11y_text failed: focused field without TextContext queued write events\n");
+                ok = false;
+            }
+            UiImeCursor ic_on = { .x = 20.0f, .y = 14.0f, .w = 2.0f, .h = 20.0f, .sel_start = 1u, .sel_end = 4u, .active = 1u };
+            ok = ok && blood_ui_set_ime_cursor(h, &ic_on, 1u) == 1uLL;
+            NSRange ic_sr = [tf accessibilitySelectedTextRange];
+            NSString *ic_st = [tf accessibilitySelectedText];
+            if (!(ic_sr.location == 1u && ic_sr.length == 3u && [ic_st isEqualToString:@"tal"])) {
+                fprintf(stderr, "a11y_text failed: UiImeCursor fallback (%lu,%lu) %s\n",
+                        (unsigned long)ic_sr.location, (unsigned long)ic_sr.length, ic_st ? ic_st.UTF8String : "nil");
+                ok = false;
+            }
+            ok = ok && blood_ui_set_ime_cursor(h, &ic_off, 1u) == 1uLL;
+
+            // Unfocused field & static label report {0, 0} and @"".
+            NSRange u_sr = [tf_other accessibilitySelectedTextRange];
+            NSString *u_st = [tf_other accessibilitySelectedText];
+            NSRange l_sr = [lbl accessibilitySelectedTextRange];
+            NSString *l_st = [lbl accessibilitySelectedText];
+            if (!(u_sr.location == 0u && u_sr.length == 0u && [u_st isEqualToString:@""] &&
+                  l_sr.location == 0u && l_sr.length == 0u && [l_st isEqualToString:@""])) {
+                fprintf(stderr, "a11y_text failed: unfocused/label selected text defaults\n");
+                ok = false;
+            }
+        }
+
+        // (c2) NSAccessibilitySelectedTextChangedNotification fires ONLY when engine-published
+        //      selection changes for same id — including after optimistic insertText: and all 3
+        //      accessibility setters echoed back by the engine!
+        if (ok) {
+            ctx.id = 0x501uLL; ctx.rev = 17uLL; ctx.sel_start = 0u; ctx.sel_end = 0u;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            uint64_t sn0 = ui_shell_test_a11y_selected_text_notifications(h);
+            // Same id, same selection -> no notification.
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            uint64_t sn1 = ui_shell_test_a11y_selected_text_notifications(h);
+            // Same id, changed selection -> +1 notification.
+            ctx.sel_start = 1u; ctx.sel_end = 5u;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            uint64_t sn2 = ui_shell_test_a11y_selected_text_notifications(h);
+            // Optimistic insertText: followed by engine echo -> +1 notification!
+            UiTextContext ctx_echo = ctx;
+            ctx_echo.sel_start = 1u; ctx_echo.sel_end = 1u; ctx_echo.rev = 70uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_echo, 1u, (const uint8_t *)"a", 1u) == 1uLL;
+            uint64_t sn_before_ins = ui_shell_test_a11y_selected_text_notifications(h);
+            [mv insertText:@"b" replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            ctx_echo.sel_start = 2u; ctx_echo.sel_end = 2u; ctx_echo.rev = 71uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_echo, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            uint64_t sn_after_ins = ui_shell_test_a11y_selected_text_notifications(h);
+            // Optimistic setAccessibilitySelectedTextRange: + engine echo -> +1 notification!
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(0, 2)];
+            smoke_drain_all_events(h);
+            ctx_echo.sel_start = 0u; ctx_echo.sel_end = 2u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_echo, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            uint64_t sn_after_sr = ui_shell_test_a11y_selected_text_notifications(h);
+            // Optimistic setAccessibilitySelectedText: + engine echo -> +1 notification!
+            [tf setAccessibilitySelectedText:@"xyz"];
+            smoke_drain_all_events(h);
+            ctx_echo.sel_start = 3u; ctx_echo.sel_end = 3u; ctx_echo.rev = 72uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_echo, 1u, (const uint8_t *)"xyz", 3u) == 1uLL;
+            uint64_t sn_after_st = ui_shell_test_a11y_selected_text_notifications(h);
+            // Optimistic setAccessibilityValue: + engine echo -> +1 notification!
+            [tf setAccessibilityValue:@"hello"];
+            smoke_drain_all_events(h);
+            uint8_t c2_drain[64] = { 0 };
+            while (blood_ui_ime_commit(h, c2_drain, sizeof(c2_drain)) > 0uLL) {}
+            ctx_echo.sel_start = 5u; ctx_echo.sel_end = 5u; ctx_echo.rev = 73uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_echo, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            uint64_t sn_after_val = ui_shell_test_a11y_selected_text_notifications(h);
+            // Clear (ctx_len == 0) resets engine-published selection so refocusing posts 0 spurious notifications.
+            ok = ok && blood_ui_set_text_context(h, NULL, 0u, NULL, 0u) == 1uLL;
+            ctx_echo.sel_start = 1u; ctx_echo.sel_end = 1u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_echo, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            uint64_t sn_after_refocus = ui_shell_test_a11y_selected_text_notifications(h);
+            // Different id -> no selected-text notification (focus change notifies separately).
+            UiTextContext ctx_other_id = ctx;
+            ctx_other_id.id = 0x502uLL; ctx_other_id.sel_start = 0u; ctx_other_id.sel_end = 1u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_other_id, 1u, (const uint8_t *)"x", 1u) == 1uLL;
+            uint64_t sn3 = ui_shell_test_a11y_selected_text_notifications(h);
+            if (!(sn1 == sn0 && sn2 == sn0 + 1uLL &&
+                  sn_after_ins == sn_before_ins + 1uLL &&
+                  sn_after_sr == sn_after_ins + 1uLL &&
+                  sn_after_st == sn_after_sr + 1uLL &&
+                  sn_after_val == sn_after_st + 1uLL &&
+                  sn_after_refocus == sn_after_val &&
+                  sn3 == sn_after_val)) {
+                fprintf(stderr, "a11y_text failed: selected text notification counts %llu,%llu,%llu ins=%llu->%llu sr=%llu st=%llu val=%llu ref=%llu oth=%llu\n",
+                        (unsigned long long)sn0, (unsigned long long)sn1, (unsigned long long)sn2,
+                        (unsigned long long)sn_before_ins, (unsigned long long)sn_after_ins,
+                        (unsigned long long)sn_after_sr, (unsigned long long)sn_after_st,
+                        (unsigned long long)sn_after_val, (unsigned long long)sn_after_refocus,
+                        (unsigned long long)sn3);
+                ok = false;
+            }
+        }
+
+        // (d) setAccessibilitySelectedTextRange: queues UI_EV_SELECT with exact UTF-8 byte offsets
+        //     (emoji, mid-surrogate, EOF caret, NSUIntegerMax length), rejects NSNotFound and OOB {99, 1},
+        //     maps effective composition ranges ("ab"+"wxyz" {5,1} -> "b" [1,2)), discards marked text,
+        //     and fails closed on a full non-evictable inbox without mutating preedit.
+        HostEvent evs[32] = { 0 };
+        uint8_t com[1024] = { 0 };
+        if (ok) {
+            ctx.id = 0x501uLL; ctx.sel_start = 0u; ctx.sel_end = 0u; ctx.rev = 17uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(1, 2)];
+            uint64_t n = blood_ui_poll(h, 0, evs, 32);
+            NSRange opt_sel = [tf accessibilitySelectedTextRange];
+            if (!(n == 1uLL && evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 5 && evs[0].mods == 17u &&
+                  opt_sel.location == 1u && opt_sel.length == 2u)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedTextRange emoji n=%llu (%d..%d,m=%u)\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, evs[0].mods);
+                ok = false;
+            }
+            // Mid-surrogate {1, 1} snaps outward cleanly to bytes [1, 5); overflow length {2, NSUIntegerMax} -> [1, 6);
+            // EOF caret {4, 0} -> [6, 6); NSNotFound and OOB {99, 1} are ignored with 0 events.
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 1uLL && evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 5 && evs[0].mods == 17u)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedTextRange mid-surrogate\n");
+                ok = false;
+            }
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(2, NSUIntegerMax)];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 1uLL && evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 6 && evs[0].mods == 17u)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedTextRange overflow length\n");
+                ok = false;
+            }
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(4, 0)];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 1uLL && evs[0].kind == UI_EV_SELECT && evs[0].a == 6 && evs[0].b == 6 && evs[0].mods == 17u)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedTextRange EOF caret\n");
+                ok = false;
+            }
+            ctx.sel_start = 1u; ctx.sel_end = 1u;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(NSNotFound, 0)];
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(99, 1)];
+            if (!(blood_ui_poll(h, 0, evs, 32) == 0uLL &&
+                  [tf accessibilitySelectedTextRange].location == 1u &&
+                  [tf accessibilitySelectedTextRange].length == 0u)) {
+                fprintf(stderr, "a11y_text failed: NSNotFound/OOB selection range mutated state\n");
+                ok = false;
+            }
+
+            // Active IME composition: "ab" (sel [1,1]) + "wxyz" -> effective "awxyzb";
+            // {5, 1} maps to "b" (bytes 1..2), queues [PREEDIT(0), SELECT(1, 2, rev)], and invokes discardMarkedText.
+            UiTextContext ctx_ab = ctx;
+            ctx_ab.sel_start = 1u; ctx_ab.sel_end = 1u; ctx_ab.rev = 40uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_ab, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            uint32_t d0 = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(5, 1)];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_PREEDIT && evs[0].mods == 0u &&
+                  evs[1].kind == UI_EV_SELECT && evs[1].a == 1 && evs[1].b == 2 && evs[1].mods == 40u &&
+                  ![mv hasMarkedText] &&
+                  g_smoke_discard_hits == d0 + 1u &&
+                  [tf accessibilitySelectedTextRange].location == 1u &&
+                  [tf accessibilitySelectedTextRange].length == 1u &&
+                  [[tf accessibilitySelectedText] isEqualToString:@"b"])) {
+                fprintf(stderr, "a11y_text failed: setSelectedRange during composition n=%llu k=%u,%u sel=%d..%d disc=%u->%u\n",
+                        (unsigned long long)n, evs[0].kind, evs[1].kind, evs[1].a, evs[1].b, d0, g_smoke_discard_hits);
+                ok = false;
+            }
+
+            // Guard B: saturated inbox with queued UI_EV_PREEDIT STILL in slot 0 + 254 protected EV_UPs:
+            // setAccessibilitySelectedTextRange: must fail closed and preserve BOTH the queued preedit event
+            // and host ime_preedit intact without invoking discardMarkedText!
+            ok = ok && blood_ui_set_text_context(h, &ctx_ab, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            for (int i = 0; i < 254; i++) {
+                (void)blood_ui_post_event(h, 5u, 0u, i, 0); // EV_UP is rank 0 (protected/non-evictable)
+            }
+            uint32_t d_sat = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(5, 1)];
+            HostEvent full_evs[260] = { 0 };
+            uint64_t full_n = blood_ui_poll(h, 0, full_evs, 260);
+            uint8_t pre_chk[32] = { 0 };
+            uint64_t pre_len = blood_ui_ime_preedit(h, pre_chk, sizeof(pre_chk));
+            if (!([mv hasMarkedText] && g_smoke_discard_hits == d_sat &&
+                  full_n == 255uLL &&
+                  full_evs[0].kind == UI_EV_PREEDIT && full_evs[0].mods == 4u &&
+                  pre_len == 4uLL && memcmp(pre_chk, "wxyz", 4) == 0)) {
+                fprintf(stderr, "a11y_text failed: Guard B saturated inbox mutated queued preedit n=%llu k0=%u m0=%u pre=%llu\n",
+                        (unsigned long long)full_n, full_evs[0].kind, full_evs[0].mods, (unsigned long long)pre_len);
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+        }
+
+        // (e) setAccessibilitySelectedText: queues atomic [UI_EV_SELECT, UI_EV_COMMIT(GUARDED)] replacing selection,
+        //     handles empty deletion, and clears active IME preedit in [PREEDIT(0), SELECT, COMMIT(COMPOSED|GUARDED)] order.
+        if (ok) {
+            ctx.sel_start = 1u; ctx.sel_end = 5u; ctx.rev = 17uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [tf setAccessibilitySelectedText:@"\U0001F389"];
+            uint64_t n = blood_ui_poll(h, 0, evs, 32);
+            uint64_t clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 5 && evs[0].mods == 17u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+                  clen == 4uLL && memcmp(com, "\xF0\x9F\x8E\x89", 4) == 0 &&
+                  [[tf accessibilityStringForRange:NSMakeRange(0, 4)] isEqualToString:@"a\U0001F389b"])) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedText replace n=%llu clen=%llu\n",
+                        (unsigned long long)n, (unsigned long long)clen);
+                ok = false;
+            }
+            // Empty string deletion of selected range [1, 5).
+            ctx.sel_start = 1u; ctx.sel_end = 5u; ctx.rev = 18uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, emoji_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [tf setAccessibilitySelectedText:@""];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 5 && evs[0].mods == 18u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED && evs[1].a == 0 &&
+                  [[tf accessibilityStringForRange:NSMakeRange(0, 2)] isEqualToString:@"ab"])) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedText empty delete n=%llu\n",
+                        (unsigned long long)n);
+                ok = false;
+            }
+            // During active IME composition: emits [PREEDIT(0), SELECT, COMMIT(COMPOSED|GUARDED)] and invokes discardMarkedText.
+            UiTextContext ctx_comp_rep = ctx;
+            ctx_comp_rep.sel_start = 1u; ctx_comp_rep.sel_end = 1u; ctx_comp_rep.rev = 41uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_comp_rep, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            uint32_t d_rep = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedText:@"Q"];
+            n = blood_ui_poll(h, 0, evs, 32);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 3uLL &&
+                  evs[0].kind == UI_EV_PREEDIT && evs[0].mods == 0u &&
+                  evs[1].kind == UI_EV_SELECT && evs[1].a == 1 && evs[1].b == 1 && evs[1].mods == 41u &&
+                  evs[2].kind == UI_EV_COMMIT && (evs[2].mods & (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED)) == (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED) &&
+                  clen == 1uLL && com[0] == 'Q' &&
+                  ![mv hasMarkedText] &&
+                  g_smoke_discard_hits == d_rep + 1u &&
+                  [[tf accessibilityValue] isEqualToString:@"aQb"])) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedText during composition n=%llu disc=%u->%u\n",
+                        (unsigned long long)n, d_rep, g_smoke_discard_hits);
+                ok = false;
+            }
+
+            // Empty setAccessibilitySelectedText:@"" on collapsed caret during active preedit (normal + already-cleared tail + saturated inbox).
+            ok = ok && blood_ui_set_text_context(h, &ctx_comp_rep, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            d_rep = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedText:@""];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 1uLL && evs[0].kind == UI_EV_PREEDIT && evs[0].mods == 0u &&
+                  ![mv hasMarkedText] && g_smoke_discard_hits == d_rep + 1u)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedText:@\"\" collapsed during preedit n=%llu disc=%u->%u\n",
+                        (unsigned long long)n, d_rep, g_smoke_discard_hits);
+                ok = false;
+            }
+            // Tail already ends in UI_EV_PREEDIT(0): cleared_preedit MUST still clear host preedit & invoke discardMarkedText!
+            ok = ok && blood_ui_set_text_context(h, &ctx_comp_rep, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            ok = ok && blood_ui_post_event(h, UI_EV_PREEDIT, 0u, 0, 0) == 1uLL;
+            d_rep = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedText:@""];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 1uLL && evs[0].kind == UI_EV_PREEDIT && evs[0].mods == 0u &&
+                  ![mv hasMarkedText] && g_smoke_discard_hits == d_rep + 1u)) {
+                fprintf(stderr, "a11y_text failed: cleared_preedit skipped discardMarkedText when tail was PREEDIT(0) n=%llu disc=%u->%u\n",
+                        (unsigned long long)n, d_rep, g_smoke_discard_hits);
+                ok = false;
+            }
+            // Saturated inbox on collapsed-caret empty setAccessibilitySelectedText:@"" fails closed without clearing preedit!
+            ok = ok && blood_ui_set_text_context(h, &ctx_comp_rep, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            for (int i = 0; i < 255; i++) (void)blood_ui_post_event(h, 5u, 0u, i, 0);
+            d_rep = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedText:@""];
+            HostEvent sat_evs[260] = { 0 };
+            uint64_t sat_n = blood_ui_poll(h, 0, sat_evs, 260);
+            uint8_t pre_chk2[32] = { 0 };
+            uint64_t pre_len2 = blood_ui_ime_preedit(h, pre_chk2, sizeof(pre_chk2));
+            if (!([mv hasMarkedText] && g_smoke_discard_hits == d_rep &&
+                  sat_n == 255uLL && sat_evs[0].kind == 5u &&
+                  pre_len2 == 4uLL && memcmp(pre_chk2, "wxyz", 4) == 0)) {
+                fprintf(stderr, "a11y_text failed: saturated empty setAccessibilitySelectedText cleared preedit n=%llu\n",
+                        (unsigned long long)sat_n);
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+
+            // Guard C: saturated inbox with queued UI_EV_PREEDIT STILL in slot 0 + 254 protected EV_UPs:
+            // setAccessibilitySelectedText:@"Q" and setAccessibilityValue:@"done" fail closed, keeping
+            // the queued UI_EV_PREEDIT event, host preedit, commit queue, and text_ctx completely intact!
+            ok = ok && blood_ui_set_text_context(h, &ctx_comp_rep, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            for (int i = 0; i < 254; i++) (void)blood_ui_post_event(h, 5u, 0u, i, 0);
+            d_rep = g_smoke_discard_hits;
+            [tf setAccessibilitySelectedText:@"Q"];
+            [tf setAccessibilityValue:@"done"];
+            sat_n = blood_ui_poll(h, 0, sat_evs, 260);
+            pre_len2 = blood_ui_ime_preedit(h, pre_chk2, sizeof(pre_chk2));
+            if (!([mv hasMarkedText] && g_smoke_discard_hits == d_rep &&
+                  sat_n == 255uLL &&
+                  sat_evs[0].kind == UI_EV_PREEDIT && sat_evs[0].mods == 4u &&
+                  pre_len2 == 4uLL && memcmp(pre_chk2, "wxyz", 4) == 0 &&
+                  blood_ui_ime_commit(h, com, sizeof(com)) == 0uLL)) {
+                fprintf(stderr, "a11y_text failed: Guard C saturated commit mutated queued preedit n=%llu k0=%u m0=%u\n",
+                        (unsigned long long)sat_n, sat_evs[0].kind, sat_evs[0].mods);
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+
+            // Non-NSString / nil ignored with 0 events.
+            [tf setAccessibilitySelectedText:nil];
+            [tf setAccessibilitySelectedText:(id)@123];
+            if (blood_ui_poll(h, 0, evs, 32) != 0uLL) {
+                fprintf(stderr, "a11y_text failed: setAccessibilitySelectedText accepted non-NSString\n");
+                ok = false;
+            }
+        }
+
+        // (f) setAccessibilityValue: replaces full text ("hello"->"world"), empty clear, active preedit clear,
+        //     >1,023 B chunked, and >16 KiB ASCII + multi-byte CJK / emoji fail-closed boundaries.
+        if (ok) {
+            ctx.sel_start = 2u; ctx.sel_end = 2u; ctx.rev = 20uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            [tf setAccessibilityValue:@"world"];
+            uint64_t n = blood_ui_poll(h, 0, evs, 32);
+            uint64_t clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 5 && evs[0].mods == 20u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+                  clen == 5uLL && memcmp(com, "world", 5) == 0 &&
+                  [[tf accessibilityValue] isEqualToString:@"world"])) {
+                fprintf(stderr, "a11y_text failed: setAccessibilityValue world n=%llu\n", (unsigned long long)n);
+                ok = false;
+            }
+            // Clear whole field with "".
+            [tf setAccessibilityValue:@""];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 5 && evs[0].mods == 21u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED && evs[1].a == 0 &&
+                  [tf accessibilityNumberOfCharacters] == 0)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilityValue clear n=%llu\n", (unsigned long long)n);
+                ok = false;
+            }
+            // Active IME composition: setAccessibilityValue emits [PREEDIT(0), SELECT, COMMIT(COMPOSED|GUARDED)] and invokes discardMarkedText.
+            ctx.sel_start = 1u; ctx.sel_end = 1u; ctx.rev = 42uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"ab", 2u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            uint32_t d_val = g_smoke_discard_hits;
+            [tf setAccessibilityValue:@"done"];
+            n = blood_ui_poll(h, 0, evs, 32);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 3uLL &&
+                  evs[0].kind == UI_EV_PREEDIT && evs[0].mods == 0u &&
+                  evs[1].kind == UI_EV_SELECT && evs[1].a == 0 && evs[1].b == 2 && evs[1].mods == 42u &&
+                  evs[2].kind == UI_EV_COMMIT && (evs[2].mods & (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED)) == (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED) &&
+                  clen == 4uLL && memcmp(com, "done", 4) == 0 &&
+                  ![mv hasMarkedText] &&
+                  g_smoke_discard_hits == d_val + 1u &&
+                  [[tf accessibilityValue] isEqualToString:@"done"])) {
+                fprintf(stderr, "a11y_text failed: setAccessibilityValue during composition n=%llu disc=%u->%u\n",
+                        (unsigned long long)n, d_val, g_smoke_discard_hits);
+                ok = false;
+            }
+            // Empty setAccessibilityValue:@"" on empty field "" during active preedit (normal + saturated inbox).
+            ctx.sel_start = 0u; ctx.sel_end = 0u; ctx.rev = 43uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"", 0u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            d_val = g_smoke_discard_hits;
+            [tf setAccessibilityValue:@""];
+            n = blood_ui_poll(h, 0, evs, 32);
+            if (!(n == 1uLL && evs[0].kind == UI_EV_PREEDIT && evs[0].mods == 0u &&
+                  ![mv hasMarkedText] && g_smoke_discard_hits == d_val + 1u)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilityValue:@\"\" empty field during preedit n=%llu disc=%u->%u\n",
+                        (unsigned long long)n, d_val, g_smoke_discard_hits);
+                ok = false;
+            }
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"", 0u) == 1uLL;
+            [mv setMarkedText:@"wxyz" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            for (int i = 0; i < 255; i++) (void)blood_ui_post_event(h, 5u, 0u, i, 0);
+            d_val = g_smoke_discard_hits;
+            [tf setAccessibilityValue:@""];
+            HostEvent sat_val_evs[260] = { 0 };
+            uint64_t sat_val_n = blood_ui_poll(h, 0, sat_val_evs, 260);
+            if (!([mv hasMarkedText] && g_smoke_discard_hits == d_val &&
+                  sat_val_n == 255uLL && sat_val_evs[0].kind == 5u)) {
+                fprintf(stderr, "a11y_text failed: saturated setAccessibilityValue:@\"\" cleared preedit\n");
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+            // >1,023 B multi-chunk with 4-byte emoji straddling byte 1023 boundary (1021 'a' + "😀" + 300 'b' = 1325 bytes).
+            ctx.sel_start = 0u; ctx.sel_end = 0u; ctx.rev = 25uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            NSMutableString *big = [NSMutableString stringWithCapacity:1330];
+            for (int i = 0; i < 1021; i++) [big appendString:@"a"];
+            [big appendString:@"\U0001F600"];
+            for (int i = 0; i < 300; i++) [big appendString:@"b"];
+            [tf setAccessibilityValue:big];
+            n = blood_ui_poll(h, 0, evs, 32);
+            uint8_t c0[1024] = { 0 }, c1[1024] = { 0 };
+            uint64_t l0 = blood_ui_ime_commit(h, c0, sizeof(c0));
+            uint64_t l1 = blood_ui_ime_commit(h, c1, sizeof(c1));
+            if (!(n == 3uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 5 && evs[0].mods == 25u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED && l0 == 1021uLL &&
+                  evs[2].kind == UI_EV_COMMIT && evs[2].mods == UI_COMMIT_GUARDED && l1 == 304uLL &&
+                  memcmp(c1, "\xF0\x9F\x98\x80", 4) == 0 &&
+                  [tf accessibilityNumberOfCharacters] == 1323)) {
+                fprintf(stderr, "a11y_text failed: setAccessibilityValue chunked n=%llu l0=%llu l1=%llu\n",
+                        (unsigned long long)n, (unsigned long long)l0, (unsigned long long)l1);
+                ok = false;
+            }
+            // >16 KiB fails closed without queuing destructive EV_SELECT:
+            //   1) 20,000 ASCII bytes;
+            //   2) 6,000 3-byte CJK chars (UTF-16 len 6,000 <= 16,368, UTF-8 len 18,000 > 16,368);
+            //   3) 4,090 4-byte emoji (UTF-8 len 16,360 <= 16,368, but 17 scalar-safe chunks > UI_IME_COMMIT_MAX=16).
+            ctx.rev = 28uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            NSMutableString *huge = [NSMutableString stringWithCapacity:20000];
+            for (int i = 0; i < 20000; i++) [huge appendString:@"z"];
+            NSMutableString *huge_cjk = [NSMutableString stringWithCapacity:6000];
+            for (int i = 0; i < 6000; i++) [huge_cjk appendString:@"\u4E2D"];
+            NSMutableString *huge_emoji = [NSMutableString stringWithCapacity:8180];
+            for (int i = 0; i < 4090; i++) [huge_emoji appendString:@"\U0001F600"];
+            [tf setAccessibilityValue:huge];
+            [tf setAccessibilityValue:huge_cjk];
+            [tf setAccessibilityValue:huge_emoji];
+            [tf setAccessibilityValue:nil];
+            [tf setAccessibilityValue:@99];
+            if (!(blood_ui_poll(h, 0, evs, 32) == 0uLL &&
+                  [[tf accessibilityValue] isEqualToString:@"hello"])) {
+                fprintf(stderr, "a11y_text failed: setAccessibilityValue >16KiB ASCII/CJK/emoji did not fail closed\n");
+                ok = false;
+            }
+        }
+
+        // (g) Strict refusal: read-only TEXT_FIELD, disabled TEXT_FIELD, LABEL, HEADING, BUTTON
+        //     all return NO from isAccessibilitySelectorAllowed: for all 3 setters AND push 0 events.
+        if (ok) {
+            const SEL writeSels[3] = {
+                @selector(setAccessibilityValue:),
+                @selector(setAccessibilitySelectedTextRange:),
+                @selector(setAccessibilitySelectedText:),
+            };
+            for (int i = 0; i < 3; i++) {
+                if (![tf isAccessibilitySelectorAllowed:writeSels[i]]) {
+                    fprintf(stderr, "a11y_text failed: editable tf disallowed %s\n", sel_getName(writeSels[i]));
+                    ok = false;
+                }
+            }
+            NSArray<NSAccessibilityElement *> *refused = @[tf_ro, tf_dis, lbl, hdg, btn];
+            smoke_drain_all_events(h);
+            for (NSAccessibilityElement *el in refused) {
+                for (int i = 0; i < 3; i++) {
+                    if ([el isAccessibilitySelectorAllowed:writeSels[i]]) {
+                        fprintf(stderr, "a11y_text failed: refused el %s allowed %s\n",
+                                el.accessibilityIdentifier.UTF8String, sel_getName(writeSels[i]));
+                        ok = false;
+                    }
+                }
+                [el setAccessibilityValue:@"bad"];
+                [el setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
+                [el setAccessibilitySelectedText:@"bad"];
+            }
+            if (blood_ui_poll(h, 0, evs, 32) != 0uLL) {
+                fprintf(stderr, "a11y_text failed: refused elements queued events\n");
+                ok = false;
+            }
+            // Defense-in-depth: TextContext without UI_TEXT_CTX_EDITABLE refuses BOTH selector-allowed and direct writes.
+            UiTextContext ctx_ro = ctx;
+            ctx_ro.flags = 0u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_ro, 1u, (const uint8_t *)"locked", 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            for (int i = 0; i < 3; i++) {
+                if ([tf isAccessibilitySelectorAllowed:writeSels[i]]) {
+                    fprintf(stderr, "a11y_text failed: non-editable TextContext allowed %s\n", sel_getName(writeSels[i]));
+                    ok = false;
+                }
+            }
+            [tf setAccessibilityValue:@"hack"];
+            [tf setAccessibilitySelectedTextRange:NSMakeRange(0, 2)];
+            [tf setAccessibilitySelectedText:@"hack"];
+            if (blood_ui_poll(h, 0, evs, 32) != 0uLL) {
+                fprintf(stderr, "a11y_text failed: non-editable TextContext accepted a11y write\n");
+                ok = false;
+            }
+        }
+
+        // (h) Cross-field safety: unfocused editable tf_other while tf owns text_ctx reports
+        //     isAccessibilitySelectorAllowed: == NO for all 3 setters, queues 0 events on direct calls,
+        //     leaves tf's text_ctx untouched, and still supports setAccessibilityFocused:YES.
+        if (ok) {
+            ctx.id = 0x501uLL; ctx.rev = 33uLL; ctx.sel_start = 0u; ctx.sel_end = 5u;
+            ctx.flags = UI_TEXT_CTX_EDITABLE;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"alpha", 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            if ([tf_other isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)] ||
+                [tf_other isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedTextRange:)] ||
+                [tf_other isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedText:)]) {
+                fprintf(stderr, "a11y_text failed: unfocused field advertised writable setters\n");
+                ok = false;
+            }
+            [tf_other setAccessibilitySelectedTextRange:NSMakeRange(0, 2)];
+            [tf_other setAccessibilitySelectedText:@"X"];
+            [tf_other setAccessibilityValue:@"gamma"];
+            uint64_t n = blood_ui_poll(h, 0, evs, 32);
+            NSRange still_sel = [tf accessibilitySelectedTextRange];
+            if (n != 0uLL ||
+                ![[tf accessibilityValue] isEqualToString:@"alpha"] ||
+                still_sel.location != 0u || still_sel.length != 5u) {
+                fprintf(stderr, "a11y_text failed: unfocused field write queued n=%llu or mutated tf\n",
+                        (unsigned long long)n);
+                ok = false;
+            }
+            [tf_other setAccessibilityFocused:YES];
+            n = blood_ui_poll(h, 0, evs, 32);
+            bool saw_focus = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (evs[i].kind == UI_EV_A11Y_ACTION && evs[i].mods == UI_A11Y_ACT_FOCUS) {
+                    uint64_t nid = ((uint64_t)(uint32_t)evs[i].b << 32) | (uint64_t)(uint32_t)evs[i].a;
+                    if (nid == 0x502uLL) saw_focus = true;
+                }
+            }
+            if (!saw_focus) {
+                fprintf(stderr, "a11y_text failed: unfocused field setAccessibilityFocused:YES did not emit focus\n");
+                ok = false;
+            }
+        }
+
+        // (i) Post-adopt and post-close stale element safety: retained elements stay inert while
+        //     fresh post-adopt elements work cleanly.
+        NSAccessibilityElement *stale_tf = tf;
+        NSAccessibilityElement *closed_tf = nil;
+        if (ok) {
+            ok = ok && blood_ui_adopt(h) == h;
+            smoke_drain_all_events(h);
+            if ([stale_tf isAccessibilitySelectorAllowed:@selector(accessibilityNumberOfCharacters)] ||
+                [stale_tf isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)] ||
+                [stale_tf accessibilityNumberOfCharacters] != 0 ||
+                [stale_tf accessibilityStringForRange:NSMakeRange(0, 1)] != nil ||
+                !NSIsEmptyRect([stale_tf accessibilityFrameForRange:NSMakeRange(0, 1)]) ||
+                [stale_tf accessibilitySelectedTextRange].location != NSNotFound ||
+                [stale_tf accessibilitySelectedText] != nil) {
+                fprintf(stderr, "a11y_text failed: post-adopt stale element was not inert\n");
+                ok = false;
+            }
+            [stale_tf setAccessibilityValue:@"stale"];
+            [stale_tf setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
+            [stale_tf setAccessibilitySelectedText:@"stale"];
+            if (blood_ui_poll(h, 0, evs, 32) != 0uLL) {
+                fprintf(stderr, "a11y_text failed: post-adopt stale element queued events\n");
+                ok = false;
+            }
+            // Fresh tree + TextContext on adopted host works cleanly.
+            ok = ok && blood_ui_a11y_update(h, &nodes[0], 1u, NULL, 0u, pb, plen, 0x501uLL, 1u) == 1uLL;
+            ctx.id = 0x501uLL; ctx.rev = 50uLL; ctx.sel_start = 0u; ctx.sel_end = 2u; ctx.flags = UI_TEXT_CTX_EDITABLE;
+            ok = ok && blood_ui_set_text_context(h, &ctx, 1u, (const uint8_t *)"ok", 2u) == 1uLL;
+            NSArray<NSAccessibilityElement *> *fresh_roots = [mv accessibilityChildren];
+            closed_tf = fresh_roots.count == 1u ? fresh_roots[0] : nil;
+            smoke_drain_all_events(h);
+            if (!closed_tf ||
+                ![closed_tf isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)] ||
+                [closed_tf accessibilityNumberOfCharacters] != 2) {
+                fprintf(stderr, "a11y_text failed: post-adopt fresh element broken\n");
+                ok = false;
+            } else {
+                [closed_tf setAccessibilityValue:@"yes"];
+                uint64_t n = blood_ui_poll(h, 0, evs, 32);
+                uint64_t clen = blood_ui_ime_commit(h, com, sizeof(com));
+                if (!(n == 2uLL && evs[0].kind == UI_EV_SELECT && evs[1].kind == UI_EV_COMMIT &&
+                      clen == 3uLL && memcmp(com, "yes", 3) == 0)) {
+                    fprintf(stderr, "a11y_text failed: post-adopt fresh element write failed\n");
+                    ok = false;
+                }
+            }
+        }
+
+        g_smoke_watch_input_ctx = nil;
+        if (g_smoke_orig_discard_imp) {
+            (void)method_setImplementation(discard_m, (IMP)g_smoke_orig_discard_imp);
+            g_smoke_orig_discard_imp = NULL;
+        }
+        blood_ui_close(h);
+        if (ok && closed_tf) {
+            if ([closed_tf isAccessibilitySelectorAllowed:@selector(accessibilityNumberOfCharacters)] ||
+                [closed_tf isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)] ||
+                [closed_tf accessibilityNumberOfCharacters] != 0 ||
+                [closed_tf accessibilityStringForRange:NSMakeRange(0, 1)] != nil ||
+                !NSIsEmptyRect([closed_tf accessibilityFrameForRange:NSMakeRange(0, 1)]) ||
+                [closed_tf accessibilitySelectedTextRange].location != NSNotFound ||
+                [closed_tf accessibilitySelectedText] != nil) {
+                fprintf(stderr, "a11y_text failed: post-close stale element was not inert\n");
+                ok = false;
+            }
+            [closed_tf setAccessibilityValue:@"closed"];
+            [closed_tf setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
+            [closed_tf setAccessibilitySelectedText:@"closed"];
+        }
+        return ok;
+    }
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -6159,9 +7153,10 @@ int main(int argc, char **argv) {
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
             bool edit_responder = verify_edit_responder();
             bool text_context = verify_text_context();
+            bool a11y_text = verify_a11y_text();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s edit_responder=%s text_context=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
@@ -6171,8 +7166,9 @@ int main(int argc, char **argv) {
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    edit_responder ? "ok" : "FAILED",
                    text_context ? "ok" : "FAILED",
+                   a11y_text ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && edit_responder && text_context && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
         }
     }
 #endif

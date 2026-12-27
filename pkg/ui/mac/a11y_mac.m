@@ -88,6 +88,33 @@ static bool role_uses_title(uint8_t role) {
     }
 }
 
+static bool role_supports_text_ranges(uint8_t role) {
+    return role == UI_A11Y_ROLE_TEXT_FIELD ||
+           role == UI_A11Y_ROLE_LABEL ||
+           role == UI_A11Y_ROLE_HEADING;
+}
+
+static NSRange snap_surrogate_range(NSString *text, NSUInteger loc, NSUInteger len) {
+    NSUInteger total = text.length;
+    if (len == 0u || loc >= total) return NSMakeRange(loc, 0u);
+    NSUInteger end = loc + len;
+    if (loc > 0u) {
+        unichar at_loc = [text characterAtIndex:loc];
+        unichar prev = [text characterAtIndex:loc - 1u];
+        if (at_loc >= 0xDC00u && at_loc <= 0xDFFFu && prev >= 0xD800u && prev <= 0xDBFFu) {
+            loc--;
+        }
+    }
+    if (end > loc && end < total) {
+        unichar prev_end = [text characterAtIndex:end - 1u];
+        unichar at_end = [text characterAtIndex:end];
+        if (prev_end >= 0xD800u && prev_end <= 0xDBFFu && at_end >= 0xDC00u && at_end <= 0xDFFFu) {
+            end++;
+        }
+    }
+    return NSMakeRange(loc, end - loc);
+}
+
 static NSNumber *parse_numeric_value(NSString *text) {
     if (!text || text.length == 0) return nil;
     const char *s = [text UTF8String];
@@ -190,6 +217,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 @interface UiA11yStore : NSObject
 @property (nonatomic, weak)   NSView *hostView;
+@property (nonatomic, assign) uint64_t shellHandle;
 @property (nonatomic, assign) UiA11yActionCb actionCb;
 @property (nonatomic, assign) void *actionCtx;
 @property (nonatomic, assign) float uiScale;
@@ -201,6 +229,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, strong) NSMutableSet<UiA11yElement *> *textFields;
 @property (nonatomic, strong) NSMutableSet<UiA11yElement *> *embeds;
 @property (nonatomic, strong) NSMapTable<NSView *, UiA11yElement *> *claimedOwners;
+- (uint64_t)resolvedShellHandle;
 - (NSRect)viewFrameForElement:(UiA11yElement *)el;
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (UiA11yElement *)owningEmbedForView:(NSView *)sub;
@@ -298,7 +327,47 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return nil;
 }
 
+- (BOOL)isEditableTextField {
+    if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD ||
+        (self.flagsRaw & (UI_A11Y_FLAG_READ_ONLY | UI_A11Y_FLAG_DISABLED)) != 0u ||
+        !self.store || self.nodeId == 0uLL) {
+        return NO;
+    }
+    uint64_t handle = [self.store resolvedShellHandle];
+    if (handle == 0uLL) return NO;
+    return ui_mac_shell_a11y_can_edit_node(handle, self.nodeId) ? YES : NO;
+}
+
+- (NSString *)liveTextContextString {
+    if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return nil;
+    UiA11yStore *st = self.store;
+    if (!st || self.nodeId == 0uLL) return nil;
+    uint64_t handle = [st resolvedShellHandle];
+    if (handle == 0uLL) return nil;
+    void *cf = ui_mac_shell_a11y_copy_text(handle, self.nodeId);
+    return cf ? (NSString *)CFBridgingRelease(cf) : nil;
+}
+
+- (NSString *)a11yTextContent {
+    if (!role_supports_text_ranges(self.roleRaw) || !self.store) return nil;
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) {
+        NSString *live = [self liveTextContextString];
+        if (live) return live;
+        return self.valueText ?: @"";
+    }
+    if (self.roleRaw == UI_A11Y_ROLE_LABEL) {
+        return self.valueText.length > 0 ? self.valueText : (self.labelText ?: @"");
+    }
+    return self.labelText ?: @"";
+}
+
 - (id)accessibilityValue {
+    // Live focused text field reflects TextContext (including optimistic edits / active preedit).
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) {
+        NSString *live = [self liveTextContextString];
+        if (live) return live;
+        return self.valueText.length > 0 ? self.valueText : nil;
+    }
     // Headings expose their 1-based outline level as an NSNumber for VoiceOver's Headings rotor.
     if (self.roleRaw == UI_A11Y_ROLE_HEADING) {
         return (self.setSize == 0u && self.posInSet > 0u) ? @(self.posInSet) : nil;
@@ -356,22 +425,164 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSInteger)accessibilityNumberOfCharacters {
-    return (NSInteger)self.valueText.length;
+    NSString *text = [self a11yTextContent];
+    return text ? (NSInteger)text.length : 0;
+}
+
+- (NSRange)accessibilityVisibleCharacterRange {
+    NSString *text = [self a11yTextContent];
+    if (!text) return NSMakeRange(NSNotFound, 0u);
+    return NSMakeRange(0u, text.length);
+}
+
+- (NSString *)accessibilityStringForRange:(NSRange)range {
+    NSString *text = [self a11yTextContent];
+    if (!text) return nil;
+    NSUInteger total = text.length;
+    if (range.location == NSNotFound || range.location > total) return nil;
+    NSUInteger avail = total - range.location;
+    NSUInteger len = range.length < avail ? range.length : avail;
+    if (len == 0u) return @"";
+    NSRange snapped = snap_surrogate_range(text, range.location, len);
+    return [text substringWithRange:snapped];
+}
+
+- (NSRect)accessibilityFrameForRange:(NSRange)range {
+    if (!role_supports_text_ranges(self.roleRaw) || !self.store) return NSZeroRect;
+    if (range.location == NSNotFound) return NSZeroRect;
+    UiA11yStore *st = self.store;
+    NSRect vf = [st viewFrameForElement:self];
+    if (!isfinite(vf.origin.x) || !isfinite(vf.origin.y) ||
+        !isfinite(vf.size.width) || !isfinite(vf.size.height) ||
+        !(vf.size.width > 0.0 && vf.size.height > 0.0)) {
+        return NSZeroRect;
+    }
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && self.nodeId != 0uLL) {
+        uint64_t handle = [st resolvedShellHandle];
+        if (handle != 0uLL) {
+            double out[4] = { 0.0, 0.0, 0.0, 0.0 };
+            if (ui_mac_shell_a11y_frame_for_range(
+                handle, self.nodeId, (size_t)range.location, (size_t)range.length,
+                (double)vf.origin.x, (double)vf.origin.y, (double)vf.size.width, (double)vf.size.height,
+                out
+            )) {
+                return NSMakeRect((CGFloat)out[0], (CGFloat)out[1], (CGFloat)out[2], (CGFloat)out[3]);
+            }
+        }
+    }
+    NSString *text = [self a11yTextContent];
+    NSUInteger total = text ? text.length : 0u;
+    if (range.location > total) return NSZeroRect;
+    NSRect frame = [st screenFrameForElement:self];
+    if (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+        !isfinite(frame.size.width) || !isfinite(frame.size.height) ||
+        !(frame.size.width > 0.0 && frame.size.height > 0.0)) {
+        return NSZeroRect;
+    }
+    return frame;
 }
 
 - (NSRange)accessibilitySelectedTextRange {
-    NSView *view = self.store.hostView;
-    if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !self.isAccessibilityFocused ||
-        ![view conformsToProtocol:@protocol(NSTextInputClient)]) return NSMakeRange(NSNotFound, 0);
-    NSRange r = [(id<NSTextInputClient>)view selectedRange];
-    // The host value excludes a marked, provisional replacement.
-    if (r.location > self.valueText.length) return NSMakeRange(NSNotFound, 0);
-    return NSMakeRange(r.location, MIN(r.length, self.valueText.length - r.location));
+    if (!role_supports_text_ranges(self.roleRaw) || !self.store) return NSMakeRange(NSNotFound, 0u);
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && self.nodeId != 0uLL) {
+        BOOL focused = self.isAccessibilityFocused;
+        uint64_t handle = [self.store resolvedShellHandle];
+        if (handle != 0uLL) {
+            size_t loc = 0u, len = 0u;
+            bool from_ime = false;
+            if (ui_mac_shell_a11y_get_selection(handle, self.nodeId, focused ? true : false, &loc, &len, NULL, &from_ime)) {
+                if (from_ime) {
+                    NSUInteger total = self.valueText.length;
+                    if (loc > total) return NSMakeRange(NSNotFound, 0u);
+                    return NSMakeRange((NSUInteger)loc, MIN((NSUInteger)len, total - (NSUInteger)loc));
+                }
+                return NSMakeRange((NSUInteger)loc, (NSUInteger)len);
+            }
+        }
+        if (focused) return NSMakeRange(NSNotFound, 0u);
+    }
+    return NSMakeRange(0u, 0u);
 }
 
 - (NSString *)accessibilitySelectedText {
-    NSRange r = [self accessibilitySelectedTextRange];
-    return r.location == NSNotFound ? nil : [self.valueText substringWithRange:r];
+    if (!role_supports_text_ranges(self.roleRaw) || !self.store) return nil;
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && self.nodeId != 0uLL) {
+        BOOL focused = self.isAccessibilityFocused;
+        uint64_t handle = [self.store resolvedShellHandle];
+        if (handle != 0uLL) {
+            size_t loc = 0u, len = 0u;
+            void *cf = NULL;
+            bool from_ime = false;
+            if (ui_mac_shell_a11y_get_selection(handle, self.nodeId, focused ? true : false, &loc, &len, &cf, &from_ime)) {
+                if (cf) return (NSString *)CFBridgingRelease(cf);
+                if (from_ime) {
+                    NSUInteger total = self.valueText.length;
+                    if (loc > total) return nil;
+                    NSUInteger clamped = MIN((NSUInteger)len, total - (NSUInteger)loc);
+                    return clamped == 0u ? @"" : [self.valueText substringWithRange:snap_surrogate_range(self.valueText, (NSUInteger)loc, clamped)];
+                }
+                return @"";
+            }
+        }
+        if (focused) return nil;
+    }
+    return @"";
+}
+
+- (NSRange)accessibilityRangeForLine:(NSInteger)line {
+    NSString *text = [self a11yTextContent];
+    if (!text || line < 0) return NSMakeRange(NSNotFound, 0u);
+    NSUInteger total = text.length;
+    NSInteger cur = 0;
+    NSUInteger start = 0u;
+    for (NSUInteger i = 0u; i < total; i++) {
+        if ([text characterAtIndex:i] == (unichar)'\n') {
+            if (cur == line) return NSMakeRange(start, (i + 1u) - start);
+            cur++;
+            start = i + 1u;
+        }
+    }
+    if (cur == line) return NSMakeRange(start, total - start);
+    return NSMakeRange(NSNotFound, 0u);
+}
+
+- (NSInteger)accessibilityLineForIndex:(NSInteger)index {
+    NSString *text = [self a11yTextContent];
+    if (!text || index < 0) return NSNotFound;
+    NSUInteger total = text.length;
+    NSUInteger idx = (NSUInteger)index;
+    if (idx > total) return NSNotFound;
+    NSInteger line = 0;
+    for (NSUInteger i = 0u; i < idx; i++) {
+        if ([text characterAtIndex:i] == (unichar)'\n') line++;
+    }
+    return line;
+}
+
+- (void)setAccessibilitySelectedTextRange:(NSRange)range {
+    if (![self isEditableTextField]) return;
+    if (range.location == NSNotFound) return;
+    uint64_t handle = [self.store resolvedShellHandle];
+    if (handle == 0uLL) return;
+    (void)ui_mac_shell_a11y_set_selected_range(
+        handle, self.nodeId, (size_t)range.location, (size_t)range.length
+    );
+}
+
+- (void)setAccessibilitySelectedText:(NSString *)string {
+    if (![self isEditableTextField]) return;
+    if (![string isKindOfClass:[NSString class]]) return;
+    uint64_t handle = [self.store resolvedShellHandle];
+    if (handle == 0uLL) return;
+    (void)ui_mac_shell_a11y_replace_text(handle, self.nodeId, (__bridge void *)string, false);
+}
+
+- (void)setAccessibilityValue:(id)value {
+    if (![self isEditableTextField]) return;
+    if (![value isKindOfClass:[NSString class]]) return;
+    uint64_t handle = [self.store resolvedShellHandle];
+    if (handle == 0uLL) return;
+    (void)ui_mac_shell_a11y_replace_text(handle, self.nodeId, (__bridge void *)value, true);
 }
 
 - (void)setAccessibilityFocused:(BOOL)focused {
@@ -491,6 +702,21 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         return self.roleRaw == UI_A11Y_ROLE_DIALOG &&
                (self.flagsRaw & UI_A11Y_FLAG_DISABLED) == 0u &&
                self.store != nil;
+    }
+    if (selector == @selector(accessibilityNumberOfCharacters) ||
+        selector == @selector(accessibilityVisibleCharacterRange) ||
+        selector == @selector(accessibilityStringForRange:) ||
+        selector == @selector(accessibilityFrameForRange:) ||
+        selector == @selector(accessibilitySelectedTextRange) ||
+        selector == @selector(accessibilitySelectedText) ||
+        selector == @selector(accessibilityRangeForLine:) ||
+        selector == @selector(accessibilityLineForIndex:)) {
+        return role_supports_text_ranges(self.roleRaw) && self.store != nil;
+    }
+    if (selector == @selector(setAccessibilityValue:) ||
+        selector == @selector(setAccessibilitySelectedTextRange:) ||
+        selector == @selector(setAccessibilitySelectedText:)) {
+        return [self isEditableTextField];
     }
     if (selector == @selector(accessibilityRows) ||
         selector == @selector(accessibilityVisibleRows) ||
@@ -709,6 +935,12 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     return owner != nil;
 }
 
+- (uint64_t)resolvedShellHandle {
+    if (self.shellHandle != 0uLL) return self.shellHandle;
+    NSView *v = self.hostView;
+    return v ? ui_mac_shell_handle_for_view((__bridge void *)v) : 0uLL;
+}
+
 - (NSRect)viewFrameForElement:(UiA11yElement *)el {
     double ax = isfinite(el.relX) ? (double)el.relX : 0.0;
     double ay = isfinite(el.relY) ? (double)el.relY : 0.0;
@@ -818,6 +1050,7 @@ struct UiMacA11y {
 #ifdef UI_METAL_TEST
     uint64_t      layout_notifications;
     uint64_t      selected_rows_notifications;
+    uint64_t      selected_text_notifications;
 #endif
 };
 
@@ -933,6 +1166,11 @@ UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ct
         a->store_ref = (void *)CFBridgingRetain(st);
     }
     return a;
+}
+
+void ui_mac_a11y_set_shell_handle(UiMacA11y *a, uint64_t host) {
+    UiA11yStore *st = store_of(a);
+    if (st) st.shellHandle = host;
 }
 
 void ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale) {
@@ -1297,6 +1535,21 @@ bool ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, 
     return posted;
 }
 
+void ui_mac_a11y_notify_selected_text_changed(UiMacA11y *a, uint64_t node_id) {
+    UiA11yStore *st = store_of(a);
+    if (!st || node_id == 0uLL) return;
+    @autoreleasepool {
+        NSView *view = st.hostView;
+        if (!view) return;
+        UiA11yElement *el = st.byId[@(node_id)];
+        if (!el) return;
+#ifdef UI_METAL_TEST
+        a->selected_text_notifications++;
+#endif
+        NSAccessibilityPostNotification(el, NSAccessibilitySelectedTextChangedNotification);
+    }
+}
+
 // Cursor rects follow the same committed bounds as accessibility hit testing.
 // No global NSCursor changes, even during a modal tracking loop.
 void ui_mac_a11y_reset_cursor_rects(UiMacA11y *a) {
@@ -1365,6 +1618,7 @@ void ui_mac_a11y_detach(UiMacA11y *a) {
     if (!st) return;
     [st releaseAllClaimedViews];
     st.hostView = nil;
+    st.shellHandle = 0uLL;
     st.actionCb = NULL;
     st.actionCtx = NULL;
     a->cursor_rect_count = 0u;
@@ -1378,6 +1632,7 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
             a->store_ref = NULL;
             [st releaseAllClaimedViews];
             st.hostView = nil;
+            st.shellHandle = 0uLL;
             st.actionCb = NULL;
             st.actionCtx = NULL;
             for (UiA11yElement *el in st.order) {
@@ -1401,5 +1656,9 @@ uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *a) {
 
 uint64_t ui_mac_a11y_test_selected_rows_notifications(UiMacA11y *a) {
     return a ? a->selected_rows_notifications : 0uLL;
+}
+
+uint64_t ui_mac_a11y_test_selected_text_notifications(UiMacA11y *a) {
+    return a ? a->selected_text_notifications : 0uLL;
 }
 #endif

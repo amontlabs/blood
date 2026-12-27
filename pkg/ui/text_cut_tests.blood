@@ -1,0 +1,1206 @@
+/// End-to-end tests for single-line `ui.TextCut` ellipsis (`.End` and `.Middle`):
+/// relayout responsiveness (`400 -> 200 -> 400 pt` without `draw`), UAX #29 grapheme-cluster
+/// boundaries, tiny widths (`0..20 pt`), tall non-wrapping boxes, embedded newlines, proportional
+/// metrics, fractional advances, accessibility full-text preservation, `layout_lint` /
+/// `audit_frame_panes`, `fade_exit` ghosts, memoized subtrees, `place_host`, and
+/// `@budget(max_heap_allocs: 0)` warm relayout.
+namespace ui.text_cut_tests
+
+@derive(Eq, Show, Copy)
+priv enum Msg { Noop, Edit }
+
+priv fn on_edit(move _c: ui.FieldChange) -> Msg { Msg.Edit }
+
+priv struct CutApp {
+    end_text: str
+    mid_text: str
+    fit_text: str
+    tall_text: str
+    btn_text: str
+}
+
+priv fn cut_app_draw(s: CutApp, mut v: ui.View<Msg>) {
+    let end_st = v.style(ui.Style { text_cut: ui.TextCut.End })
+    let mid_st = v.style(ui.Style { text_cut: ui.TextCut.Middle })
+    let wrap_st = v.style(ui.Style { text_cut: ui.TextCut.None })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { v =>
+        v.text_box("end_lbl", s.end_text, .Fill, .Hug, end_st)
+        v.text_box("mid_lbl", s.mid_text, .Fill, .Hug, mid_st)
+        v.text_box("fit_lbl", s.fit_text, .Fill, .Hug, end_st)
+        v.text_box("tall_lbl", s.tall_text, .Fill, .Fixed(80.0), end_st)
+        v.text_box("wrap_lbl", s.end_text, .Fill, .Hug, wrap_st)
+        v.button_box("cut_btn", s.btn_text, .Fill, .Hug, mid_st, Msg.Noop)
+    }
+}
+
+priv fn cut_app_draw_forbidden(_s: CutApp, mut _v: ui.View<Msg>) {
+    assert false
+}
+
+priv fn run_text_of(fb: ui.engine.FrameBuffers, decl: ui.engine.Decl, run: ui.engine.TextRun) -> str {
+    let src: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { decl.bytes.view_of() }
+    let lo = run.byte_off.to_u64()
+    let hi = lo + run.byte_len.to_u64()
+    if hi <= src.len { std.text.from_utf8_lossy(src[lo..hi]) } else { "" }
+}
+
+priv fn a11y_label_of(a: ui.engine.Access, id: ui.Id) -> str {
+    let .Some(node) = a.node(id) else { return "" }
+    let lo = node.label_at.to_u64()
+    let hi = lo + node.label_len.to_u64()
+    if hi <= a.curr.bytes.len() {
+        std.text.from_utf8_lossy(a.curr.bytes.view_of()[lo..hi])
+    } else {
+        ""
+    }
+}
+
+priv fn find_run_for_y(w: ui.Scene<Msg>, fb: ui.engine.FrameBuffers, id: ui.Id) -> Option<ui.engine.TextRun> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let target = w.slab.shown.presented[node.to_u64()]
+    let cy = target.y + target.h * 0.5
+    for r in fb.runs {
+        let rc = std.simd.f32x4.to_array(r.rect)
+        let rcy = rc[1u64] + rc[3u64] * 0.5
+        if (rcy - cy).abs() <= 2.0 {
+            return .Some(r)
+        }
+    }
+    .None
+}
+
+priv fn outline_run_advances(fb: ui.engine.FrameBuffers, decl: ui.engine.Decl, text: ui.OutlineText) -> Vec<f32> {
+    let src: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { decl.bytes.view_of() }
+    let advs: Vec<f32> = []
+    for r in fb.runs {
+        let lo = r.byte_off.to_u64()
+        let hi = lo + r.byte_len.to_u64()
+        let scalars: u64 = 0u64
+        if hi <= src.len {
+            for i in lo..hi {
+                if ui.utf8_is_lead(src[i]) { scalars += 1u64 }
+            }
+        }
+        let sc = (r.size_milli.to_f32() / 16.0) / 13.0
+        advs.push(text.advance * sc * scalars.to_f32())
+    }
+    advs
+}
+
+/// Private zero-allocation test wrapper exercising warm `400 -> 200 -> 120 -> 200 -> 400` relayouts
+/// with `cut_app_draw_forbidden` (proving `draw` never runs) and full `encode_gpu`.
+@budget(max_heap_allocs: 0)
+priv fn warm_relayout_outline_cycle(
+    mut w: ui.Scene<Msg>,
+    mut app: CutApp,
+    mut sh: ui.Window,
+) -> (ui.engine.FrameKind, ui.engine.FrameKind, ui.engine.FrameKind, ui.engine.FrameKind) {
+    let text = ui.OutlineText {}
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k1 = w.step_with(app, mut sh, text, cut_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 120.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k2 = w.step_with(app, mut sh, text, cut_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k3 = w.step_with(app, mut sh, text, cut_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k4 = w.step_with(app, mut sh, text, cut_app_draw_forbidden)
+    (k1, k2, k3, k4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_relayout_host_cycle(
+    mut w: ui.Scene<Msg>,
+    mut app: CutApp,
+    mut sh: ui.Window,
+) -> (ui.engine.FrameKind, ui.engine.FrameKind) needs { ui.WindowHost } {
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k1 = w.step_host_with(app, mut sh, cut_app_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k2 = w.step_host_with(app, mut sh, cut_app_draw_forbidden)
+    (k1, k2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_place_host_cycle(
+    decl: ui.engine.Decl,
+    sh: ui.Window,
+    mut laid: ui.engine.Laid,
+) needs { ui.WindowHost } {
+    ui.engine.place_host(decl, 200.0, 300.0, sh, mut laid)
+    ui.engine.place_host(decl, 120.0, 300.0, sh, mut laid)
+    ui.engine.place_host(decl, 400.0, 300.0, sh, mut laid)
+}
+
+test "TextCut enum variants and Style.text_cut defaults are distinct" {
+    assert ui.TextCut.None != ui.TextCut.End
+    assert ui.TextCut.None != ui.TextCut.Middle
+    assert ui.TextCut.End != ui.TextCut.Middle
+    let base = ui.Style {}
+    assert base.text_cut == ui.TextCut.None
+    assert base.with_text_cut(.End).text_cut == ui.TextCut.End
+    assert base.with_text_cut(.Middle).text_cut == ui.TextCut.Middle
+}
+
+test "relayout 400 -> 200 -> 400 pt without draw updates End/Middle ellipsis, restores full text, preserves a11y, passes audit/lint, and stays 0-alloc warm" {
+    let app = CutApp {
+        end_text: "abcdefghijklmnopqrstuvwxyz0123456789ABCD" // 40 chars = 280 pt under OutlineText (7 pt/scalar)
+        mid_text: "/Users/dev/projects/ravine/src/workspace.blood" // 46 chars = 322 pt
+        fit_text: "short.txt" // 9 chars = 63 pt
+        tall_text: "Tall single-line box must never wrap when cut" // 45 chars = 315 pt
+        btn_text: "sha256:0123456789abcdef0123456789abcdef" // 39 chars = 273 pt (+16 pad = 289 pt)
+    }
+    let w = ui.Scene.open<Msg>(32u64, 400.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    // Cold frame at 400 pt: draw runs once; all text fits without ellipsis.
+    let k0 = w.step_with(app, mut sh, text, cut_app_draw)
+    assert k0 is ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+
+    let root = ui.key("root")
+    let end_id = root.child("end_lbl")
+    let mid_id = root.child("mid_lbl")
+    let fit_id = root.child("fit_lbl")
+    let tall_id = root.child("tall_lbl")
+    let wrap_id = root.child("wrap_lbl")
+    let btn_id = root.child("cut_btn")
+
+    let end_i = (w.slab.v.decl.find(end_id) ?? 0u32).to_u64()
+    let mid_i = (w.slab.v.decl.find(mid_id) ?? 0u32).to_u64()
+    let wrap_i = (w.slab.v.decl.find(wrap_id) ?? 0u32).to_u64()
+    let end_h_400 = w.slab.laid.nat[end_i].h
+    let mid_h_400 = w.slab.laid.nat[mid_i].h
+
+    let .Some(r_end_400) = find_run_for_y(w, sh.core.fb, end_id) else { assert false; return }
+    let .Some(r_mid_400) = find_run_for_y(w, sh.core.fb, mid_id) else { assert false; return }
+    let .Some(r_fit_400) = find_run_for_y(w, sh.core.fb, fit_id) else { assert false; return }
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_end_400) == app.end_text
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_mid_400) == app.mid_text
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_fit_400) == app.fit_text
+    assert sh.core.fb.text.len() == 0u64
+
+    // Resize to 200 pt using `cut_app_draw_forbidden`: Relayout only, NO draw!
+    w.input_with(mut app, ui.Input.Resize { width: 200.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k200 = w.step_with(app, mut sh, text, cut_app_draw_forbidden)
+    assert k200 == ui.engine.FrameKind.Relayout
+    assert w.slab.laid.most_probes() <= 2u8
+
+    // Neither TextCut node wraps, unlike the plain TextCut.None sibling.
+    assert w.slab.laid.nat[end_i].h == end_h_400
+    assert w.slab.laid.nat[mid_i].h == mid_h_400
+    assert w.slab.laid.nat[wrap_i].h > end_h_400 + 1.0
+
+    // Verify .End truncation at 200 pt: 200 pt / 7 pt = 28 scalars -> 27 prefix chars + "…".
+    let .Some(end_run_200) = find_run_for_y(w, sh.core.fb, end_id) else { assert false; return }
+    assert run_text_of(sh.core.fb, w.slab.v.decl, end_run_200) == "abcdefghijklmnopqrstuvwxyz0…"
+
+    // Verify .Middle truncation at 200 pt: balanced 14 prefix + "…" + 13 suffix.
+    let .Some(mid_run_200) = find_run_for_y(w, sh.core.fb, mid_id) else { assert false; return }
+    assert run_text_of(sh.core.fb, w.slab.v.decl, mid_run_200) == "/Users/dev/pro…rkspace.blood"
+
+    // Short label still fits at 200 pt with no ellipsis.
+    let .Some(fit_run_200) = find_run_for_y(w, sh.core.fb, fit_id) else { assert false; return }
+    assert run_text_of(sh.core.fb, w.slab.v.decl, fit_run_200) == app.fit_text
+
+    // Tall 80 pt box with TextCut.End stays single-line (`!text_run_is_wrapped`) and ellipsizes.
+    let .Some(tall_run_200) = find_run_for_y(w, sh.core.fb, tall_id) else { assert false; return }
+    let tall_rc = std.simd.f32x4.to_array(tall_run_200.rect)
+    assert !ui.engine.text_run_is_wrapped(tall_run_200.align, tall_run_200.size_milli.to_f32() / 16.0, tall_rc[3u64])
+    let tall_got_200 = run_text_of(sh.core.fb, w.slab.v.decl, tall_run_200)
+    assert tall_got_200.ends_with("…") && tall_got_200.len < app.tall_text.len
+
+    // Non-field Button with TextCut.Middle also ellipsizes at 200 pt.
+    let .Some(btn_run_200) = find_run_for_y(w, sh.core.fb, btn_id) else { assert false; return }
+    let btn_got_200 = run_text_of(sh.core.fb, w.slab.v.decl, btn_run_200)
+    assert btn_got_200.contains("…") && btn_got_200.starts_with("sha256:") && btn_got_200.ends_with("abcdef")
+
+    // Accessibility (VoiceOver) MUST keep the full untruncated text at 200 pt!
+    assert w.a11y.speak(end_id) == "${app.end_text}, text"
+    assert w.a11y.speak(mid_id) == "${app.mid_text}, text"
+    assert w.a11y.speak(tall_id) == "${app.tall_text}, text"
+    assert w.a11y.speak(btn_id) == "${app.btn_text}, button"
+
+    // layout_lint reports zero ContentOverflow findings for the truncated TextCut nodes.
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    for f in findings {
+        let nd = f.node.to_u64()
+        assert !(f.rule is ui.LayoutRule.ContentOverflow && (nd == end_i || nd == mid_i))
+    }
+
+    // audit_frame_panes with check_all_text_runs reports zero TextOverflow on the truncated runs.
+    let advs = outline_run_advances(sh.core.fb, w.slab.v.decl, text)
+    let warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(
+        sh.core.fb, [], advs.view_of(), [], [], [], [], [], [], [], [],
+        ui.AuditConfig { viewport: ui.Rect.new(0.0, 0.0, 200.0, 300.0), check_all_text_runs: true },
+        mut warns,
+    )
+    for aw in warns { assert !(aw.kind is ui.AuditKind.TextOverflow) }
+
+    // Resize back to 400 pt using `cut_app_draw_forbidden`: Relayout only, NO draw, full text restored!
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 300.0 }, cut_app_draw_forbidden) { _, move _, move c => c }
+    let k400 = w.step_with(app, mut sh, text, cut_app_draw_forbidden)
+    assert k400 == ui.engine.FrameKind.Relayout
+    assert sh.core.fb.text.len() == 0u64
+    let .Some(r_end_back) = find_run_for_y(w, sh.core.fb, end_id) else { assert false; return }
+    let .Some(r_mid_back) = find_run_for_y(w, sh.core.fb, mid_id) else { assert false; return }
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_end_back) == app.end_text
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_mid_back) == app.mid_text
+    assert w.a11y.speak(end_id) == "${app.end_text}, text"
+    assert w.a11y.speak(mid_id) == "${app.mid_text}, text"
+
+    // Warm relayout cycle (400 -> 200 -> 120 -> 200 -> 400) enforces @budget(max_heap_allocs: 0).
+    let (r1, r2, r3, r4) = warm_relayout_outline_cycle(mut w, mut app, mut sh)
+    assert r1 == .Relayout && r2 == .Relayout && r3 == .Relayout && r4 == .Relayout
+    assert sh.core.fb.text.len() == 0u64
+}
+
+priv fn prop_width(text: [u8], size_pt: f32) -> f32 {
+    let sc = size_pt / 13.0
+    let total: f32 = 0.0
+    let at: u64 = 0u64
+    while at < text.len {
+        let next = ui.next_utf8_cluster(text, at, text.len)
+        let clen = next - at
+        if clen == 3u64 && text[at] == 0xE2u8 && text[at + 1u64] == 0x80u8 && text[at + 2u64] == 0xA6u8 {
+            total = total + 9.0 * sc
+        } else if clen > 1u64 {
+            total = total + 10.0 * sc
+        } else {
+            let b = text[at]
+            if b == 'i' || b == 'l' || b == '.' || b == '/' {
+                total = total + 3.0 * sc
+            } else if b == 'W' || b == 'M' {
+                total = total + 12.0 * sc
+            } else {
+                total = total + 7.0 * sc
+            }
+        }
+        at = next
+    }
+    total
+}
+
+/// Variable-width mock probe: 'i'/'l'/'.'/'/' = 3.0 pt, 'W'/'M' = 12.0 pt,
+/// '…' = 9.0 pt, multi-byte UTF-8 = 10.0 pt per cluster, ASCII default = 7.0 pt.
+priv layer PropProbe: ui.engine.HostTextProbe {
+    fn measure(_handle: u64, text: [u8], size_pt: f32, _face: u32) -> f32 {
+        prop_width(text, size_pt)
+    }
+    fn metrics(_handle: u64, size_pt: f32, _face: u8) -> Option<ui.FontMetrics> {
+        .Some(ui.FontMetrics.fallback(size_pt / 13.0))
+    }
+}
+
+priv fn apply_cut_str(s: str, span: ui.engine.TextCutSpan) -> str {
+    let out: Vec<u8> = []
+    let p = span.prefix_len.to_u64()
+    let sf = span.suffix_len.to_u64()
+    for i in 0u64..p { out.push(s.byte(i)) }
+    if span.ellipsis {
+        out.push(0xE2u8)
+        out.push(0x80u8)
+        out.push(0xA6u8)
+    }
+    let s_off = s.len - sf
+    for i in s_off..s.len { out.push(s.byte(i)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_cluster_boundary(bytes: [u8], pos: u64) -> bool {
+    if pos == 0u64 || pos == bytes.len { return true }
+    if pos > bytes.len { return false }
+    ui.snap_utf8_cluster(bytes, 0u64, bytes.len, pos) == pos
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cut_probe(
+    ht: ui.engine.HostText,
+    font: ui.Font,
+    view: [u8],
+    len: u32,
+) -> (Option<ui.engine.TextCutSpan>, Option<ui.engine.TextCutSpan>) needs { ui.engine.HostTextProbe } {
+    let a = ht.cut_with(font, view, 0u32, len, 45.0, .End)
+    let b = ht.cut_with(font, view, 0u32, len, 45.0, .Middle)
+    (a, b)
+}
+
+test "HostText.cut_with handles UTF-8 multi-byte, combining marks, ZWJ emoji, flags, proportional metrics, and tiny widths 0..20 pt with 0 allocs" {
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let font = ui.Font.body()
+    provide { PropProbe } {
+        let samples: Vec<str> = [
+            "e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}",
+            "café\u{0301} — 日本語テスト — \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}\u{1F1FA}\u{1F1F8}\u{1F1E9}\u{1F1EA}",
+            "\u{0915}\u{094D}\u{0937}\u{0938}\u{094D}\u{0924}\u{094D}\u{0930}\u{0940}abc",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+            "ab",
+            "a",
+            "iiiiiiiiiW",
+            "Wiiiiiiiii",
+        ]
+        for s in samples {
+            let bs = ui.engine.shell_bytes(s)
+            let view = bs.view_of()
+            let full_w = ui.engine.HostTextProbe.measure(1u64, view, 13.0, 0u32)
+            let widths: Vec<f32> = [0.0, 0.5, 1.0, 3.0, 6.0, 8.9, 9.0, 9.5, 11.0, 12.0, 15.0, 18.0, 19.0, 20.0, 25.0, 30.0, 42.0, 60.0, 90.0, 160.0]
+            for w in widths {
+                for mode in [ui.TextCut.End, ui.TextCut.Middle] {
+                    let res = ht.cut_with(font, view, 0u32, s.len.to_u32(), w, mode)
+                    if !(full_w > w) {
+                        assert res is .None
+                    } else {
+                        let .Some(span) = res else { assert false; return }
+                        let p = span.prefix_len.to_u64()
+                        let sf = span.suffix_len.to_u64()
+                        assert p <= s.len && sf <= s.len - p
+                        assert is_cluster_boundary(view, p)
+                        assert is_cluster_boundary(view, s.len - sf)
+                        assert p + sf < s.len
+                        let rendered = apply_cut_str(s, span)
+                        let rbs = ui.engine.shell_bytes(rendered)
+                        assert std.bytes.is_valid_utf8(rbs.view_of())
+                        let rw = ui.engine.HostTextProbe.measure(1u64, rbs.view_of(), 13.0, 0u32)
+                        assert rw <= w + 0.001
+                        if w < 9.0 {
+                            assert rendered == "" && !span.ellipsis
+                        } else {
+                            assert span.ellipsis
+                            if mode is .End { assert sf == 0u64 && rendered.ends_with("…") }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Asymmetric proportional Middle balance: "iiiiiiiiiW" at 30 pt (dot=9, room=21 -> "iii…W" = 9+9+12=30).
+        let asym1 = ui.engine.shell_bytes("iiiiiiiiiW")
+        let .Some(s1) = ht.cut_with(font, asym1.view_of(), 0u32, 10u32, 30.0, .Middle) else { assert false; return }
+        assert apply_cut_str("iiiiiiiiiW", s1) == "iii…W"
+
+        let asym2 = ui.engine.shell_bytes("Wiiiiiiiii")
+        let .Some(s2) = ht.cut_with(font, asym2.view_of(), 0u32, 10u32, 30.0, .Middle) else { assert false; return }
+        assert apply_cut_str("Wiiiiiiiii", s2) == "W…iii"
+
+        // Zero-allocation verification on HostText.cut_with itself.
+        let zbuf = ui.engine.shell_bytes("café\u{0301} — 日本語テスト — abcdefghij")
+        let (za, zb) = zero_alloc_cut_probe(ht, font, zbuf.view_of(), zbuf.len().to_u32())
+        assert za is .Some(_) && zb is .Some(_)
+    }
+}
+
+test "place_host and step_host_with relayout 400 -> 200 -> 400 with zero warm heap allocs" {
+    provide { ui.WindowHost } {
+        // Every string fits within 400 pt under HostText.headless() (7.8 pt/scalar -> <= 48 chars),
+        // and exceeds 200 pt (> 26 chars) except fit_text.
+        let app = CutApp {
+            end_text: "host-relayout-endpoint-0123456789abcdef" // 39 chars = 304.2 pt
+            mid_text: "https://api.staging.example.com/v1/ravine" // 41 chars = 319.8 pt
+            fit_text: "ok"
+            tall_text: "tall host single-line label stays one line" // 42 chars = 327.6 pt
+            btn_text: "action-long-button-label-1234567890" // 35 chars = 273.0 pt (+16 pad = 289 pt)
+        }
+        let w = ui.Scene.open<Msg>(32u64, 400.0, 300.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_host_with(app, mut sh, cut_app_draw)
+        assert sh.core.fb.text.len() == 0u64
+
+        // First transition 400 -> 200 -> 400 under @budget(max_heap_allocs: 0) on the very first relayout!
+        let (k1, k2) = warm_relayout_host_cycle(mut w, mut app, mut sh)
+        assert k1 == .Relayout && k2 == .Relayout
+        assert sh.core.fb.text.len() == 0u64
+
+        // Direct place_host relayout cycle also runs allocation-free.
+        warm_place_host_cycle(w.slab.v.decl, sh, mut w.slab.laid)
+        assert w.slab.laid.cuts.len() == 0u64
+
+        // Verify live native macOS host when available.
+        if !ui.host_capabilities().is_empty() {
+            let live = ui.Window.open(400.0, 300.0, "TextCut", .Dark, .Headless {})
+            defer live.close()
+            assert live.is_open()
+            let lw = ui.Scene.open<Msg>(32u64, 400.0, 300.0)
+            lw.prefer(.Instant)
+            let _ = lw.step_host_with(app, mut live, cut_app_draw)
+            let (lk1, lk2) = warm_relayout_host_cycle(mut lw, mut app, mut live)
+            assert lk1 == .Relayout && lk2 == .Relayout
+            assert live.core.fb.text.len() == 0u64
+        }
+    }
+}
+
+priv struct TinyApp { label: str }
+
+priv fn tiny_draw(s: TinyApp, mut v: ui.View<Msg>) {
+    let end_st = v.style(ui.Style { text_cut: ui.TextCut.End })
+    let mid_st = v.style(ui.Style { text_cut: ui.TextCut.Middle })
+    v.col("troot", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { v =>
+        v.text_box("e", s.label, .Fill, .Hug, end_st)
+        v.text_box("m", s.label, .Fill, .Hug, mid_st)
+    }
+}
+
+priv fn tiny_draw_forbidden(_s: TinyApp, mut _v: ui.View<Msg>) { assert false }
+
+test "tiny widths 0..20 pt and embedded line breaks never wrap, glue lines, panic, loop, or lose a11y text" {
+    let app = TinyApp { label: "line one\nline two — café\u{0301} 🚀" }
+    let w = ui.Scene.open<Msg>(16u64, 400.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, tiny_draw)
+    let root = ui.key("troot")
+    let eid = root.child("e")
+    let mid = root.child("m")
+    let ei = (w.slab.v.decl.find(eid) ?? 0u32).to_u64()
+    let mi = (w.slab.v.decl.find(mid) ?? 0u32).to_u64()
+    // Embedded newlines do not trigger multiline height when TextCut != .None.
+    assert w.slab.laid.nat[ei].h == 16.0 && w.slab.laid.nat[mi].h == 16.0
+
+    for width in [0.0f32, 1.0, 4.0, 6.9, 7.0, 10.0, 14.0, 20.0, 400.0] {
+        w.input_with(mut app, ui.Input.Resize { width, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+        let k = w.step_with(app, mut sh, text, tiny_draw_forbidden)
+        assert k == .Relayout
+        assert w.slab.laid.nat[ei].h == 16.0 && w.slab.laid.nat[mi].h == 16.0
+        if width < 7.0 {
+            assert sh.core.fb.runs.len() == 0u64
+            // Empty cuts do not falsely mark glyph layers.
+            assert sh.core.fb.glyph_layers == 0u8
+        } else if width < 14.0 {
+            assert sh.core.fb.runs.len() == 2u64
+            assert sh.core.fb.glyph_layers == 1u8
+            assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64]) == "…"
+            assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[1u64]) == "…"
+        } else if width <= 20.0 {
+            assert sh.core.fb.runs.len() == 2u64
+            let ge = run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64])
+            let gm = run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[1u64])
+            assert ge.ends_with("…") && gm.contains("…") && !ge.contains("\n") && !gm.contains("\n")
+        } else {
+            // Even at 400 pt, embedded line breaks always cut cleanly so lines never glue together.
+            assert sh.core.fb.runs.len() == 2u64
+            assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64]) == "line one…"
+            assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[1u64]) == "line one…line two — café\u{0301} 🚀"
+        }
+        // Full UTF-8 text preserved in a11y (`Access.curr.bytes`) whenever visible (`width > 0.0`),
+        // and `lint_layout` stays clean (no ContentOverflow or band desync even when `out_len == 0`).
+        if width > 0.0 {
+            assert a11y_label_of(w.a11y, eid) == app.label
+            assert a11y_label_of(w.a11y, mid) == app.label
+            let lint_tiny = ui.lint_layout(w, ui.LayoutLintConfig {})
+            for f in lint_tiny { assert !(f.rule is ui.LayoutRule.ContentOverflow) }
+        }
+    }
+
+    // Break-free UTF-8 string restores completely at 400 pt with no ellipsis.
+    let single_app = TinyApp { label: "alpha — café\u{0301} 🚀" }
+    let sw = ui.Scene.open<Msg>(16u64, 400.0, 120.0)
+    sw.prefer(.Instant)
+    let ssh = ui.Window.headless(.Dark)
+    let _ = sw.step_with(single_app, mut ssh, text, tiny_draw)
+    assert ssh.core.fb.text.len() == 0u64 && ssh.core.fb.runs.len() == 2u64
+    assert run_text_of(ssh.core.fb, sw.slab.v.decl, ssh.core.fb.runs[0u64]) == single_app.label
+    assert run_text_of(ssh.core.fb, sw.slab.v.decl, ssh.core.fb.runs[1u64]) == single_app.label
+
+    // All 6 line-break encodings (LF, CR, CRLF, U+0085, U+2028, U+2029) always cut for End & Middle.
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let font = ui.Font.body()
+    provide { PropProbe } {
+        for brk in ["\n", "\r", "\r\n", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            let s = "first${brk}second"
+            let raw = ui.engine.shell_bytes(s)
+            let .Some(ce) = ht.cut_with(font, raw.view_of(), 0u32, raw.len().to_u32(), 400.0, ui.TextCut.End) else { assert false; return }
+            assert apply_cut_str(s, ce) == "first…"
+            let .Some(cm) = ht.cut_with(font, raw.view_of(), 0u32, raw.len().to_u32(), 400.0, ui.TextCut.Middle) else { assert false; return }
+            assert apply_cut_str(s, cm) == "first…second"
+        }
+        // Multiple breaks: Middle drops from <= first break through >= last break.
+        let multi = "head\nmiddle line\u{2028}tail"
+        let mb = ui.engine.shell_bytes(multi)
+        let .Some(me) = ht.cut_with(font, mb.view_of(), 0u32, mb.len().to_u32(), 400.0, ui.TextCut.End) else { assert false; return }
+        let .Some(mm) = ht.cut_with(font, mb.view_of(), 0u32, mb.len().to_u32(), 400.0, ui.TextCut.Middle) else { assert false; return }
+        assert apply_cut_str(multi, me) == "head…"
+        assert apply_cut_str(multi, mm) == "head…tail"
+        // Leading, trailing, and break-only strings never leak breaks.
+        let lead = "\nonly"
+        let lb = ui.engine.shell_bytes(lead)
+        let .Some(le) = ht.cut_with(font, lb.view_of(), 0u32, lb.len().to_u32(), 400.0, ui.TextCut.End) else { assert false; return }
+        let .Some(lm) = ht.cut_with(font, lb.view_of(), 0u32, lb.len().to_u32(), 400.0, ui.TextCut.Middle) else { assert false; return }
+        assert apply_cut_str(lead, le) == "…" && apply_cut_str(lead, lm) == "…only"
+        let trail = "only\r\n"
+        let tb = ui.engine.shell_bytes(trail)
+        let .Some(te) = ht.cut_with(font, tb.view_of(), 0u32, tb.len().to_u32(), 400.0, ui.TextCut.End) else { assert false; return }
+        let .Some(tm) = ht.cut_with(font, tb.view_of(), 0u32, tb.len().to_u32(), 400.0, ui.TextCut.Middle) else { assert false; return }
+        assert apply_cut_str(trail, te) == "only…" && apply_cut_str(trail, tm) == "only…"
+        let only_brk = "\r\n"
+        let bb = ui.engine.shell_bytes(only_brk)
+        let .Some(be) = ht.cut_with(font, bb.view_of(), 0u32, bb.len().to_u32(), 400.0, ui.TextCut.End) else { assert false; return }
+        let .Some(bm) = ht.cut_with(font, bb.view_of(), 0u32, bb.len().to_u32(), 400.0, ui.TextCut.Middle) else { assert false; return }
+        assert apply_cut_str(only_brk, be) == "…" && apply_cut_str(only_brk, bm) == "…"
+    }
+}
+
+@derive(Copy)
+priv struct MemoCutApp { rev: u64, extra_top: bool }
+
+priv fn memo_cut_draw(s: MemoCutApp, mut v: ui.View<Msg>) {
+    let end_st = v.style(ui.Style { text_cut: ui.TextCut.End })
+    v.col("mroot", ui.Box { w: .Fill, h: .Fill }) { v =>
+        if s.extra_top { v.spacer("top", .Fill, .Fixed(16.0)) }
+        v.col_rev("memo_box", s.rev, ui.Box { w: .Fill, h: .Hug }) { v =>
+            for idx in 0u64..8u64 {
+                v.text_box("row_${idx}", "memoized-long-label-for-truncation-check-0123456789", .Fill, .Hug, end_st)
+            }
+        }
+    }
+}
+
+test "memoized col_rev preserves and updates TextCut across Shifted rebuilds and Relayout" {
+    let app = MemoCutApp { rev: 1u64, extra_top: false }
+    let w = ui.Scene.open<Msg>(32u64, 160.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut sh, text, memo_cut_draw)
+    assert w.slab.laid.cuts.len() == 8u64
+    let first_cut = run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64])
+    assert first_cut.ends_with("…")
+
+    // Shift memoized block vertically without changing width: memo layout reuses saved cuts!
+    app.extra_top = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_outline_with(app, mut sh, text, memo_cut_draw)
+    assert w.slab.laid.cuts.len() == 8u64
+    assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64]) == first_cut
+
+    // Relayout wider: cuts clear and full text restores.
+    w.input_with(mut app, ui.Input.Resize { width: 500.0, height: 200.0 }, memo_cut_draw) { _, move _, move c => c }
+    let k = w.step_outline_with(app, mut sh, text, memo_cut_draw)
+    assert k == .Relayout && w.slab.laid.cuts.len() == 0u64 && sh.core.fb.text.len() == 0u64
+}
+
+@derive(Copy)
+priv struct Memo40App { rev: u64, narrow: bool, extra_top: bool }
+
+priv fn memo40_draw(s: Memo40App, mut v: ui.View<Msg>) {
+    let end_st = v.style(ui.Style { text_cut: ui.TextCut.End })
+    let box_w: ui.Sizing = if s.narrow { .Fixed(160.0) } else { .Fixed(500.0) }
+    v.col("m40root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        if s.extra_top { v.spacer("top40", .Fill, .Fixed(12.0)) }
+        v.col("wrap40", ui.Box { w: box_w, h: .Hug }) { v =>
+            v.col_rev("memo40", s.rev, ui.Box { w: .Fill, h: .Hug }) { v =>
+                for idx in 0u64..40u64 {
+                    v.text_box("r${idx}", "memoized-forty-row-truncation-label-abcdefghijklmnopqrstuvwxyz", .Fill, .Hug, end_st)
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_memo40_miss_and_shift(
+    mut w: ui.Scene<Msg>,
+    mut app: Memo40App,
+    mut sh: ui.Window,
+) -> (ui.engine.FrameKind, ui.engine.FrameKind) {
+    let text = ui.OutlineText {}
+    app.narrow = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let k_miss = w.step_outline_with(app, mut sh, text, memo40_draw)
+    app.extra_top = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let k_shift = w.step_outline_with(app, mut sh, text, memo40_draw)
+    (k_miss, k_shift)
+}
+
+test "40-row memoized col_rev width-change Miss rebuild allocates 0 times on first cut" {
+    let app = Memo40App { rev: 1u64, narrow: false, extra_top: false }
+    let w = ui.Scene.open<Msg>(128u64, 520.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    // Cold frame at 500 pt: 0 cuts, yet `saved.cuts` is pre-reserved to `run.end - run.first`.
+    let _ = w.step_outline_with(app, mut sh, text, memo40_draw)
+    assert w.slab.laid.cuts.len() == 0u64
+    // Warm up the second Decl buffer once at 500 pt (still 0 cuts) so double-buffered Decl/a11y are warm.
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_outline_with(app, mut sh, text, memo40_draw)
+    assert w.slab.laid.cuts.len() == 0u64
+
+    // First-ever cut on memo .Miss (500 -> 160 pt) + subsequent .Shifted rebuild: 0 heap allocs!
+    let (k_miss, k_shift) = warm_memo40_miss_and_shift(mut w, mut app, mut sh)
+    assert (k_miss is ui.engine.FrameKind.Rebuild { cause: _ })
+    assert (k_shift is ui.engine.FrameKind.Rebuild { cause: _ })
+    assert w.slab.laid.cuts.len() == 40u64 && sh.core.fb.runs.len() == 40u64
+    for r in sh.core.fb.runs {
+        assert run_text_of(sh.core.fb, w.slab.v.decl, r).ends_with("…")
+    }
+}
+
+@derive(Copy)
+priv struct FadeCutApp { show: bool }
+
+priv fn fade_cut_draw(s: FadeCutApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { text_cut: ui.TextCut.End, fade_exit: true })
+    v.col("fade_root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        if s.show {
+            v.text_box("gone", "a-long-fading-label-that-gets-truncated-at-140pt-and-expands-at-500pt", .Fill, .Hug, st)
+        }
+    }
+}
+
+priv fn fade_cut_draw_forbidden(_s: FadeCutApp, mut _v: ui.View<Msg>) { assert false }
+
+@budget(max_heap_allocs: 0)
+priv fn warm_relayout_after_trim(
+    mut w: ui.Scene<Msg>,
+    mut app: FadeCutApp,
+    mut sh: ui.Window,
+) -> ui.engine.FrameKind {
+    w.input_with(mut app, ui.Input.Resize { width: 520.0, height: 80.0 }, fade_cut_draw_forbidden) { _, move _, move c => c }
+    w.step_with(app, mut sh, ui.OutlineText {}, fade_cut_draw_forbidden)
+}
+
+test "fade_exit ghost preserves truncated ellipsis text and Scene.trim keeps fade_bytes warm on Relayout" {
+    let app = FadeCutApp { show: true }
+    let w = ui.Scene.open<Msg>(16u64, 140.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, fade_cut_draw)
+    assert sh.core.fb.runs.len() == 1u64
+    let shown_before = run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64])
+    assert shown_before.ends_with("…")
+
+    // Trim sidecars while truncated, then warm-relayout wider so full text snapshots into fade_bytes with 0 allocs.
+    w.trim()
+    let k_wide = warm_relayout_after_trim(mut w, mut app, mut sh)
+    assert k_wide == ui.engine.FrameKind.Relayout
+    assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64]) == "a-long-fading-label-that-gets-truncated-at-140pt-and-expands-at-500pt"
+
+    // Empty-cut at 4.0 pt (`shown.fade_texts.len() == 0`) -> Scene.trim() -> warm Relayout(520.0 pt) allocates 0 times!
+    w.input_with(mut app, ui.Input.Resize { width: 4.0, height: 80.0 }, fade_cut_draw_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, fade_cut_draw_forbidden)
+    assert sh.core.fb.runs.len() == 0u64 && w.slab.shown.fade_texts.len() == 0u64
+    w.trim()
+    let k_after_empty_trim = warm_relayout_after_trim(mut w, mut app, mut sh)
+    assert k_after_empty_trim == ui.engine.FrameKind.Relayout
+    assert sh.core.fb.runs.len() == 1u64
+    assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64]) == "a-long-fading-label-that-gets-truncated-at-140pt-and-expands-at-500pt"
+
+    // Resize back to 140 pt, then unmount with Msg rebuild so fade_exit spawns a truncated ghost.
+    w.input_with(mut app, ui.Input.Resize { width: 140.0, height: 80.0 }, fade_cut_draw_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, fade_cut_draw_forbidden)
+    app.show = false
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, text, fade_cut_draw)
+    assert sh.core.fb.runs.len() == 1u64
+    assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[0u64]) == shown_before
+}
+
+priv struct HugPadApp { label: str }
+
+priv fn hug_pad_draw(s: HugPadApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { text_cut: ui.TextCut.End, pad: ui.Insets.all(8.3) })
+    let fixed_skip = v.style(ui.Style { text_cut: ui.TextCut.End, skip_text_measure: true })
+    v.col("hroot", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.text("hug_frac", s.label, st)
+        v.text_box("fixed_skip", "long-text-with-skip-text-measure-flag", .Fixed(80.0), .Fixed(20.0), fixed_skip)
+    }
+}
+
+test "unnarrowed Hug label with fractional padding never spuriously cuts, and skip_text_measure still cuts" {
+    let app = HugPadApp { label: "exact fit label" }
+    let w = ui.Scene.open<Msg>(16u64, 400.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.TestText.default_fractional(), hug_pad_draw)
+    let root = ui.key("hroot")
+    let .Some(r_hug) = find_run_for_y(w, sh.core.fb, root.child("hug_frac")) else { assert false; return }
+    let .Some(r_skip) = find_run_for_y(w, sh.core.fb, root.child("fixed_skip")) else { assert false; return }
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_hug) == "exact fit label"
+    assert run_text_of(sh.core.fb, w.slab.v.decl, r_skip).ends_with("…")
+}
+
+priv struct FixedSlackApp { labels: Vec<str>, widths: Vec<f32>, deficit: f32 }
+
+priv fn fixed_slack_draw(s: FixedSlackApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { text_cut: ui.TextCut.End, pad: ui.Insets.all(6.3) })
+    v.col("fsroot", ui.Box { w: .Fill, h: .Fill }) { v =>
+        for idx in 0u64..s.labels.len() {
+            v.text_box("f${idx}", s.labels[idx], .Fixed(s.widths[idx] + 12.6 - s.deficit), .Hug, st)
+        }
+    }
+}
+
+priv fn make_fixed_slack_app(text: ui.TestText, deficit: f32) -> FixedSlackApp {
+    let labels: Vec<str> = [
+        "Fork", "Save", "Open File", "Workspace", "Build All",
+        "Run Tests", "Inspect", "Settings", "Terminal", "Git Status",
+        "Diff View", "Branches", "Snapshots", "Timeline", "Explorer",
+    ]
+    let widths: Vec<f32> = []
+    let font = ui.Font.body()
+    for s in labels {
+        let bs = ui.engine.shell_bytes(s)
+        let bv: Vec<u8> = []
+        bv.push_bytes(bs.view_of())
+        widths.push(ui.engine.TextSystem.line(text, font, bv, 0u32, bv.len().to_u32()).w)
+    }
+    FixedSlackApp { labels, widths, deficit }
+}
+
+test "TEXT_CUT_SLACK_PT prevents Fixed(measured + pad) fractional exact-fit labels from truncating" {
+    let text = ui.TestText.default_fractional()
+    let font = ui.Font.body()
+    // Exact fit (deficit 0.0) and within 0.05 pt slack (deficit 0.02): zero labels cut!
+    for def in [0.0f32, 0.02f32] {
+        let app = make_fixed_slack_app(text, def)
+        let w = ui.Scene.open<Msg>(32u64, 400.0, 400.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, text, fixed_slack_draw)
+        assert w.slab.laid.cuts.len() == 0u64
+        assert sh.core.fb.text.len() == 0u64
+        for idx in 0u64..app.labels.len() {
+            assert run_text_of(sh.core.fb, w.slab.v.decl, sh.core.fb.runs[idx]) == app.labels[idx]
+        }
+    }
+    // Past 0.05 pt slack (deficit 0.25): every label cleanly truncates.
+    let tight = make_fixed_slack_app(text, 0.25)
+    let tw = ui.Scene.open<Msg>(32u64, 400.0, 400.0)
+    tw.prefer(.Instant)
+    let tsh = ui.Window.headless(.Dark)
+    let _ = tw.step_with(tight, mut tsh, text, fixed_slack_draw)
+    assert tw.slab.laid.cuts.len() == tight.labels.len()
+    for r in tsh.core.fb.runs {
+        assert run_text_of(tsh.core.fb, tw.slab.v.decl, r).ends_with("…")
+    }
+    // HostText.cut_with honors the same TEXT_CUT_SLACK_PT tolerance.
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let sb = ui.engine.shell_bytes("Fork")
+    provide { PropProbe } {
+        let full_w = prop_width(sb.view_of(), 13.0)
+        assert ht.cut_with(font, sb.view_of(), 0u32, sb.len().to_u32(), full_w - 0.04, ui.TextCut.End) is .None
+        assert ht.cut_with(font, sb.view_of(), 0u32, sb.len().to_u32(), full_w - 0.06, ui.TextCut.End) is .Some(_)
+    }
+}
+
+priv struct LargeParaApp { para: str, badge: str }
+
+priv fn large_para_draw(s: LargeParaApp, mut v: ui.View<Msg>) {
+    let plain = v.style(ui.Style {})
+    let cut = v.style(ui.Style { text_cut: ui.TextCut.End })
+    v.col("lproot", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { v =>
+        v.text_box("para", s.para, .Fill, .Hug, plain)
+        v.text_box("badge", s.badge, .Fill, .Hug, cut)
+    }
+}
+
+priv fn large_para_draw_forbidden(_s: LargeParaApp, mut _v: ui.View<Msg>) { assert false }
+
+@budget(max_heap_allocs: 0)
+priv fn warm_large_para_relayout(
+    mut w: ui.Scene<Msg>,
+    mut app: LargeParaApp,
+    mut sh: ui.Window,
+) -> (ui.engine.FrameKind, ui.engine.FrameKind) {
+    let text = ui.OutlineText {}
+    w.input_with(mut app, ui.Input.Resize { width: 100.0, height: 600.0 }, large_para_draw_forbidden) { _, move _, move c => c }
+    let k1 = w.step_with(app, mut sh, text, large_para_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 600.0 }, large_para_draw_forbidden) { _, move _, move c => c }
+    let k2 = w.step_with(app, mut sh, text, large_para_draw_forbidden)
+    (k1, k2)
+}
+
+test "warm Relayout does not reallocate fb.text when non-TextCut paragraph dominates decl.bytes" {
+    let para = ""
+    for _ in 0u64..70u64 { para.push("0123456789abcdefghij klmnopqrst ") }
+    assert para.len > 2100u64
+    let app = LargeParaApp { para, badge: "short-badge-label-20" }
+    let w = ui.Scene.open<Msg>(16u64, 400.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, large_para_draw)
+    assert w.slab.laid.cuts.len() == 0u64 && sh.core.fb.text.len() == 0u64
+    // Warm up the second double-buffered Access.bytes buffer at 400 pt (still 0 cuts!).
+    w.input_with(mut app, ui.Input.Resize { width: 390.0, height: 600.0 }, large_para_draw_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, large_para_draw_forbidden)
+    assert w.slab.laid.cuts.len() == 0u64 && sh.core.fb.text.len() == 0u64
+    // First-ever transition from 0 cuts to 1 cut with a >2100-byte non-TextCut sibling: 0 heap allocs!
+    let (k1, k2) = warm_large_para_relayout(mut w, mut app, mut sh)
+    assert k1 == .Relayout && k2 == .Relayout
+    assert sh.core.fb.text.len() == 0u64
+}
+
+/// Non-additive kerning width: each UTF-8 cluster is 7.0 pt, `…` (U+2026) is 7.0 pt, plus
+/// +2.5 pt positive kerning on each non-empty side adjacent to `…` (up to +5.0 pt for Middle).
+priv fn kern_width(bytes: [u8]) -> f32 {
+    let n = bytes.len
+    let w: f32 = 0.0
+    let pos: u64 = 0u64
+    while pos < n {
+        let next = ui.next_utf8_cluster(bytes, pos, n)
+        if next - pos == 3u64 && bytes[pos] == 0xE2u8 && bytes[pos + 1u64] == 0x80u8 && bytes[pos + 2u64] == 0xA6u8 {
+            w = w + 7.0
+            if pos > 0u64 { w = w + 2.5 }
+            if next < n { w = w + 2.5 }
+        } else {
+            w = w + 7.0
+        }
+        pos = next
+    }
+    w
+}
+
+priv layer KernProbe: ui.engine.HostTextProbe {
+    fn measure(_handle: u64, text: [u8], _size_pt: f32, _face: u32) -> f32 { kern_width(text) }
+    fn metrics(_handle: u64, _size_pt: f32, _face: u8) -> Option<ui.FontMetrics> {
+        .Some(ui.FontMetrics { ascent: 11.0, descent: 3.0, leading: 2.0, cap_height: 9.0 })
+    }
+}
+
+@derive(Copy)
+priv struct KernText {}
+
+impl ui.engine.TextSystem for KernText {
+    fn line(_t: KernText, _font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let lo = at.to_u64()
+        let hi = lo + len.to_u64()
+        let w = if hi <= bytes.len() { kern_width(bytes.view_of()[lo..hi]) } else { 0.0 }
+        ui.engine.GlyphMetrics { w, h: 16.0, base: 12.0, cap: 9.0 }
+    }
+    fn wrap(t: KernText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, _width: f32) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.line(t, font, bytes, at, len)
+    }
+    fn empty(_t: KernText, _font: ui.Font) -> ui.engine.GlyphMetrics {
+        ui.engine.GlyphMetrics { w: 0.0, h: 16.0, base: 12.0, cap: 9.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_kern_text_system_relayout(
+    mut w: ui.Scene<Msg>,
+    mut app: TinyApp,
+    mut sh: ui.Window,
+) -> (ui.engine.FrameKind, ui.engine.FrameKind) {
+    let kt = KernText {}
+    w.input_with(mut app, ui.Input.Resize { width: 63.0, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+    let k1 = w.step_with(app, mut sh, kt, tiny_draw_forbidden)
+    w.input_with(mut app, ui.Input.Resize { width: 400.0, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+    let k2 = w.step_with(app, mut sh, kt, tiny_draw_forbidden)
+    (k1, k2)
+}
+
+test "joined prefix+ellipsis+suffix verification prevents non-additive kerning overshoot" {
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let font = ui.Font.body()
+    let sample = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let raw = ui.engine.shell_bytes(sample)
+    provide { KernProbe } {
+        // At 63.0 pt (9 * 7.0): sum-of-parts allows 4 prefix + "…" + 4 suffix (= 63.0),
+        // but joined kerning is 63.0 + 5.0 = 68.0 > 63.0, so step-back trims to 4 + 3 (61.0 <= 63.0).
+        let .Some(cm63) = ht.cut_with(font, raw.view_of(), 0u32, raw.len().to_u32(), 63.0, ui.TextCut.Middle) else { assert false; return }
+        let rendered63 = ui.engine.shell_bytes(apply_cut_str(sample, cm63))
+        assert kern_width(rendered63.view_of()) <= 63.0
+        assert cm63.prefix_len + cm63.suffix_len == 7u32
+        // Sweep widths 7..120 pt for both .End and .Middle: measure(rendered) <= max_w ALWAYS!
+        for w_i in 7u64..120u64 {
+            let max_w = w_i.to_f32()
+            let .Some(ce) = ht.cut_with(font, raw.view_of(), 0u32, raw.len().to_u32(), max_w, ui.TextCut.End) else { assert false; return }
+            assert kern_width(ui.engine.shell_bytes(apply_cut_str(sample, ce)).view_of()) <= max_w
+            let .Some(cm) = ht.cut_with(font, raw.view_of(), 0u32, raw.len().to_u32(), max_w, ui.TextCut.Middle) else { assert false; return }
+            assert kern_width(ui.engine.shell_bytes(apply_cut_str(sample, cm)).view_of()) <= max_w
+        }
+    }
+    // Generic TextSystem path uses Laid.cut_scratch with 0 warm heap allocations!
+    let app = TinyApp { label: sample }
+    let w = ui.Scene.open<Msg>(16u64, 400.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, KernText {}, tiny_draw)
+    let (k1, k2) = warm_kern_text_system_relayout(mut w, mut app, mut sh)
+    assert k1 == .Relayout && k2 == .Relayout
+    w.input_with(mut app, ui.Input.Resize { width: 63.0, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, KernText {}, tiny_draw_forbidden)
+    for r in sh.core.fb.runs {
+        let got = ui.engine.shell_bytes(run_text_of(sh.core.fb, w.slab.v.decl, r))
+        assert kern_width(got.view_of()) <= 63.0
+    }
+}
+
+priv layer CountingPropProbe(box_id: u64): ui.engine.HostTextProbe {
+    fn measure(_handle: u64, text: [u8], size_pt: f32, _face: u32) -> f32 {
+        let n = std.hot.box_take<u64>(box_id)
+        std.hot.box_put<u64>(box_id, n + 1u64)
+        prop_width(text, size_pt)
+    }
+    fn metrics(_handle: u64, size_pt: f32, _face: u8) -> Option<ui.FontMetrics> {
+        .Some(ui.FontMetrics.fallback(size_pt / 13.0))
+    }
+}
+
+priv struct Bench200App { rows: Vec<str> }
+
+priv fn bench200_draw(s: Bench200App, mut v: ui.View<Msg>) {
+    let mid_st = v.style(ui.Style { text_cut: ui.TextCut.Middle })
+    v.col("b200root", ui.Box { w: .Fill, h: .Fill }) { v =>
+        for idx in 0u64..s.rows.len() {
+            v.text_box("b${idx}", s.rows[idx], .Fill, .Hug, mid_st)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_place_host_200(d: ui.engine.Decl, sh: ui.Window, mut laid: ui.engine.Laid) needs { ui.WindowHost } {
+    ui.engine.place_host(d, 220.0, 4000.0, sh, mut laid)
+}
+
+test "HostMemo caches 200 Middle cuts with 0 repeat probes and proportional seeding bounds probe count" {
+    // 1. Proportional seeding on a 120-byte mixed string converges in far fewer probes than unseeded log2(n).
+    let long_s = "workspace-branch-identifier-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-segment-tail-9876543210-end"
+    assert long_s.len == 120u64
+    let long_b = ui.engine.shell_bytes(long_s)
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let font = ui.Font.body()
+    let bid = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(bid)
+    provide { CountingPropProbe(bid) } {
+        let .Some(ce) = ht.cut_with(font, long_b.view_of(), 0u32, long_b.len().to_u32(), 240.0, ui.TextCut.End) else { assert false; return }
+        assert prop_width(ui.engine.shell_bytes(apply_cut_str(long_s, ce)).view_of(), 13.0) <= 240.0
+        let end_calls = std.hot.box_take<u64>(bid)
+        std.hot.box_put<u64>(bid, 0u64)
+        // full_w(1) + dot_w(1) + seeded prefix(~2-5) + joined verify(1) <= 10 probes on a 120-byte string!
+        assert end_calls <= 10u64
+
+        let .Some(cm) = ht.cut_with(font, long_b.view_of(), 0u32, long_b.len().to_u32(), 240.0, ui.TextCut.Middle) else { assert false; return }
+        assert prop_width(ui.engine.shell_bytes(apply_cut_str(long_s, cm)).view_of(), 13.0) <= 240.0
+        let mid_calls = std.hot.box_take<u64>(bid)
+        std.hot.box_put<u64>(bid, 0u64)
+        // full_w(1) + dot_w(1) + seeded prefix + seeded suffix + phase2(1-2) + joined verify(1) <= 14 probes!
+        assert mid_calls <= 14u64
+    }
+
+    // 2. HostMemo 4-way cut table caches 200 distinct ~120-byte .Middle labels with 0 repeat probes & 0 warm allocs!
+    let rows: Vec<str> = []
+    for i in 0u64..200u64 {
+        rows.push("row-${i}-path-/Users/developer/microsandbox-workspaces/pkg/ui/host/text-ellipsis-benchmark-entry-payload-value-item-${i}")
+    }
+    let app = Bench200App { rows }
+    let w = ui.Scene.open<Msg>(256u64, 220.0, 4000.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    provide { ui.WindowHost } {
+        let _ = w.step_host_with(app, mut sh, bench200_draw)
+        assert w.slab.laid.cuts.len() == 200u64
+        let first_cuts_n = w.slab.laid.cuts.len()
+        let first_span0 = w.slab.laid.cuts[0u64].span
+        let hits_before = w.slab.laid.cut_cache_hits()
+        warm_place_host_200(w.slab.v.decl, sh, mut w.slab.laid)
+        let hits_after = w.slab.laid.cut_cache_hits()
+        assert w.slab.laid.cuts.len() == first_cuts_n
+        assert w.slab.laid.cuts[0u64].span == first_span0
+        assert hits_after - hits_before >= 180u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn place_empty_decl_zero_alloc(
+    d: ui.engine.Decl,
+    motion: ui.engine.Tracks,
+    mut sizes: ui.engine.SizeInputs,
+    mut laid: ui.engine.Laid,
+) {
+    ui.engine.place_frame(d, 300.0, 200.0, ui.OutlineText {}, motion, 0u64, mut sizes, mut laid)
+}
+
+priv fn q_tall_draw(s: TinyApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { text_cut: ui.TextCut.End, font: ui.Font.sized(14.03, ui.FACE_REGULAR) })
+    v.col("qroot", ui.Box { w: .Fill, h: .Fill }) { v =>
+        v.text_box("qtall", s.label, .Fill, .Fixed(30.85), st)
+    }
+}
+
+test "place_frame on empty Decl with Laid.new(0) allocates 0 times and quantized tall-box clamp never wraps" {
+    let d = ui.engine.Decl.new(0u64)
+    let motion = ui.engine.Tracks.new(0u64)
+    let sizes = ui.engine.SizeInputs.new(0u64)
+    let laid = ui.engine.Laid.new(0u64)
+    place_empty_decl_zero_alloc(d, motion, mut sizes, mut laid)
+    assert laid.cuts.len() == 0u64
+
+    // Quantized tall-box clamp: size_pt = 14.03 -> q_pt = 14.0, height = 30.85 (> 14.0 * 2.2 = 30.8, <= 14.03 * 2.2 = 30.866).
+    let q_app = TinyApp { label: "quantized-tall-box-label-that-must-stay-single-line-at-14.03pt" }
+    let qw = ui.Scene.open<Msg>(16u64, 180.0, 120.0)
+    qw.prefer(.Instant)
+    let qsh = ui.Window.headless(.Dark)
+    let _ = qw.step_with(q_app, mut qsh, ui.OutlineText {}, q_tall_draw)
+    assert qsh.core.fb.runs.len() == 1u64
+    let qr = qsh.core.fb.runs[0u64]
+    let qrc = std.simd.f32x4.to_array(qr.rect)
+    assert !ui.engine.text_run_is_wrapped(qr.align, qr.size_milli.to_f32() / 16.0, qrc[3u64])
+    assert run_text_of(qsh.core.fb, qw.slab.v.decl, qr).ends_with("…")
+}
+
+test "Window.poll_window + EV_RESIZE updates TextCut live without re-running draw" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let app = CutApp {
+            end_text: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
+            mid_text: "/Users/dev/project/src/workspace.blood"
+            fit_text: "Short"
+            tall_text: "tall-single-line-text-that-must-never-wrap"
+            btn_text: "sha256:0123456789abcdef0123456789abcdef"
+        }
+        let hmode = ui.SurfaceMode.Headless { min_w_pt: 120.0, min_h_pt: 120.0 }
+        let sh = ui.Window.open(400.0, 300.0, "text-cut-poll-window", ui.tokens.Theme.Dark, hmode)
+        assert sh.is_open()
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(32u64, 400.0, 300.0)
+        w.prefer(.Instant)
+        let k0 = w.step_host_with(app, mut sh, cut_app_draw)
+        assert !(k0 is ui.engine.FrameKind.Idle)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k0, w.wants_frame())
+        assert sh.core.presented == 1u64
+        let root = ui.key("root")
+        let end_id = root.child("end_lbl")
+        let mid_id = root.child("mid_lbl")
+        assert w.slab.laid.cuts.len() == 0u64
+
+        let zero_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(4u64, zero_ev)
+
+        // Post live EV_RESIZE to 200x300: poll_window relayouts & encodes synchronously with NO draw call!
+        assert sh.post_event(ui.engine.EV_RESIZE, 0u32, 200 * 16, 300 * 16)
+        let n1 = {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 4u64)
+            sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert n1 == 0u64 && w.slab.v.vw == 200.0 && sh.core.presented == 2u64
+        assert w.slab.laid.cuts.len() >= 4u64
+        let .Some(r_end_200) = find_run_for_y(w, sh.core.fb, end_id) else { assert false; return }
+        let .Some(r_mid_200) = find_run_for_y(w, sh.core.fb, mid_id) else { assert false; return }
+        let g_end_200 = run_text_of(sh.core.fb, w.slab.v.decl, r_end_200)
+        let g_mid_200 = run_text_of(sh.core.fb, w.slab.v.decl, r_mid_200)
+        assert g_end_200.ends_with("…") && g_end_200.len < app.end_text.len
+        assert g_mid_200.contains("…") && g_mid_200.starts_with("/Users") && g_mid_200.ends_with(".blood")
+        assert a11y_label_of(w.a11y, end_id) == app.end_text
+        assert a11y_label_of(w.a11y, mid_id) == app.mid_text
+
+        // Post live EV_RESIZE back to 400x300: full text restores cleanly with NO draw call!
+        assert sh.post_event(ui.engine.EV_RESIZE, 0u32, 400 * 16, 300 * 16)
+        let n2 = {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 4u64)
+            sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert n2 == 0u64 && w.slab.v.vw == 400.0 && sh.core.presented == 3u64
+        assert w.slab.laid.cuts.len() == 0u64 && sh.core.fb.text.len() == 0u64
+        let .Some(r_end_400) = find_run_for_y(w, sh.core.fb, end_id) else { assert false; return }
+        let .Some(r_mid_400) = find_run_for_y(w, sh.core.fb, mid_id) else { assert false; return }
+        assert run_text_of(sh.core.fb, w.slab.v.decl, r_end_400) == app.end_text
+        assert run_text_of(sh.core.fb, w.slab.v.decl, r_mid_400) == app.mid_text
+    }
+}
+
+priv struct FieldCutApp { f: ui.TextField }
+
+priv fn field_cut_draw(s: FieldCutApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { text_cut: ui.TextCut.End })
+    v.col("froot", ui.Box { w: .Fixed(120.0), h: .Fixed(80.0) }) { v =>
+        v.text_field("fld", "Input", s.f, ui.FieldSpec { w: .Fixed(100.0), h: .Fixed(28.0), style: st }, on_edit)
+    }
+}
+
+test "editable TextField ignores TextCut so caret and horizontal scroll keep exact byte offsets" {
+    let app = FieldCutApp { f: ui.TextField {} }
+    app.f.set("this is a very long editable field value exceeding 100pt")
+    let w = ui.Scene.open<Msg>(16u64, 120.0, 80.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, field_cut_draw)
+    assert w.slab.laid.cuts.len() == 0u64
+    assert sh.core.fb.text.len() == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_long_cut_outline(
+    mut w: ui.Scene<Msg>,
+    mut app: TinyApp,
+    mut sh: ui.Window,
+    width: f32,
+) -> ui.engine.FrameKind {
+    w.input_with(mut app, ui.Input.Resize { width, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+    w.step_with(app, mut sh, ui.OutlineText {}, tiny_draw_forbidden)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_long_cut_host(
+    mut w: ui.Scene<Msg>,
+    mut app: TinyApp,
+    mut sh: ui.Window,
+    width: f32,
+) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    w.input_with(mut app, ui.Input.Resize { width, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+    w.step_host_with(app, mut sh, tiny_draw_forbidden)
+}
+
+test "cuts at 1024, 1025, 4096, and 4097 bytes never OOB or allocate under OutlineText and HostText" {
+    let long_label = ""
+    for _ in 0u64..100u64 {
+        long_label.push("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN")
+    }
+    assert long_label.len == 5000u64
+
+    // 1. OutlineText (7.0 pt/char): exact out_len = 1024, 1025, 4096, 4097 bytes with 0 warm heap allocs.
+    let app_o = TinyApp { label: long_label.clone() }
+    let wo = ui.Scene.open<Msg>(16u64, 40000.0, 120.0)
+    wo.prefer(.Instant)
+    let sho = ui.Window.headless(.Dark)
+    let _ = wo.step_with(app_o, mut sho, ui.OutlineText {}, tiny_draw)
+    // Warm double-buffered Access.bytes at full width (still 0 cuts).
+    wo.input_with(mut app_o, ui.Input.Resize { width: 39900.0, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+    let _ = wo.step_with(app_o, mut sho, ui.OutlineText {}, tiny_draw_forbidden)
+    // Scene.trim preserves cut_scratch floor for the live 5000-byte TextCut label!
+    wo.trim()
+    let outline_cases: [(f32, u64); 4] = [
+        (1022.0 * 7.0, 1024u64),
+        (1023.0 * 7.0, 1025u64),
+        (4094.0 * 7.0, 4096u64),
+        (4095.0 * 7.0, 4097u64),
+    ]
+    for c in outline_cases {
+        let k = warm_long_cut_outline(mut wo, mut app_o, mut sho, c.0)
+        assert k == .Relayout && sho.core.fb.runs.len() == 2u64
+        assert sho.core.fb.runs[0u64].byte_len.to_u64() == c.1
+        assert sho.core.fb.runs[1u64].byte_len.to_u64() == c.1
+        assert run_text_of(sho.core.fb, wo.slab.v.decl, sho.core.fb.runs[0u64]).ends_with("…")
+        assert run_text_of(sho.core.fb, wo.slab.v.decl, sho.core.fb.runs[1u64]).contains("…")
+    }
+
+    // 2. HostText (7.8 pt/char headless): exact out_len = 1024, 1025, 4096, 4097 bytes with 0 warm heap allocs.
+    provide { ui.WindowHost } {
+        let app_h = TinyApp { label: long_label }
+        let wh = ui.Scene.open<Msg>(16u64, 45000.0, 120.0)
+        wh.prefer(.Instant)
+        let shh = ui.Window.headless(.Dark)
+        let _ = wh.step_host_with(app_h, mut shh, tiny_draw)
+        wh.input_with(mut app_h, ui.Input.Resize { width: 44900.0, height: 120.0 }, tiny_draw_forbidden) { _, move _, move c => c }
+        let _ = wh.step_host_with(app_h, mut shh, tiny_draw_forbidden)
+        wh.trim()
+        let host_cases: [(f32, u64); 4] = [
+            (7972.0, 1024u64),
+            (7980.0, 1025u64),
+            (31934.0, 4096u64),
+            (31941.5, 4097u64),
+        ]
+        for c in host_cases {
+            let k = warm_long_cut_host(mut wh, mut app_h, mut shh, c.0)
+            assert k == .Relayout && shh.core.fb.runs.len() == 2u64
+            assert shh.core.fb.runs[0u64].byte_len.to_u64() == c.1
+            assert shh.core.fb.runs[1u64].byte_len.to_u64() == c.1
+            assert run_text_of(shh.core.fb, wh.slab.v.decl, shh.core.fb.runs[0u64]).ends_with("…")
+            assert run_text_of(shh.core.fb, wh.slab.v.decl, shh.core.fb.runs[1u64]).contains("…")
+        }
+    }
+}

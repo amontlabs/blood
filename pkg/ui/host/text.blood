@@ -806,6 +806,613 @@ priv fn scale_chunks(mut out: Vec<ui.engine.TextRun>, start: u64, kx: f32, ky: f
     }
 }
 
+/// Subpixel fit slack (in points) before single-line `Style.text_cut` triggers truncation,
+/// preventing exact-fit `.Fixed(measured + pad)` labels from losing characters to `f32` rounding.
+pub const TEXT_CUT_SLACK_PT: f32 = 0.05
+
+priv const ELLIPSIS_UTF8: [u8; 3] = [0xE2u8, 0x80u8, 0xA6u8]
+/// Fixed stack buffer size used by `measure_joined` for zero-alloc `HostText` spans <= 1024 bytes.
+priv const JOINED_STACK_BYTES: u64 = 1024u64
+
+/// Scans `span` for embedded line breaks (`CR`, `LF`, `CRLF`, `U+0085`, `U+2028`, `U+2029`).
+/// Returns `(has_break, first_break_start, last_break_end)` where `first_break_start` is the
+/// byte offset of the first break and `last_break_end` is the byte offset just past the last break.
+priv fn find_line_breaks(span: [u8]) -> (bool, u64, u64) {
+    let n = span.len
+    let found = false
+    let first_start = n
+    let last_end = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = span[i]
+        let brk_len: u64 = if b == 0x0Au8 {
+            1u64
+        } else if b == 0x0Du8 {
+            if i + 1u64 < n && span[i + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+        } else if b == 0xC2u8 && i + 1u64 < n && span[i + 1u64] == 0x85u8 {
+            2u64
+        } else if b == 0xE2u8 && i + 2u64 < n && span[i + 1u64] == 0x80u8
+            && (span[i + 2u64] == 0xA8u8 || span[i + 2u64] == 0xA9u8) {
+            3u64
+        } else {
+            0u64
+        }
+        if brk_len > 0u64 {
+            if !found {
+                found = true
+                first_start = i
+            }
+            last_end = i + brk_len
+            i = last_end
+        } else {
+            i = i + 1u64
+        }
+    }
+    (found, first_start, last_end)
+}
+
+/// Internal to `pkg/ui`: true when `bytes[at..at + len]` contains any line break
+/// (`CR`, `LF`, `CRLF`, `U+0085`, `U+2028`, `U+2029`).
+pub fn span_has_line_break(bytes: [u8], at: u32, len: u32) -> bool {
+    let n = bytes.len()
+    let lo = if at.to_u64() <= n { at.to_u64() } else { n }
+    let raw_hi = lo + len.to_u64()
+    let hi = if raw_hi <= n { raw_hi } else { n }
+    let i = lo
+    while i < hi {
+        let b = bytes[i]
+        if b == 0x0Au8 || b == 0x0Du8 { return true }
+        if b == 0xC2u8 && i + 1u64 < hi && bytes[i + 1u64] == 0x85u8 { return true }
+        if b == 0xE2u8 && i + 2u64 < hi && bytes[i + 1u64] == 0x80u8
+            && (bytes[i + 2u64] == 0xA8u8 || bytes[i + 2u64] == 0xA9u8) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn host_measure_span_any(
+    mc: MeasureCtx,
+    bytes: [u8],
+    lo: u64,
+    hi: u64,
+    mut cache: SpanCache,
+) -> f32 needs { HostTextProbe } {
+    if hi <= lo || !(mc.sc > 0.0) { return 0.0 }
+    if hi - lo <= MAX_TEXT_PROBE_BYTES {
+        host_measure_cached(mc, bytes, lo, hi, mut cache)
+    } else {
+        host_measure_long(mc, bytes, lo, hi, mut cache)
+    }
+}
+
+priv layer NullHostTextProbe: HostTextProbe {
+    fn measure(_handle: u64, _text: [u8], _size_pt: f32, _face: u32) -> f32 { 0.0 }
+    fn metrics(_handle: u64, _size_pt: f32, _face: u8) -> Option<ui.FontMetrics> { .None }
+}
+
+priv fn measure_cut_range<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    lo: u64,
+    hi: u64,
+    mut cache: SpanCache,
+) -> f32 needs { HostTextProbe } {
+    if hi <= lo { return 0.0 }
+    match mc {
+        .Some(m) => host_measure_span_any(m, span, lo, hi, mut cache)
+        .None => ui.nonneg_f32(ui.engine.TextSystem.line(t, font, vec_bytes, (base_lo + lo).to_u32(), (hi - lo).to_u32()).w)
+    }
+}
+
+/// Measures the exact assembled `span[0..p_end] + "…" + span[s_start..span.len]` string so
+/// positive kerning or shaping overhang around the ellipsis cannot overshoot `max_w`.
+/// Uses a zero-allocation stack `[u8; 1024]` buffer for `HostText` spans up to 1024 bytes,
+/// and reuses `scratch` otherwise.
+priv fn measure_joined<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    p_end: u64,
+    s_start: u64,
+    mut scratch: Vec<u8>,
+) -> f32 needs { HostTextProbe } {
+    let n = span.len
+    let s_len = if s_start < n { n - s_start } else { 0u64 }
+    let out_len = p_end + 3u64 + s_len
+    match mc {
+        .Some(m) => {
+            if out_len <= JOINED_STACK_BYTES {
+                let buf: [u8; 1024] = [0u8; 1024]
+                for k in 0u64..p_end { buf[k] = span[k] }
+                buf[p_end] = 0xE2u8
+                buf[p_end + 1u64] = 0x80u8
+                buf[p_end + 2u64] = 0xA6u8
+                for k in 0u64..s_len { buf[p_end + 3u64 + k] = span[s_start + k] }
+                let (w, _) = host_measure_span_checked(m, buf, 0u64, out_len)
+                ui.nonneg_f32(w)
+            } else {
+                scratch.clear()
+                if p_end > 0u64 { scratch.push_bytes(span[0u64..p_end]) }
+                scratch.push_bytes(ELLIPSIS_UTF8)
+                if s_len > 0u64 { scratch.push_bytes(span[s_start..n]) }
+                let tmp_cache = span_cache_new()
+                ui.nonneg_f32(host_measure_span_any(m, scratch.view_of(), 0u64, out_len, mut tmp_cache))
+            }
+        }
+        .None => {
+            scratch.clear()
+            if p_end > 0u64 { scratch.push_bytes(span[0u64..p_end]) }
+            scratch.push_bytes(ELLIPSIS_UTF8)
+            if s_len > 0u64 { scratch.push_bytes(span[s_start..n]) }
+            ui.nonneg_f32(ui.engine.TextSystem.line(t, font, scratch, 0u32, out_len.to_u32()).w)
+        }
+    }
+}
+
+priv fn bisect_prefix_cluster<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    lo_init: u64,
+    lo_w_init: f32,
+    hi_init: u64,
+    budget: f32,
+    mut cache: SpanCache,
+) -> (u64, f32) needs { HostTextProbe } {
+    let lo = lo_init
+    let lo_w = lo_w_init
+    let hi = hi_init
+    while lo < hi {
+        let mid_raw = lo + (hi - lo) / 2u64
+        let mid = ui.snap_utf8_cluster(span, 0u64, span.len, mid_raw)
+        if mid <= lo { mid = ui.next_utf8_cluster(span, lo, hi) }
+        if mid >= hi { break }
+        let mw = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, mid, mut cache)
+        if !(mw > budget) {
+            lo = mid
+            lo_w = mw
+        } else {
+            hi = mid
+        }
+    }
+    (lo, lo_w)
+}
+
+/// Extends a known-fitting prefix `(lo_init, lo_w_init)` up to `max_end` within `budget`
+/// using local 1-cluster check + exponential bracketing before bisecting.
+priv fn grow_prefix_cluster<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    lo_init: u64,
+    lo_w_init: f32,
+    max_end: u64,
+    budget: f32,
+    mut cache: SpanCache,
+) -> (u64, f32) needs { HostTextProbe } {
+    if lo_init >= max_end || !(budget > 0.0) { return (lo_init, lo_w_init) }
+    let next1 = ui.next_utf8_cluster(span, lo_init, max_end)
+    if next1 <= lo_init || next1 > max_end { return (lo_init, lo_w_init) }
+    let w1 = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, next1, mut cache)
+    if w1 > budget { return (lo_init, lo_w_init) }
+    if next1 == max_end { return (next1, w1) }
+    let lo = next1
+    let lo_w = w1
+    let step = std.num.max<u64>(4u64, (next1 - lo_init) * 2u64)
+    loop {
+        let cand_raw = if max_end - lo > step { lo + step } else { max_end }
+        let cand = if cand_raw >= max_end {
+            max_end
+        } else {
+            let s = ui.snap_utf8_cluster(span, 0u64, span.len, cand_raw)
+            if s <= lo { ui.next_utf8_cluster(span, lo, max_end) } else { s }
+        }
+        let cw = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, cand, mut cache)
+        if !(cw > budget) {
+            lo = cand
+            lo_w = cw
+            if lo >= max_end { return (lo, lo_w) }
+            step = if step >= max_end { max_end } else { step * 2u64 }
+        } else {
+            return bisect_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, lo, lo_w, cand, budget, mut cache)
+        }
+    }
+}
+
+/// Finds the largest UAX #29 grapheme-cluster boundary `end <= max_end` in `span` whose
+/// measured width does not exceed `budget` (`(0, 0.0)` when even the first cluster exceeds it).
+/// Seeds from `budget / full_w * span.len` so resize updates converge in 1-2 probes.
+priv fn fit_prefix_cluster<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    max_end: u64,
+    budget: f32,
+    full_w: f32,
+    mut cache: SpanCache,
+) -> (u64, f32) needs { HostTextProbe } {
+    if max_end == 0u64 || !(budget > 0.0) { return (0u64, 0.0) }
+    let first = ui.next_utf8_cluster(span, 0u64, max_end)
+    if first == 0u64 || first > max_end { return (0u64, 0.0) }
+    if first == max_end {
+        let w_first = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, first, mut cache)
+        return if !(w_first > budget) { (first, w_first) } else { (0u64, 0.0) }
+    }
+    if !(full_w > 0.0) || !(budget < full_w) {
+        let w_max = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, max_end, mut cache)
+        if !(w_max > budget) { return (max_end, w_max) }
+        let w_first = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, first, mut cache)
+        if w_first > budget { return (0u64, 0.0) }
+        return bisect_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, first, w_first, max_end, budget, mut cache)
+    }
+    let est = (ui.clamp01(budget / full_w) * span.len.to_f32()).to_u64()
+    let seed = ui.snap_utf8_cluster(span, 0u64, span.len, if est < max_end { est } else { max_end })
+    if seed < first { seed = first }
+    if seed > max_end { seed = max_end }
+    let w_seed = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, seed, mut cache)
+    if !(w_seed > budget) {
+        if seed >= max_end { return (max_end, w_seed) }
+        return grow_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, seed, w_seed, max_end, budget, mut cache)
+    }
+    if seed <= first { return (0u64, 0.0) }
+    let prev1 = ui.prev_utf8_cluster(span, 0u64, seed)
+    if prev1 == 0u64 { return (0u64, 0.0) }
+    let w_prev1 = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, prev1, mut cache)
+    if !(w_prev1 > budget) { return (prev1, w_prev1) }
+    let hi_over = prev1
+    let step = std.num.max<u64>(4u64, (seed - prev1) * 2u64)
+    loop {
+        if hi_over <= first { return (0u64, 0.0) }
+        let cand_raw = if hi_over > step { hi_over - step } else { first }
+        let cand = ui.snap_utf8_cluster(span, 0u64, span.len, cand_raw)
+        if cand >= hi_over { cand = ui.prev_utf8_cluster(span, 0u64, hi_over) }
+        if cand < first { cand = first }
+        let cw = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, cand, mut cache)
+        if !(cw > budget) {
+            return bisect_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, cand, cw, hi_over, budget, mut cache)
+        }
+        if cand <= first { return (0u64, 0.0) }
+        hi_over = cand
+        step = if step >= span.len { span.len } else { step * 2u64 }
+    }
+}
+
+priv fn bisect_suffix_cluster<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    lo_over_init: u64,
+    hi_fit_init: u64,
+    hi_w_init: f32,
+    budget: f32,
+    mut cache: SpanCache,
+) -> (u64, f32) needs { HostTextProbe } {
+    let n = span.len
+    let lo_over = lo_over_init
+    let hi_fit = hi_fit_init
+    let hi_w = hi_w_init
+    while lo_over < hi_fit {
+        let mid_raw = lo_over + (hi_fit - lo_over) / 2u64
+        let mid = ui.snap_utf8_cluster(span, 0u64, n, mid_raw)
+        if mid <= lo_over { mid = ui.next_utf8_cluster(span, lo_over, hi_fit) }
+        if mid >= hi_fit { break }
+        let mw = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, mid, n, mut cache)
+        if !(mw > budget) {
+            hi_fit = mid
+            hi_w = mw
+        } else {
+            lo_over = mid
+        }
+    }
+    (hi_fit, hi_w)
+}
+
+/// Extends a known-fitting suffix `(hi_init, hi_w_init)` left toward `min_start` within `budget`
+/// using local 1-cluster check + exponential bracketing before bisecting.
+priv fn grow_suffix_cluster<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    hi_init: u64,
+    hi_w_init: f32,
+    min_start: u64,
+    budget: f32,
+    mut cache: SpanCache,
+) -> (u64, f32) needs { HostTextProbe } {
+    let n = span.len
+    if hi_init <= min_start || !(budget > 0.0) { return (hi_init, hi_w_init) }
+    let prev1 = ui.prev_utf8_cluster(span, 0u64, hi_init)
+    if prev1 < min_start || prev1 >= hi_init { return (hi_init, hi_w_init) }
+    let w1 = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, prev1, n, mut cache)
+    if w1 > budget { return (hi_init, hi_w_init) }
+    if prev1 == min_start { return (min_start, w1) }
+    let hi = prev1
+    let hi_w = w1
+    let step = std.num.max<u64>(4u64, (hi_init - prev1) * 2u64)
+    loop {
+        let cand_raw = if hi - min_start > step { hi - step } else { min_start }
+        let cand = if cand_raw <= min_start {
+            min_start
+        } else {
+            let s = ui.snap_utf8_cluster(span, 0u64, n, cand_raw)
+            if s >= hi { ui.prev_utf8_cluster(span, 0u64, hi) }
+            else if s < min_start { min_start }
+            else { s }
+        }
+        let cw = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, cand, n, mut cache)
+        if !(cw > budget) {
+            hi = cand
+            hi_w = cw
+            if hi <= min_start { return (hi, hi_w) }
+            step = if step >= n { n } else { step * 2u64 }
+        } else {
+            return bisect_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, cand, hi, hi_w, budget, mut cache)
+        }
+    }
+}
+
+/// Finds the smallest UAX #29 grapheme-cluster boundary `start >= min_start` in `span` whose
+/// suffix width `span[start..span.len]` does not exceed `budget` (`(span.len, 0.0)` if none fits).
+/// Seeds from `budget / full_w * span.len` so resize updates converge in 1-2 probes.
+priv fn fit_suffix_cluster<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    min_start: u64,
+    budget: f32,
+    full_w: f32,
+    mut cache: SpanCache,
+) -> (u64, f32) needs { HostTextProbe } {
+    let n = span.len
+    if min_start >= n || !(budget > 0.0) { return (n, 0.0) }
+    let last = ui.prev_utf8_cluster(span, 0u64, n)
+    if last < min_start || last >= n { return (n, 0.0) }
+    if last == min_start {
+        let w_last = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, last, n, mut cache)
+        return if !(w_last > budget) { (last, w_last) } else { (n, 0.0) }
+    }
+    if !(full_w > 0.0) || !(budget < full_w) {
+        let w_min = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, min_start, n, mut cache)
+        if !(w_min > budget) { return (min_start, w_min) }
+        let w_last = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, last, n, mut cache)
+        if w_last > budget { return (n, 0.0) }
+        return bisect_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, min_start, last, w_last, budget, mut cache)
+    }
+    let est_len = (ui.clamp01(budget / full_w) * n.to_f32()).to_u64()
+    let est_start = if est_len >= n { min_start } else { n - est_len }
+    let seed = ui.snap_utf8_cluster(span, 0u64, n, if est_start > min_start { est_start } else { min_start })
+    if seed < min_start { seed = min_start }
+    if seed > last { seed = last }
+    let w_seed = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, seed, n, mut cache)
+    if !(w_seed > budget) {
+        if seed <= min_start { return (min_start, w_seed) }
+        return grow_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, seed, w_seed, min_start, budget, mut cache)
+    }
+    if seed >= last { return (n, 0.0) }
+    let next1 = ui.next_utf8_cluster(span, seed, n)
+    if next1 >= n { return (n, 0.0) }
+    let w_next1 = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, next1, n, mut cache)
+    if !(w_next1 > budget) { return (next1, w_next1) }
+    let lo_over = next1
+    let step = std.num.max<u64>(4u64, (next1 - seed) * 2u64)
+    loop {
+        if lo_over >= last { return (n, 0.0) }
+        let cand_raw = if last - lo_over > step { lo_over + step } else { last }
+        let cand = ui.snap_utf8_cluster(span, 0u64, n, cand_raw)
+        if cand <= lo_over { cand = ui.next_utf8_cluster(span, lo_over, n) }
+        if cand > last { cand = last }
+        let cw = measure_cut_range(mc, t, font, span, vec_bytes, base_lo, cand, n, mut cache)
+        if !(cw > budget) {
+            return bisect_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, lo_over, cand, cw, budget, mut cache)
+        }
+        if cand >= last { return (n, 0.0) }
+        lo_over = cand
+        step = if step >= n { n } else { step * 2u64 }
+    }
+}
+
+/// Computes a single-line grapheme-safe truncation of `span` for `mode` (`End` or `Middle`),
+/// given full single-line width `full_w` and ellipsis advance `dot_w`.
+/// - Returns empty (`ellipsis = false`) when `max_w <= 0` or `dot_w > max_w`.
+/// - Always excludes embedded line breaks (`CR`, `LF`, `CRLF`, `U+0085`, `U+2028`, `U+2029`).
+/// - Verifies the assembled `prefix + "…" + suffix` width against `max_w` (stepping back one
+///   grapheme cluster at a time, wider side first for `.Middle`) so kerning/shaping never overshoots.
+priv fn cut_span_core<T: ui.engine.TextSystem>(
+    mc: Option<MeasureCtx>,
+    t: T,
+    font: ui.Font,
+    span: [u8],
+    vec_bytes: Vec<u8>,
+    base_lo: u64,
+    max_w: f32,
+    full_w: f32,
+    dot_w: f32,
+    mode: ui.TextCut,
+    mut cache: SpanCache,
+    mut scratch: Vec<u8>,
+) -> ui.engine.TextCutSpan needs { HostTextProbe } {
+    let n = span.len
+    let lim = ui.nonneg_f32(max_w)
+    if n == 0u64 || mode is ui.TextCut.None {
+        return ui.engine.TextCutSpan { prefix_len: n.to_u32(), suffix_len: 0u32, ellipsis: false }
+    }
+    if !(lim > 0.0) || !(dot_w <= lim) {
+        return ui.engine.TextCutSpan { prefix_len: 0u32, suffix_len: 0u32, ellipsis: false }
+    }
+    let room = ui.nonneg_f32(lim - dot_w)
+    if !(room > 0.0) {
+        return ui.engine.TextCutSpan { prefix_len: 0u32, suffix_len: 0u32, ellipsis: true }
+    }
+    let (has_break, first_brk, last_brk_end) = find_line_breaks(span)
+    let p_end: u64 = 0u64
+    let w_p: f32 = 0.0
+    let s_start: u64 = n
+    let w_s: f32 = 0.0
+    match mode {
+        ui.TextCut.None => {
+            return ui.engine.TextCutSpan { prefix_len: n.to_u32(), suffix_len: 0u32, ellipsis: false }
+        }
+        ui.TextCut.End => {
+            let max_p = if has_break { first_brk } else { ui.prev_utf8_cluster(span, 0u64, n) }
+            let (pe, wp) = fit_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, max_p, room, full_w, mut cache)
+            p_end = pe
+            w_p = wp
+        }
+        ui.TextCut.Middle => {
+            let half = room * 0.5
+            let max_p0 = if has_break { first_brk } else { ui.prev_utf8_cluster(span, 0u64, n) }
+            let (pe, wp) = fit_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, max_p0, half, full_w, mut cache)
+            p_end = pe
+            w_p = wp
+            let min_s0 = if has_break { last_brk_end } else { ui.next_utf8_cluster(span, p_end, n) }
+            let (ss, ws) = fit_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, min_s0, half, full_w, mut cache)
+            s_start = ss
+            w_s = ws
+            if w_p <= w_s {
+                let max_p = if has_break { first_brk } else { ui.prev_utf8_cluster(span, 0u64, s_start) }
+                let rem_p = ui.nonneg_f32(room - w_s)
+                if max_p > p_end && rem_p > w_p {
+                    let (np, nw) = grow_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, p_end, w_p, max_p, rem_p, mut cache)
+                    if np > p_end { p_end = np; w_p = nw }
+                }
+                let min_s = if has_break { last_brk_end } else { ui.next_utf8_cluster(span, p_end, n) }
+                let rem_s = ui.nonneg_f32(room - w_p)
+                if min_s < s_start && rem_s > w_s {
+                    let (ns, nw) = grow_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, s_start, w_s, min_s, rem_s, mut cache)
+                    if ns < s_start { s_start = ns; w_s = nw }
+                }
+            } else {
+                let min_s = if has_break { last_brk_end } else { ui.next_utf8_cluster(span, p_end, n) }
+                let rem_s = ui.nonneg_f32(room - w_p)
+                if min_s < s_start && rem_s > w_s {
+                    let (ns, nw) = grow_suffix_cluster(mc, t, font, span, vec_bytes, base_lo, s_start, w_s, min_s, rem_s, mut cache)
+                    if ns < s_start { s_start = ns; w_s = nw }
+                }
+                let max_p = if has_break { first_brk } else { ui.prev_utf8_cluster(span, 0u64, s_start) }
+                let rem_p = ui.nonneg_f32(room - w_s)
+                if max_p > p_end && rem_p > w_p {
+                    let (np, nw) = grow_prefix_cluster(mc, t, font, span, vec_bytes, base_lo, p_end, w_p, max_p, rem_p, mut cache)
+                    if np > p_end { p_end = np; w_p = nw }
+                }
+            }
+        }
+    }
+    // Verify joined `prefix + "…" + suffix` against `lim` to absorb kerning/shaping overshoot.
+    while p_end > 0u64 || s_start < n {
+        let joined_w = measure_joined(mc, t, font, span, p_end, s_start, mut scratch)
+        if !(joined_w > lim) { break }
+        if mode is ui.TextCut.End {
+            let prev_p = ui.prev_utf8_cluster(span, 0u64, p_end)
+            if prev_p >= p_end { p_end = 0u64; break }
+            p_end = prev_p
+        } else {
+            let trim_prefix = if p_end == 0u64 {
+                false
+            } else if s_start >= n {
+                true
+            } else {
+                w_p >= w_s
+            }
+            if trim_prefix {
+                let prev_p = ui.prev_utf8_cluster(span, 0u64, p_end)
+                if prev_p >= p_end { p_end = 0u64 } else { p_end = prev_p }
+                w_p = if p_end > 0u64 {
+                    measure_cut_range(mc, t, font, span, vec_bytes, base_lo, 0u64, p_end, mut cache)
+                } else { 0.0 }
+            } else {
+                let next_s = ui.next_utf8_cluster(span, s_start, n)
+                if next_s <= s_start { s_start = n } else { s_start = next_s }
+                w_s = if s_start < n {
+                    measure_cut_range(mc, t, font, span, vec_bytes, base_lo, s_start, n, mut cache)
+                } else { 0.0 }
+            }
+        }
+    }
+    ui.engine.TextCutSpan {
+        prefix_len: p_end.to_u32()
+        suffix_len: (n - s_start).to_u32()
+        ellipsis: true
+    }
+}
+
+priv fn host_cut_core(
+    t: ui.engine.HostText,
+    font: ui.Font,
+    bytes: [u8],
+    at: u32,
+    len: u32,
+    width: f32,
+    full_w_hint: f32,
+    check_fit: bool,
+    mode: ui.TextCut,
+    mut scratch: Vec<u8>,
+) -> Option<ui.engine.TextCutSpan> needs { ui.engine.HostTextProbe } {
+    if mode is ui.TextCut.None || len == 0u32 { return .None }
+    let n = bytes.len()
+    let lo = if at.to_u64() <= n { at.to_u64() } else { n }
+    let raw_hi = lo + len.to_u64()
+    let hi = if raw_hi <= n { raw_hi } else { n }
+    if hi <= lo { return .None }
+    let span = bytes[lo..hi]
+    let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.measure_key() }
+    let cache = span_cache_new()
+    let lim = ui.nonneg_f32(width)
+    let full_w = if check_fit {
+        let measured = host_measure_span_any(mc, span, 0u64, span.len, mut cache)
+        let has_break = span_has_line_break(span, 0u32, span.len.to_u32())
+        let overflows = !(lim > 0.0) || (measured - lim > TEXT_CUT_SLACK_PT)
+        if !overflows && !has_break { return .None }
+        measured
+    } else {
+        ui.nonneg_f32(full_w_hint)
+    }
+    let empty_vec: Vec<u8> = []
+    let (dot_w, _) = host_measure_span_checked(mc, ELLIPSIS_UTF8, 0u64, 3u64)
+    .Some(cut_span_core(.Some(mc), NoText {}, font, span, empty_vec, 0u64, lim, full_w, ui.nonneg_f32(dot_w), mode, mut cache, mut scratch))
+}
+
+/// Computes single-line `mode` truncation for `bytes[at..at + len]` at `width` via `HostTextProbe`.
+/// Returns `.None` when `mode` is `.None`, the span is empty, or the full string fits within
+/// `width + TEXT_CUT_SLACK_PT` with no embedded line breaks; returns `.Some(span)` with UAX #29
+/// cluster-aligned byte lengths whose assembled `prefix + "…" + suffix` measures `<= width` otherwise.
+pub fn HostText.cut_with(
+    t: ui.engine.HostText,
+    font: ui.Font,
+    bytes: [u8],
+    at: u32,
+    len: u32,
+    width: f32,
+    mode: ui.TextCut,
+) -> Option<ui.engine.TextCutSpan> needs { ui.engine.HostTextProbe } {
+    let scratch: Vec<u8> = []
+    host_cut_core(t, font, bytes, at, len, width, 0.0, true, mode, mut scratch)
+}
+
 @derive(Copy)
 priv struct RunClipBounds {
     priv valid: bool
@@ -1230,6 +1837,7 @@ service HostTextOps {
     fn line(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> Option<ui.engine.GlyphMetrics>
     fn wrap(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> Option<ui.engine.GlyphMetrics>
     fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics>
+    fn cut(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32, full_w: f32, mode: ui.TextCut, mut scratch: Vec<u8>) -> Option<ui.engine.TextCutSpan>
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -1243,6 +1851,11 @@ layer LiveHostText(text: ui.engine.HostText): HostTextOps needs { ui.WindowHost 
     fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics> {
         Option.Some(text.empty(font))
     }
+    fn cut(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32, full_w: f32, mode: ui.TextCut, mut scratch: Vec<u8>) -> Option<ui.engine.TextCutSpan> {
+        provide { HostTextProbe.Live } {
+            host_cut_core(text, font, bytes.view_of(), at, len, width, full_w, false, mode, mut scratch)
+        }
+    }
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -1254,6 +1867,9 @@ layer NoHostText: HostTextOps {
         Option.None
     }
     fn empty(_font: ui.Font) -> Option<ui.engine.GlyphMetrics> {
+        Option.None
+    }
+    fn cut(_font: ui.Font, _bytes: Vec<u8>, _at: u32, _len: u32, _width: f32, _full_w: f32, _mode: ui.TextCut, mut _scratch: Vec<u8>) -> Option<ui.engine.TextCutSpan> {
         Option.None
     }
 }
@@ -1274,4 +1890,38 @@ fn text_wrap<T: ui.engine.TextSystem>(t: T, font: ui.Font, bytes: Vec<u8>, at: u
 @budget(max_heap_allocs: 0)
 fn text_empty<T: ui.engine.TextSystem>(t: T, font: ui.Font) -> ui.engine.GlyphMetrics needs { HostTextOps } {
     HostTextOps.empty(font) ?? ui.engine.TextSystem.empty(t, font)
+}
+
+/// Internal to `pkg/ui`: single-line grapheme-safe truncation for an overflowing or
+/// line-break-containing text node, dispatching to `HostTextOps.cut` under `LiveHostText` or
+/// `TextSystem.line` with pre-seeded `ellipsis` and `scratch` buffers under `NoHostText`.
+pub fn text_cut<T: ui.engine.TextSystem>(
+    t: T,
+    font: ui.Font,
+    bytes: Vec<u8>,
+    at: u32,
+    len: u32,
+    width: f32,
+    full_w: f32,
+    mode: ui.TextCut,
+    ellipsis: Vec<u8>,
+    mut scratch: Vec<u8>,
+) -> ui.engine.TextCutSpan needs { HostTextOps } {
+    if HostTextOps.cut(font, bytes, at, len, width, full_w, mode, mut scratch) is .Some(span) {
+        return span
+    }
+    let n = bytes.len()
+    let lo = if at.to_u64() <= n { at.to_u64() } else { n }
+    let raw_hi = lo + len.to_u64()
+    let hi = if raw_hi <= n { raw_hi } else { n }
+    let span = bytes.view_of()[lo..hi]
+    let dot_w = if ellipsis.len() >= 3u64 {
+        ui.nonneg_f32(ui.engine.TextSystem.line(t, font, ellipsis, 0u32, 3u32).w)
+    } else {
+        0.0
+    }
+    let cache = span_cache_new()
+    provide { NullHostTextProbe } {
+        cut_span_core(.None, t, font, span, bytes, lo, width, ui.nonneg_f32(full_w), dot_w, mode, mut cache, mut scratch)
+    }
 }

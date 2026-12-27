@@ -323,8 +323,36 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     if decl.bytes.len() > 0 || shown.field_text.len() > 0 || ghost_runs > 0 || decl.paint_texts.len() > 0 {
         ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(ui.sat_add_u64(decl.len(), decl.paint_texts.len()), ghost_runs))
     }
-    if shown.field_text.len() > 0 || ghost_bytes > 0 {
-        ui.engine.grow_vec(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
+    let actual_cut_bytes: u64 = 0u64
+    for tc in shown.text_cuts {
+        let ell: u64 = if tc.span.ellipsis { 3u64 } else { 0u64 }
+        actual_cut_bytes = ui.sat_add_u64(
+            actual_cut_bytes,
+            ui.sat_add_u64(ui.sat_add_u64(tc.span.prefix_len.to_u64(), tc.span.suffix_len.to_u64()), ell),
+        )
+    }
+    let any_text_cut = for si in 0u64..decl.styles.len() {
+        if decl.styles[si].text_cut != ui.TextCut.None { break true }
+    } else {
+        false
+    }
+    let potential_cut_bytes: u64 = 0u64
+    if any_text_cut {
+        for i in 0u64..decl.len() {
+            if (decl.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Button)
+                && decl.text_len[i] > 0u32
+                && decl.styles[decl.style[i].to_u64()].text_cut != ui.TextCut.None {
+                potential_cut_bytes = ui.sat_add_u64(potential_cut_bytes, ui.sat_add_u64(decl.text_len[i].to_u64(), 3u64))
+            }
+        }
+    }
+    let cut_bytes_bound = std.num.max<u64>(actual_cut_bytes, potential_cut_bytes)
+    if shown.field_text.len() > 0 || ghost_bytes > 0 || cut_bytes_bound > 0 || shown.text_cuts.len() > 0u64 {
+        let need_text = ui.sat_add_u64(
+            ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()),
+            ui.sat_add_u64(ghost_bytes, cut_bytes_bound),
+        )
+        ui.engine.grow_vec(mut fb.text, need_text)
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
@@ -1220,7 +1248,7 @@ priv fn rotation_boundary(shown: Shown, i: u64, mut bands: DrawBands, mut fb: Fr
 /// ordinary pass, with no per-node binding lookup or instance snapshots.
 @budget(max_heap_allocs: 0)
 priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
-    gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
+    gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64, mut cut: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
     let n = decl.len()
     for i in first..end {
         if shown.rotation_end > 0u64 && (i == shown.rotation_from || i == shown.rotation_end) {
@@ -1282,7 +1310,6 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             // button can leave a zero-height text rect, and descenders overhang.
             if !touches_clip(if is_btn { at } else { tr }, clip, 16.0 * f.effective_scale()) { continue }
             let overlay = shown.style[i].overlay
-            fb.glyph_layers |= if overlay { 2u8 } else { 1u8 }
             let (rgba, ink_lin) = resolve_ink_with_luma_state(shown.style[i], state, theme, alpha)
             let face: u8 = ui.engine.effective_face(f, shown.style[i])
             let al_enum = match shown.style[i].text_align {
@@ -1330,6 +1357,46 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             } else {
                 ghost_ft.byte_len
             }
+            if live && !has_preedit && !has_field && !is_ml_field && shown.text_cuts.len() > 0u64 {
+                while cut < shown.text_cuts.len() && shown.text_cuts[cut].node.to_u64() < i { cut += 1u64 }
+                if cut < shown.text_cuts.len() && shown.text_cuts[cut].node.to_u64() == i {
+                    let cspan = shown.text_cuts[cut].span
+                    cut += 1u64
+                    let p_len = cspan.prefix_len.to_u64()
+                    let s_len = cspan.suffix_len.to_u64()
+                    let ell_len: u64 = if cspan.ellipsis { 3u64 } else { 0u64 }
+                    let out_len = p_len + ell_len + s_len
+                    if out_len == 0u64 { continue }
+                    let full_off = decl.text_at[i].to_u64()
+                    let full_len = decl.text_len[i].to_u64()
+                    let max_u32 = std.u32.MAX.to_u64()
+                    if full_off <= decl.bytes.len() && full_len <= decl.bytes.len() - full_off
+                        && p_len <= full_len && s_len <= full_len - p_len
+                        && fb.text.len() <= max_u32 && out_len <= max_u32 - fb.text.len() {
+                        run_at = fb.text.len().to_u32()
+                        if p_len > 0u64 {
+                            fb.text.push_bytes(decl.bytes[full_off..full_off + p_len])
+                        }
+                        if cspan.ellipsis {
+                            let dots: [u8; 3] = [0xE2u8, 0x80u8, 0xA6u8]
+                            fb.text.push_bytes(dots)
+                        }
+                        if s_len > 0u64 {
+                            let s_off = full_off + (full_len - s_len)
+                            fb.text.push_bytes(decl.bytes[s_off..s_off + s_len])
+                        }
+                        run_len = out_len.to_u32()
+                    }
+                }
+            }
+            fb.glyph_layers |= if overlay { 2u8 } else { 1u8 }
+            if !has_field && !is_ml_field && !was_field && shown.style[i].text_cut != ui.TextCut.None && trim_bit == 0u8 {
+                let q_pt = ui.engine.size_pt_to_milli(size_pt).to_f32() / 16.0
+                let max_single_h = q_pt * 2.0
+                if q_pt > 0.0 && run_tr.h > q_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO {
+                    run_tr = ui.Rect.new(run_tr.x, run_tr.y + (run_tr.h - max_single_h) * 0.5, run_tr.w, max_single_h)
+                }
+            }
             let run = ui.engine.text_run(run_tr, run_clip, run_at, run_len, size_pt, face, align, rgba[0u64], rgba[1u64], rgba[2u64], rgba[3u64])
             if live {
                 // Culled and empty text still owns its position in the sparse list.
@@ -1375,7 +1442,7 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
 // Ordinary rows and live backgrounds each advance once, even when a group
 // owns both a live binding and many rectangles.
 @derive(Copy)
-struct EncodeAt { row: u64 = 0, binding: u64 = 0, slide: u64 = 0, field_slide: u64 = 0 }
+struct EncodeAt { row: u64 = 0, binding: u64 = 0, slide: u64 = 0, field_slide: u64 = 0, cut: u64 = 0 }
 
 @budget(max_heap_allocs: 0)
 fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
@@ -1385,7 +1452,7 @@ fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
             let item = decl.live_boxes[j]
             let i = item.node.to_u64()
             if i >= end { break }
-            if cur.row < i { encode_rows(decl, shown, theme, gctx, cur.row, i, mut cur.slide, mut cur.field_slide, mut bands, mut fb) }
+            if cur.row < i { encode_rows(decl, shown, theme, gctx, cur.row, i, mut cur.slide, mut cur.field_slide, mut cur.cut, mut bands, mut fb) }
             let at = shown.presented[i]
             emit_sidecars_before(decl, shown, theme, gctx, i, mut bands, mut fb)
             if at.w > 0.0 && at.h > 0.0 && emit_surface(shown, theme, i, false, true, at, safe_clip(shown.clip[i]), shown.clip_radii_at(i), shown.alpha[i], mut bands, mut fb, paint_state(shown.state[i], shown.focus_visible)) {
@@ -1395,7 +1462,7 @@ fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
             cur.binding = j + 1
         }
     }
-    if cur.row < end { encode_rows(decl, shown, theme, gctx, cur.row, end, mut cur.slide, mut cur.field_slide, mut bands, mut fb) }
+    if cur.row < end { encode_rows(decl, shown, theme, gctx, cur.row, end, mut cur.slide, mut cur.field_slide, mut cur.cut, mut bands, mut fb) }
     cur.row = end
 }
 
@@ -1431,7 +1498,7 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
         bytes_len: gb_len
         exiting_from: shown.exiting_from.to_u64()
     }
-    if shown.field_text.len() > 0u64 || can_splice_ghost {
+    if shown.field_text.len() > 0u64 || can_splice_ghost || shown.text_cuts.len() > 0u64 {
         fb.text.push_bytes(decl.bytes.view_of())
         if shown.field_text.len() > 0u64 {
             fb.text.push_bytes(shown.field_text.view_of())

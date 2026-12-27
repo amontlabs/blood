@@ -237,7 +237,7 @@ priv fn find_text_slide(slides: Vec<ui.engine.TextSlide>, node: u64, mut cursor:
 /// Captures text/icon bytes and metadata for live `fade_exit` node `i` into `shown` before the next
 /// rebuild overwrites `decl`. Capacity is pre-reserved by `ensure_sidecars`.
 @budget(max_heap_allocs: 0)
-priv fn snapshot_fade_content(decl: ui.engine.Decl, i: u64, mut icon_ix: u64, mut slide_ix: u64, mut shown: ui.engine.Shown) {
+priv fn snapshot_fade_content(decl: ui.engine.Decl, laid: ui.engine.Laid, i: u64, mut icon_ix: u64, mut slide_ix: u64, mut cut_ix: u64, mut shown: ui.engine.Shown) {
     let tl = decl.text_len[i]
     let k = decl.kind[i]
     if k is ui.engine.Kind.Text | ui.engine.Kind.Button {
@@ -253,17 +253,41 @@ priv fn snapshot_fade_content(decl: ui.engine.Decl, i: u64, mut icon_ix: u64, mu
         // Keep a zero-byte snapshot for empty editable fields so `keep_ghosts` retains font,
         // flags, and backdrop polarity if `prev.field_text` (IME preedit) is active on exit.
         if tl == 0u32 && !is_field { return }
-        let off: u32 = if tl > 0u32 {
+        while cut_ix < laid.cuts.len() && laid.cuts[cut_ix].node.to_u64() < i { cut_ix += 1u64 }
+        let has_cut = !is_field && tl > 0u32 && cut_ix < laid.cuts.len() && laid.cuts[cut_ix].node.to_u64() == i
+        let (off, out_len) = if has_cut {
+            let cspan = laid.cuts[cut_ix].span
+            cut_ix += 1u64
+            let p_len = cspan.prefix_len.to_u64()
+            let s_len = cspan.suffix_len.to_u64()
+            let ell_len: u64 = if cspan.ellipsis { 3u64 } else { 0u64 }
+            let total = p_len + ell_len + s_len
+            if total == 0u64 { return }
+            let src = decl.bytes.view_of()
+            let base = decl.text_at[i].to_u64()
+            let full = tl.to_u64()
+            let start = shown.fade_bytes.len()
+            let max_u32 = std.u32.MAX.to_u64()
+            if base > src.len || full > src.len - base || p_len > full || s_len > full - p_len
+                || start > max_u32 || total > max_u32 - start { return }
+            if p_len > 0u64 { shown.fade_bytes.push_bytes(src[base..base + p_len]) }
+            if cspan.ellipsis {
+                let dots: [u8; 3] = [0xE2u8, 0x80u8, 0xA6u8]
+                shown.fade_bytes.push_bytes(dots)
+            }
+            if s_len > 0u64 { shown.fade_bytes.push_bytes(src[base + (full - s_len)..base + full]) }
+            (start.to_u32(), total.to_u32())
+        } else if tl > 0u32 {
             let .Some(o) = shown.push_fade_bytes(decl.bytes.view_of(), decl.text_at[i].to_u64(), tl.to_u64()) else { return }
-            o
-        } else { 0u32 }
+            (o, tl)
+        } else { (0u32, 0u32) }
         let (has_bg, bg_luma) = resolve_fade_backdrop(decl, shown, i, is_btn)
         if has_bg { flags |= FADE_TEXT_BACKDROP }
         let (slide_dx, slide_dy, slide_fade_y) = find_text_slide(decl.slides, i, mut slide_ix)
         shown.fade_texts.push(FadeText {
             node: i.to_u32()
             byte_off: off
-            byte_len: tl
+            byte_len: out_len
             font: decl.font[i]
             flags
             backdrop_luma: bg_luma
@@ -365,6 +389,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     else { motion.revive_returning(decl, prev) }
     shown.clear()
     shown.cell_medium = laid.is_cell_medium()
+    for c in laid.cuts { shown.text_cuts.push(c) }
     let show_focus = focus_is_visible(decl, eph)
     shown.focus_visible = show_focus
     if n > 0u64 { shown.style.reserve(n) }
@@ -375,6 +400,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     let p_sp: u64 = 0u64
     let fade_icon_ix: u64 = 0u64
     let fade_slide_ix: u64 = 0u64
+    let fade_cut_ix: u64 = 0u64
     let hover_ix: u64 = std.u64.MAX
     let press_ix: u64 = std.u64.MAX
     let any_hover_fx = false
@@ -489,7 +515,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         }
         if next_fade && is_ghostable_kind(decl.kind[i]) {
             shown.fade_exit_count = shown.fade_exit_count + 1u64
-            snapshot_fade_content(decl, i, mut fade_icon_ix, mut fade_slide_ix, mut shown)
+            snapshot_fade_content(decl, laid, i, mut fade_icon_ix, mut fade_slide_ix, mut fade_cut_ix, mut shown)
         }
     }
     shown.has_hover_effects = any_hover_fx

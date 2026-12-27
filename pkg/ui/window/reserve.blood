@@ -138,12 +138,26 @@ fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
     grow_vec(mut l.cap, cap)
     grow_vec(mut l.line_h, cap)
     grow_vec(mut l.track_w, reserve_floor(cap, 16u64, cap))
+    grow_vec(mut l.cuts, cap)
+    if cap > 0u64 {
+        if l.cut_scratch_cap < 1024u64 {
+            grow_vec(mut l.cut_scratch, 1024u64)
+            l.cut_scratch_cap = 1024u64
+        }
+        if l.ellipsis_bytes.len() == 0u64 {
+            grow_vec(mut l.ellipsis_bytes, 3u64)
+            l.ellipsis_bytes.push(0xE2u8)
+            l.ellipsis_bytes.push(0x80u8)
+            l.ellipsis_bytes.push(0xA6u8)
+        }
+    }
     let old_limit = l.memo.limit
     let limit = std.num.min<u64>(cap, 1024u64)
     if limit > old_limit {
         if l.memo.next == old_limit { l.memo.next = limit }
         l.memo.limit = limit
         grow_vec(mut l.memo.entries, limit)
+        if l.memo.cuts.len() > 0u64 { host_memo_prepare_cuts(mut l.memo) }
     }
 }
 
@@ -173,6 +187,7 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     grow_vec(mut s.field_slides, reserve_floor(cap, 8u64, cap))
     grow_vec(mut s.field_paints, reserve_floor(cap, 16u64, cap * 2u64))
     grow_vec(mut s.field_text, reserve_floor(cap, 512u64, cap * 16u64))
+    grow_vec(mut s.text_cuts, cap)
     s.ghost_cap = cap
 }
 
@@ -209,6 +224,50 @@ priv fn decl_clip_bound(d: ui.engine.Decl) -> u64 {
     n
 }
 
+/// Upper bound on bytes needed in `Laid.cut_scratch` to assemble any single-line `TextCut`
+/// node in `d` (`max_text_len + 3`), or `0` in `O(d.styles.len())` when no style sets `text_cut`.
+@budget(max_heap_allocs: 0)
+priv fn decl_max_cut_scratch(d: ui.engine.Decl) -> u64 {
+    let any_cut = for si in 0u64..d.styles.len() {
+        if d.styles[si].text_cut != ui.TextCut.None { break true }
+    } else {
+        false
+    }
+    if !any_cut { return 0u64 }
+    let best: u64 = 0u64
+    for i in 0u64..d.len() {
+        let tl = d.text_len[i].to_u64()
+        if tl > best && (d.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Button)
+            && d.styles[d.style[i].to_u64()].text_cut != ui.TextCut.None {
+            best = tl
+        }
+    }
+    if best > 0u64 { ui.sat_add_u64(best, 3u64) } else { 0u64 }
+}
+
+/// Ensures `l.cut_scratch` can assemble any `TextCut` node in `d` (`max(1024, max_text_len + 3)`)
+/// without heap allocation during `@budget(max_heap_allocs: 0)` layout.
+pub fn reserve_cut_scratch_for_decl(mut l: ui.engine.Laid, d: ui.engine.Decl) {
+    let need = decl_max_cut_scratch(d)
+    if need > l.cut_scratch_cap {
+        let next = next_pow2_from(1024u64, need)
+        grow_vec(mut l.cut_scratch, next)
+        l.cut_scratch_cap = next
+    }
+}
+
+/// Shrinks an oversized `l.cut_scratch` while preserving headroom for the active and staged decls.
+pub fn trim_cut_scratch(mut l: ui.engine.Laid, v_decl: ui.engine.Decl, d_decl: ui.engine.Decl, staged: bool, ghost_cap: u64) {
+    let base: u64 = if ghost_cap > 0u64 { 1024u64 } else { 0u64 }
+    let d_need: u64 = if staged { decl_max_cut_scratch(d_decl) } else { 0u64 }
+    let need = std.num.max<u64>(base, std.num.max<u64>(decl_max_cut_scratch(v_decl), d_need))
+    let target = if need == 0u64 { 0u64 } else { next_pow2_from(1024u64, need) }
+    if l.cut_scratch_cap > target {
+        reset_vec(mut l.cut_scratch, target)
+        l.cut_scratch_cap = target
+    }
+}
+
 /// Conservative upper bound on `(fade_texts, fade_icons, fade_bytes)` emitted from live rows of `d`.
 /// Returns `(0, 0, 0)` in `O(d.styles.len())` when no style sets `fade_exit`.
 @budget(max_heap_allocs: 0)
@@ -238,7 +297,8 @@ priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
                 let keep_empty = tl == 0u64 && k is ui.engine.Kind.Button && field_flags(d, i).1
                 if tl > 0u64 || keep_empty {
                     texts += 1u64
-                    bytes = ui.sat_add_u64(bytes, tl)
+                    let extra = if d.styles[d.style[i].to_u64()].text_cut != ui.TextCut.None { 3u64 } else { 0u64 }
+                    bytes = ui.sat_add_u64(bytes, ui.sat_add_u64(tl, extra))
                 }
             } else if tl > 0u64 && k is ui.engine.Kind.Icon {
                 icons += 1u64
@@ -660,7 +720,15 @@ fn trim_sidecars(
         }
     }
 
-    let need_ft = shown.fade_texts.len()
+    let v_fade = decl_fade_need(v_decl)
+    let d_fade = if staged { decl_fade_need(d_decl) } else { (0u64, 0u64, 0u64) }
+    let ghost_ft = if shown.fade_texts.len() > shown.ghost_texts_from.to_u64() {
+        shown.fade_texts.len() - shown.ghost_texts_from.to_u64()
+    } else { 0u64 }
+    let need_ft = std.num.max<u64>(
+        shown.fade_texts.len(),
+        ui.sat_add_u64(std.num.max<u64>(v_fade.0, d_fade.0), ghost_ft),
+    )
     let target_ft = if need_ft == 0u64 { 0u64 } else { next_pow2_from(FADE_TEXT_FLOOR, need_ft) }
     if shown.fade_texts_cap > target_ft || prev.fade_texts_cap > target_ft {
         shrink_copy_vec(mut shown.fade_texts, target_ft)
@@ -668,7 +736,13 @@ fn trim_sidecars(
         reset_vec(mut prev.fade_texts, target_ft)
         prev.fade_texts_cap = target_ft
     }
-    let need_fi = shown.fade_icons.len()
+    let ghost_fi = if shown.fade_icons.len() > shown.ghost_icons_from.to_u64() {
+        shown.fade_icons.len() - shown.ghost_icons_from.to_u64()
+    } else { 0u64 }
+    let need_fi = std.num.max<u64>(
+        shown.fade_icons.len(),
+        ui.sat_add_u64(std.num.max<u64>(v_fade.1, d_fade.1), ghost_fi),
+    )
     let target_fi = if need_fi == 0u64 { 0u64 } else { next_pow2_from(FADE_ICON_FLOOR, need_fi) }
     if shown.fade_icons_cap > target_fi || prev.fade_icons_cap > target_fi {
         shrink_copy_vec(mut shown.fade_icons, target_fi)
@@ -676,8 +750,15 @@ fn trim_sidecars(
         reset_vec(mut prev.fade_icons, target_fi)
         prev.fade_icons_cap = target_fi
     }
+    let decl_fb = std.num.max<u64>(v_fade.2, d_fade.2)
+    let ghost_fb = if shown.fade_bytes.len() > shown.ghost_bytes_from.to_u64() {
+        shown.fade_bytes.len() - shown.ghost_bytes_from.to_u64()
+    } else { 0u64 }
     let need_fb = if need_ft > 0u64 || need_fi > 0u64 {
-        ui.sat_add_u64(shown.fade_bytes.len(), shown.field_text.len())
+        std.num.max<u64>(
+            ui.sat_add_u64(shown.fade_bytes.len(), shown.field_text.len()),
+            ui.sat_add_u64(ui.sat_add_u64(decl_fb, ghost_fb), shown.field_text.len()),
+        )
     } else { 0u64 }
     let target_fb = if need_fb == 0u64 { 0u64 } else { next_pow2_from(FADE_BYTE_FLOOR, need_fb) }
     if shown.fade_bytes_cap > target_fb || prev.fade_bytes_cap > target_fb {
@@ -806,6 +887,7 @@ pub fn Scene.trim<Msg>(mut w: ui.Scene<Msg>) {
         ghost_cap,
         mut w.sidecars,
     )
+    ui.engine.trim_cut_scratch(mut w.slab.laid, w.slab.v.decl, w.draft.decl, w.staged, ghost_cap)
     w.note_trim()
 }
 

@@ -31,6 +31,7 @@ struct MemoLayout {
     line: Vec<f32> = []
     cap: Vec<f32> = []
     line_h: Vec<f32> = []
+    cuts: Vec<ui.engine.TextCutAt> = []
     lines: u64 = 0
     wraps: u64 = 0
     exact_x: bool = false
@@ -114,6 +115,26 @@ priv fn remember_layout_source(mut saved: MemoLayout, src: LayoutSource, d: Decl
     save_column(l.line, run, mut saved.line)
     save_column(l.cap, run, mut saved.cap)
     save_column(l.line_h, run, mut saved.line_h)
+    saved.cuts.clear()
+    saved.cuts.reserve(run.end - run.first)
+    let cut_lo: u64 = 0u64
+    let cut_hi: u64 = l.cuts.len()
+    while cut_lo < cut_hi {
+        let mid = cut_lo + (cut_hi - cut_lo) / 2u64
+        if l.cuts[mid].node.to_u64() < run.first {
+            cut_lo = mid + 1u64
+        } else {
+            cut_hi = mid
+        }
+    }
+    let ci = cut_lo
+    while ci < l.cuts.len() {
+        let c = l.cuts[ci]
+        let nd = c.node.to_u64()
+        if nd >= run.end { break }
+        saved.cuts.push(ui.engine.TextCutAt { node: (nd - run.first).to_u32(), span: c.span })
+        ci = ci + 1u64
+    }
     saved.lines = 0
     saved.wraps = 0
     saved.saves = saved.saves.wrapping_add(1u64)
@@ -266,10 +287,16 @@ fn place_spans<Msg, T: TextSystem>(mut m: MemoBook<Msg>, d: Decl, vw: f32, vh: f
         if span.slot is .Some(k) {
             match reuse_axis(d, span, m.entries[k].layout, true, mut l) {
                 .Same => {
+                    for c in m.entries[k].layout.cuts {
+                        l.cuts.push(ui.engine.TextCutAt { node: (span.first + c.node.to_u64()).to_u32(), span: c.span })
+                    }
                     l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.wraps)
                     continue
                 }
                 .Shifted => {
+                    for c in m.entries[k].layout.cuts {
+                        l.cuts.push(ui.engine.TextCutAt { node: (span.first + c.node.to_u64()).to_u32(), span: c.span })
+                    }
                     m.entries[k].layout.shifts = m.entries[k].layout.shifts.wrapping_add(1u64)
                     l.memo.next = std.num.min<u64>(l.memo.limit, l.memo.next + m.entries[k].layout.wraps)
                     continue

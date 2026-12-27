@@ -5,6 +5,13 @@ namespace ui.engine
 
 /// Maximum UTF-8 byte length stored inline in `HostProbe.bytes` and accepted by `HostMemo.record`.
 priv const HOST_MEMO_MAX_BYTES: u64 = 96u64
+/// Maximum UTF-8 byte length cached inline in `HostCutEntry.bytes` for `TextCut` memoization.
+priv const HOST_CUT_MEMO_MAX_BYTES: u64 = 256u64
+/// Minimum and maximum power-of-two slot counts for the 4-way set-associative `TextCut` cache.
+priv const HOST_CUT_MEMO_MIN_SLOTS: u64 = 64u64
+priv const HOST_CUT_MEMO_MAX_SLOTS: u64 = 512u64
+/// Quantization scale (1/64 pt) for `HostMemo` `TextCut` width keys.
+priv const HOST_CUT_WIDTH_SCALE: f32 = 64.0
 
 /// Deterministic text system backing cached `HostMemo` and `MemoLayout` entries.
 /// `OutlineText` metrics compare by raw IEEE-754 bits so `-0.0` vs `+0.0` and
@@ -52,6 +59,19 @@ priv fn combine_layout_source(host: Option<ui.engine.HostText>, outline: Option<
     }
 }
 
+/// One slot in `HostMemo`'s fixed-capacity 4-way set-associative `TextCut` cache.
+/// Stored by move/in-place mutation (not `Copy`) to avoid copying the 256-byte inline key.
+priv struct HostCutEntry {
+    gen: u32 = 0u32
+    hash: u64 = 0u64
+    font: ui.Font = ui.Font {}
+    width_q: u32 = 0u32
+    mode: ui.TextCut = ui.TextCut.None
+    span: ui.engine.TextCutSpan = ui.engine.TextCutSpan {}
+    len: u16 = 0u16
+    bytes: [u8; 256] = [0u8; 256]
+}
+
 struct HostMemo {
     source: Option<ui.engine.HostText> = .None
     entries: Vec<HostProbe> = []
@@ -61,6 +81,149 @@ struct HostMemo {
     active: bool = false
     /// Internal outline source, mutually exclusive with `source`; unmarked with a default for struct-literal compatibility.
     outline: Option<ui.OutlineText> = .None
+    /// Fixed-capacity 4-way set-associative `TextCut` cache allocated lazily on first host layout.
+    cuts: Vec<HostCutEntry> = []
+    cut_gen: u32 = 1u32
+    cut_hits: u64 = 0u64
+    cut_misses: u64 = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_cut_slot_count(limit: u64) -> u64 {
+    if limit == 0u64 { return 0u64 }
+    let target = if limit >= HOST_CUT_MEMO_MAX_SLOTS / 2u64 {
+        HOST_CUT_MEMO_MAX_SLOTS
+    } else {
+        limit * 2u64
+    }
+    let slots = HOST_CUT_MEMO_MIN_SLOTS
+    while slots < target && slots < HOST_CUT_MEMO_MAX_SLOTS {
+        slots = slots * 2u64
+    }
+    slots
+}
+
+@budget(max_heap_allocs: 0)
+priv fn host_memo_bump_cut_gen(mut m: HostMemo) {
+    let next_gen = m.cut_gen.wrapping_add(1u32)
+    if next_gen == 0u32 {
+        for elem in mut m.cuts { elem.gen = 0u32 }
+        m.cut_gen = 1u32
+    } else {
+        m.cut_gen = next_gen
+    }
+}
+
+pub fn host_memo_prepare_cuts(mut m: HostMemo) {
+    let want = host_cut_slot_count(m.limit)
+    if want == 0u64 || m.cuts.len() >= want { return }
+    m.cuts.reserve(want - m.cuts.len())
+    while m.cuts.len() < want {
+        m.cuts.push(HostCutEntry {})
+    }
+    host_memo_bump_cut_gen(mut m)
+}
+
+/// True when `m`'s 4-way `TextCut` cache is active, initialized, and can hold `span_len` inline.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn HostMemo.can_cache_cut(m: HostMemo, span_len: u64) -> bool {
+    m.active && m.cuts.len() >= HOST_CUT_MEMO_MIN_SLOTS && span_len <= HOST_CUT_MEMO_MAX_BYTES
+}
+
+/// Quantizes `width` downward to 1/64 pt so cached truncations never exceed `width`.
+/// Returns `.None` outside `[1.0, 65536.0)` to bypass cut memoization.
+@budget(max_heap_allocs: 0)
+pub fn host_cut_quantize_width(width: f32) -> Option<(u32, f32)> {
+    if !std.f32.is_finite(width) || !(width >= 1.0) || !(width < 65536.0) { return .None }
+    let q = std.f32.floor(width * HOST_CUT_WIDTH_SCALE).to_u32()
+    if q == 0u32 { return .None }
+    .Some((q, q.to_f32() / HOST_CUT_WIDTH_SCALE))
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn host_cut_key_hash(span: [u8], font: ui.Font, width_q: u32, mode: ui.TextCut) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let mode_b: u64 = match mode {
+        ui.TextCut.None => 0u64
+        ui.TextCut.End => 1u64
+        ui.TextCut.Middle => 2u64
+    }
+    h = (h ^ font.size_pt.to_bits().to_u64()) * 0x0000_0100_0000_01B3u64
+    h = (h ^ font.scale.to_bits().to_u64()) * 0x0000_0100_0000_01B3u64
+    h = (h ^ font.face.to_u64()) * 0x0000_0100_0000_01B3u64
+    h = (h ^ (if font.explicit_face { 1u64 } else { 0u64 })) * 0x0000_0100_0000_01B3u64
+    h = (h ^ width_q.to_u64()) * 0x0000_0100_0000_01B3u64
+    h = (h ^ mode_b) * 0x0000_0100_0000_01B3u64
+    for i in 0u64..span.len {
+        h = (h ^ span[i].to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    // SplitMix64 avalanche finalizer so sequential suffixes distribute evenly across low index bits.
+    h = (h ^ (h >> 33u64)) * 0xFF51_AFD7_ED55_8CCDu64
+    h = (h ^ (h >> 33u64)) * 0xC4CE_B9FE_1A85_EC53u64
+    h ^ (h >> 33u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostMemo.find_cut(
+    mut m: HostMemo,
+    span: [u8],
+    font: ui.Font,
+    width_q: u32,
+    mode: ui.TextCut,
+) -> Option<ui.engine.TextCutSpan> {
+    if !m.active || m.cuts.len() < HOST_CUT_MEMO_MIN_SLOTS || span.len > HOST_CUT_MEMO_MAX_BYTES {
+        return .None
+    }
+    let h = host_cut_key_hash(span, font, width_q, mode)
+    let sets = m.cuts.len() / 4u64
+    let base = (h & (sets - 1u64)) * 4u64
+    for way in 0u64..4u64 {
+        let ix = base + way
+        if m.cuts[ix].gen == m.cut_gen
+            && m.cuts[ix].hash == h
+            && m.cuts[ix].len.to_u64() == span.len
+            && m.cuts[ix].width_q == width_q
+            && m.cuts[ix].mode == mode
+            && m.cuts[ix].font == font
+            && std.bytes.eq(m.cuts[ix].bytes[0u64..span.len], span) {
+            m.cut_hits = m.cut_hits.wrapping_add(1u64)
+            return .Some(m.cuts[ix].span)
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostMemo.record_cut(
+    mut m: HostMemo,
+    span: [u8],
+    font: ui.Font,
+    width_q: u32,
+    mode: ui.TextCut,
+    cut_span: ui.engine.TextCutSpan,
+) {
+    if !m.active || m.cuts.len() < HOST_CUT_MEMO_MIN_SLOTS || span.len > HOST_CUT_MEMO_MAX_BYTES {
+        return
+    }
+    let h = host_cut_key_hash(span, font, width_q, mode)
+    let sets = m.cuts.len() / 4u64
+    let base = (h & (sets - 1u64)) * 4u64
+    let victim = for way in 0u64..4u64 {
+        if m.cuts[base + way].gen != m.cut_gen { break base + way }
+    } else {
+        base + (m.cut_misses & 3u64)
+    }
+    m.cut_misses = m.cut_misses.wrapping_add(1u64)
+    m.cuts[victim].gen = m.cut_gen
+    m.cuts[victim].hash = h
+    m.cuts[victim].font = font
+    m.cuts[victim].width_q = width_q
+    m.cuts[victim].mode = mode
+    m.cuts[victim].span = cut_span
+    m.cuts[victim].len = span.len.to_u16()
+    let _ = std.slice.copy_bytes(mut m.cuts[victim].bytes, span)
 }
 
 @inline(always)
@@ -73,6 +236,8 @@ priv fn host_memo_begin_host(mut m: HostMemo, text: ui.engine.HostText) {
     if combine_layout_source(m.source, m.outline) != .Some(.Host(text)) {
         m.entries.clear()
         m.entries.reserve(m.limit)
+        host_memo_prepare_cuts(mut m)
+        host_memo_bump_cut_gen(mut m)
         m.source = .Some(text)
         m.outline = .None
     }
@@ -84,6 +249,7 @@ priv fn host_memo_begin_host(mut m: HostMemo, text: ui.engine.HostText) {
 priv fn host_memo_begin_outline(mut m: HostMemo, text: ui.OutlineText) {
     if combine_layout_source(m.source, m.outline) != .Some(.Outline(text)) {
         m.entries.clear()
+        if m.cuts.len() > 0u64 { host_memo_bump_cut_gen(mut m) }
         m.source = .None
         m.outline = .Some(text)
     }
@@ -147,6 +313,7 @@ fn HostMemo.record(mut m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width
 pub fn place_host(d: Decl, vw: f32, vh: f32, sh: ui.Window, mut laid: Laid) needs { ui.WindowHost } {
     let text = laid.begin_host(sh)
     defer laid.end_host()
+    reserve_cut_scratch_for_decl(mut laid, d)
     place_host_text(d, vw, vh, text, mut laid)
 }
 
@@ -164,6 +331,7 @@ fn place_frame_host(
 ) needs { ui.WindowHost } {
     let text = laid.begin_host(sh)
     defer laid.end_host()
+    reserve_cut_scratch_for_decl(mut laid, d)
     place_frame_host_text(d, vw, vh, text, motion, now, mut sizes, mut laid)
 }
 

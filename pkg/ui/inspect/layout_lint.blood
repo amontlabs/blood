@@ -331,7 +331,9 @@ priv fn ll_check_rows_and_leaves(d: ui.engine.Decl, l: ui.engine.Laid, s: ui.eng
         }
         if !vis || !(r.w > 0.5 && r.h > 0.5) { continue }
         if (k is ui.engine.Kind.Text | ui.engine.Kind.Button) && d.text_len[i] > 0u32 && !ll_is_field(fields, i) {
-            if k is ui.engine.Kind.Text && s.style[i].text_trim != ui.TextTrim.Cap && r.h > d.font[i].effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO {
+            if s.style[i].text_cut != ui.TextCut.None {
+                // Intentionally single-line truncated via `Style.text_cut`; never wraps or overflows.
+            } else if k is ui.engine.Kind.Text && s.style[i].text_trim != ui.TextTrim.Cap && r.h > d.font[i].effective_pt() * ui.engine.RUN_WRAP_HEIGHT_RATIO {
                 if i < l.nat.len() && l.nat[i].h > r.h + cfg.overflow_tol_pt {
                     ll_push(mut out, .ContentOverflow, i, i, "wrapped multiline text height exceeds assigned box", ui.Rect.new(r.x, r.y, r.w, l.nat[i].h), r, l.nat[i].h, r.h)
                 }
@@ -1429,6 +1431,7 @@ priv fn ll_compute_bands(d: ui.engine.Decl, s: ui.engine.Shown, pal: ui.Theme, t
     let live_cur = 0u64
     let slide_cur = 0u64
     let field_slide_cur = 0u64
+    let cut_cur = 0u64
     let paint_cur = 0u64
     let paint_text_cur = 0u64
     for i in 0..n {
@@ -1519,6 +1522,23 @@ priv fn ll_compute_bands(d: ui.engine.Decl, s: ui.engine.Shown, pal: ui.Theme, t
                         dy = fs.dy
                         field_slide_cur += 1u64
                     }
+                    if !has_field && !is_ml && st.text_cut != ui.TextCut.None && !(st.text_trim is ui.TextTrim.Cap) {
+                        let q_pt = ui.engine.size_pt_to_milli(size_pt).to_f32() / 16.0
+                        let max_single_h = q_pt * 2.0
+                        if q_pt > 0.0 && run_tr.h > q_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO {
+                            run_tr = ui.Rect.new(run_tr.x, run_tr.y + (run_tr.h - max_single_h) * 0.5, run_tr.w, max_single_h)
+                        }
+                    }
+                    while cut_cur < s.text_cuts.len() && s.text_cuts[cut_cur].node.to_u64() < i {
+                        cut_cur += 1u64
+                    }
+                    let cut_empty = false
+                    if !has_field && !is_ml && cut_cur < s.text_cuts.len()
+                        && s.text_cuts[cut_cur].node.to_u64() == i {
+                        let cs = s.text_cuts[cut_cur].span
+                        cut_empty = cs.prefix_len == 0u32 && cs.suffix_len == 0u32 && !cs.ellipsis
+                        cut_cur += 1u64
+                    }
                     let tr = ui.Rect.new(run_tr.x + dx, run_tr.y + dy, run_tr.w, run_tr.h)
                     let run_clip = if has_field || is_ml {
                         let (own, own_r) = ui.engine.clip_rounded_to(clip, s.clip_radii_at(i), at, ui.engine.resolve_corner_radii(st, at))
@@ -1530,10 +1550,10 @@ priv fn ll_compute_bands(d: ui.engine.Decl, s: ui.engine.Shown, pal: ui.Theme, t
                     }
                     let run_vis = ll_visible_rect(tr, run_clip)
                     let cull_ok = ui.engine.touches_clip(if is_btn { at } else { tr0 }, clip, 16.0 * f.effective_scale())
-                    if cull_ok { bands.text_vis[i] = run_vis }
+                    if !cut_empty && cull_ok { bands.text_vis[i] = run_vis }
                     let fg = ll_ink_color(st, s, i, pal.text)
                     let ink_vis = ui.engine.alpha_u8(fg.a * alpha) > 0u8
-                    if cull_ok && ink_vis && tr.w > 0.0 && tr.h > 0.0 {
+                    if !cut_empty && cull_ok && ink_vis && tr.w > 0.0 && tr.h > 0.0 {
                         text_b = ui.engine.band_place_rect(mut draw_bands, ov_i, ui.engine.RANK_GLYPH, tr, run_clip)
                     } else {
                         text_b = ui.engine.band_current(draw_bands, ov_i)

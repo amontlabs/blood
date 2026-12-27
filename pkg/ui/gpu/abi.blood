@@ -305,6 +305,25 @@ pub enum TextAlign { Left, Center, Right }
 @derive(Eq, Show, Hash, Copy)
 pub enum TextTrim { None, Cap }
 
+/// Single-line truncation policy when a text node is narrower than its content or contains an
+/// embedded line break (`CR`, `LF`, `CRLF`, `U+0085`, `U+2028`, `U+2029`).
+///
+/// Non-`None` modes never wrap, override `Style.skip_text_measure` so `Fixed x Fixed` labels
+/// still measure and truncate, and recompute the visible ellipsis (`…`, U+2026) on every
+/// relayout at UAX #29 grapheme-cluster boundaries without re-running `draw`, while keeping
+/// the full untruncated UTF-8 text in accessibility. Boxes taller than `2.2 * q_pt` (quantized
+/// font size) are vertically centered to a `2.0 * q_pt` single-line band so backends never wrap
+/// them; wrap the text in a `.Hug` child inside a tall container to keep it top-aligned.
+@derive(Eq, Show, Hash, Copy)
+pub enum TextCut {
+    /// No truncation; text wraps or overflows according to its box sizing.
+    None
+    /// Keep the leading prefix (capped before any line break) followed by `…`.
+    End
+    /// Keep balanced leading and trailing halves (excluding any line breaks) joined by `…`.
+    Middle
+}
+
 /// Two-stop linear gradient quad specification (`QUAD_GRADIENT`).
 @derive(Eq, Hash, Copy)
 pub struct Gradient {
@@ -1078,8 +1097,9 @@ pub fn stroke_inst(
     }
 }
 
+/// Quantizes a font point size into `TextRun.size_milli` (sixteenths of a point, `1..=65535`).
 @budget(max_heap_allocs: 0)
-priv fn size_pt_to_milli(size_pt: f32) -> u16 {
+pub fn size_pt_to_milli(size_pt: f32) -> u16 {
     if !(size_pt > 0.0) { 0u16 }
     else if size_pt >= 4095.9375 { 65535u16 }
     else {

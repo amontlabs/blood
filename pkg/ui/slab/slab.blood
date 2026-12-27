@@ -375,7 +375,13 @@ pub struct Style {
     text_align: Option<ui.TextAlign> = Option.None
     /// Optical vertical centering metric for single-line text (`Cap` = cap-height to baseline).
     text_trim: ui.TextTrim = ui.TextTrim.None
-    /// Skip host text-width and wrap probing on `Fixed x Fixed` `Kind.Text` nodes (for pre-measured grids such as terminals).
+    /// Single-line ellipsis truncation policy (`None`, `End`, or `Middle`). Non-`None` modes
+    /// disable wrapping, override `skip_text_measure`, always cut embedded line breaks, vertically
+    /// center tall (`> 2.2 * q_pt`) boxes to a single-line band (wrap in a `.Hug` child to keep
+    /// top-aligned), and recompute on every relayout while keeping full text in accessibility.
+    text_cut: ui.TextCut = ui.TextCut.None
+    /// Skip host text-width and wrap probing on `Fixed x Fixed` `Kind.Text` nodes (for pre-measured
+    /// grids such as terminals). Ignored when `text_cut != .None`.
     skip_text_measure: bool = false
     shadow_blur: f32 = 0.0
     shadow_dy: f32 = 0.0
@@ -511,6 +517,12 @@ pub fn Style.with_focus_for(s: ui.Style, focus_for: ui.Id) -> ui.Style {
 @budget(max_heap_allocs: 0)
 pub fn Style.with_transition(s: ui.Style, transition: ui.Transition) -> ui.Style {
     ui.Style { transition, ..s }
+}
+
+/// Returns `s` with single-line ellipsis truncation policy `text_cut`.
+@budget(max_heap_allocs: 0)
+pub fn Style.with_text_cut(s: ui.Style, text_cut: ui.TextCut) -> ui.Style {
+    ui.Style { text_cut, ..s }
 }
 
 /// Opaque 4-byte handle to a deduplicated `ui.Style` in the current frame's `Decl.styles` palette.
@@ -1076,6 +1088,22 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.styles.push(ui.Style.plain())
 }
 
+/// Truncated single-line span over a node's UTF-8 text: keeps `prefix_len` leading bytes,
+/// an optional `…` (U+2026) ellipsis when `ellipsis` is `true`, and `suffix_len` trailing bytes.
+@derive(Eq, Show, Copy)
+pub struct TextCutSpan {
+    pub prefix_len: u32 = 0u32
+    pub suffix_len: u32 = 0u32
+    pub ellipsis: bool = false
+}
+
+/// Layout-computed single-line truncation for live node `node` (sorted by ascending `node`).
+@derive(Eq, Copy)
+pub struct TextCutAt {
+    pub node: u32 = ui.NO_NODE
+    pub span: ui.engine.TextCutSpan = ui.engine.TextCutSpan {}
+}
+
 /// Phase 2: each node's natural size, the rect layout gave it, and its first baseline below its
 /// top. `line` is a text's one-line width, `probes` how often layout called the text system for each node
 /// (never more than 2), and `track_w` each grid column's width, beside `Decl.tracks`.
@@ -1086,13 +1114,32 @@ pub struct Laid {
     line: Vec<f32>
     probes: Vec<u8>
     track_w: Vec<f32>
+    /// Sparse layout-computed single-line truncations for nodes with `Style.text_cut != .None`, sorted by `node`.
+    cuts: Vec<ui.engine.TextCutAt> = []
     priv cap: Vec<f32>
     priv line_h: Vec<f32>
     priv memo: HostMemo
     priv cell_medium: bool = false
+    /// Pre-seeded UTF-8 bytes of `…` (U+2026) for zero-allocation `TextSystem.line` ellipsis measurement.
+    priv ellipsis_bytes: Vec<u8> = []
+    /// Reusable scratch buffer for zero-allocation joined `prefix + "…" + suffix` measurement.
+    priv cut_scratch: Vec<u8> = []
+    /// Reserved byte capacity of `cut_scratch` (kept >= `max(1024, max_cut_label_bytes + 3)` when `cap > 0`).
+    priv cut_scratch_cap: u64 = 0u64
 }
 
 pub fn Laid.new(cap: u64) -> ui.engine.Laid {
+    let ellipsis_bytes = if cap > 0u64 {
+        let b = Vec.with_capacity<u8>(3u64)
+        b.push(0xE2u8)
+        b.push(0x80u8)
+        b.push(0xA6u8)
+        b
+    } else {
+        Vec.with_capacity<u8>(0u64)
+    }
+    let cut_scratch_cap: u64 = if cap > 0u64 { 1024u64 } else { 0u64 }
+    let cut_scratch = Vec.with_capacity<u8>(cut_scratch_cap)
     ui.engine.Laid {
         memo: HostMemo.new(cap)
         nat: Vec.with_capacity<ui.Size>(cap)
@@ -1103,8 +1150,18 @@ pub fn Laid.new(cap: u64) -> ui.engine.Laid {
         cap: Vec.with_capacity<f32>(cap)
         line_h: Vec.with_capacity<f32>(cap)
         track_w: Vec.with_capacity<f32>(sub_cap(cap, 16u64, cap))
+        cuts: Vec.with_capacity<ui.engine.TextCutAt>(cap)
         cell_medium: false
+        ellipsis_bytes
+        cut_scratch
+        cut_scratch_cap
     }
+}
+
+/// Monotonic count of `HostMemo` single-line `TextCut` cache hits on this `Laid`.
+@budget(max_heap_allocs: 0)
+pub fn Laid.cut_cache_hits(l: ui.engine.Laid) -> u64 {
+    l.memo.cut_hits
 }
 
 /// True when the layout's text system reports cell-based (terminal) metrics at body font size.
@@ -1221,6 +1278,8 @@ pub struct Shown {
     field_slides: Vec<ui.engine.TextSlide> = []
     field_paints: Vec<ui.engine.PaintAt> = []
     field_text: Vec<u8> = []
+    /// Committed single-line text truncations copied from `Laid.cuts` (sorted by ascending `node`).
+    text_cuts: Vec<ui.engine.TextCutAt> = []
     field_preedit_node: u32 = ui.NO_NODE
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
@@ -1284,6 +1343,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
         field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
         field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
+        text_cuts: Vec.with_capacity<ui.engine.TextCutAt>(cap)
         exiting_from: 0u32
         ghost_cap: cap
     }
@@ -1311,6 +1371,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.field_slides.clear()
     s.field_paints.clear()
     s.field_text.clear()
+    s.text_cuts.clear()
     s.fade_texts.clear()
     s.fade_icons.clear()
     s.fade_bytes.clear()

@@ -173,7 +173,8 @@ test "A11yNode derives 64-byte align-8 C ABI, Role.raw covers the wire roles, an
         "_Static_assert(offsetof(A11yNode, pos_in_set) == 48, \"A11yNode.pos_in_set: offset\");",
         "_Static_assert(offsetof(A11yNode, role) == 56, \"A11yNode.role: offset\");",
         "_Static_assert(offsetof(A11yNode, flags) == 57, \"A11yNode.flags: offset\");",
-        "_Static_assert(offsetof(A11yNode, pad) == 60, \"A11yNode.pad: offset\");",
+        "_Static_assert(offsetof(A11yNode, id_len) == 58, \"A11yNode.id_len: offset\");",
+        "_Static_assert(offsetof(A11yNode, id_at) == 60, \"A11yNode.id_at: offset\");",
     ] { assert decl.contains(row) }
 
     assert ui.engine.Role.Group.raw() == 0u8
@@ -1826,4 +1827,182 @@ test "derived a11y labels respect clipping, backdrop occlusion, ownership, guard
     assert b39n.label_len == 31u32
     let sh_id = ui.key("sroot").child("small").child("sh")
     assert ws.a11y.speak(sh_id) == "Go, button"
+}
+
+@derive(Copy)
+priv struct IdentifyApp { alt: bool = false, rev: u64 = 1u64 }
+
+priv fn identify_app_draw(s: IdentifyApp, mut v: ui.View<u64>) {
+    v.col("idroot", ui.Box {}, |mut v| {
+        v.landmark("nav.sidebar", if s.alt { "Workspaces Alt" } else { "Workspaces" })
+        v.button("go", "Go", 1u64)
+        v.identify(if s.alt { "btn.go.v2" } else { "btn.go" })
+        if v.begin_memo("memo_card", s.rev) is .Some(mg) {
+            v.col("card", ui.Box {}, |mut v| {
+                v.landmark("card.landmark", "Card Area")
+                v.text("card_txt", "Hello", ui.StyleId.none())
+                v.identify("card.label")
+            })
+            v.end_memo(move mg)
+        }
+    })
+}
+
+priv fn identify_app_on(mut s: IdentifyApp, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    if msg == 1u64 { s.alt = !s.alt }
+    cmds
+}
+
+priv fn bytes_slice_str(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let out = ""
+    let from = at.to_u64()
+    let end = from + len.to_u64()
+    if end <= bytes.len() {
+        for i in from..end { out.push_char(std.text.Char(bytes[i].to_u32())) }
+    }
+    out
+}
+
+test "View.identify and View.landmark pack into zero-growth 64-byte A11yNode, diff on change, and survive memo replay" {
+    assert std.mem.size_of<ui.engine.A11yNode>() == 64u64
+    let app = IdentifyApp {}
+    let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, identify_app_draw)
+
+    let root = ui.key("idroot")
+    let go = root.child("go")
+    let card = root.child("card")
+    let card_txt = card.child("card_txt")
+
+    assert w.a11y.speak(root) == "Workspaces, group"
+    assert w.a11y.speak(go) == "Go, button"
+    assert w.a11y.speak(card) == "Card Area, group"
+
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(16u64)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(256u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 4u64
+
+    let saw_root = false
+    let saw_go = false
+    let saw_card = false
+    let saw_txt = false
+    for n in nodes {
+        let eid = bytes_slice_str(bytes, n.id_at, n.id_len.to_u32())
+        let lbl = bytes_slice_str(bytes, n.label_at, n.label_len)
+        if n.id == root.bits {
+            assert n.role == Role.Group.raw() && eid == "nav.sidebar" && lbl == "Workspaces"
+            saw_root = true
+        } else if n.id == go.bits {
+            assert n.role == Role.Button.raw() && eid == "btn.go" && lbl == "Go"
+            saw_go = true
+        } else if n.id == card.bits {
+            assert n.role == Role.Group.raw() && eid == "card.landmark" && lbl == "Card Area"
+            saw_card = true
+        } else if n.id == card_txt.bits {
+            assert n.role == Role.Label.raw() && eid == "card.label" && lbl == "Hello"
+            saw_txt = true
+        }
+    }
+    assert saw_root && saw_go && saw_card && saw_txt
+
+    // Toggle alt: root landmark label and go explicit id change; memoized card replays intact!
+    ui.dispatch_with(mut w, mut app, 1u64, identify_app_draw, identify_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, identify_app_draw)
+    let _ = w.a11y.pack_update(mut nodes, mut removed, mut bytes)
+    assert nodes.len() == 2u64 && removed.len() == 0u64
+    for n in nodes {
+        let eid = bytes_slice_str(bytes, n.id_at, n.id_len.to_u32())
+        let lbl = bytes_slice_str(bytes, n.label_at, n.label_len)
+        if n.id == root.bits {
+            assert eid == "nav.sidebar" && lbl == "Workspaces Alt"
+        } else if n.id == go.bits {
+            assert eid == "btn.go.v2" && lbl == "Go"
+        } else {
+            assert false
+        }
+    }
+    // Memoized card & card_txt kept exact explicit ids and landmark label across replay.
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let card_replayed = false
+    let txt_replayed = false
+    for n in nodes {
+        let eid = bytes_slice_str(bytes, n.id_at, n.id_len.to_u32())
+        let lbl = bytes_slice_str(bytes, n.label_at, n.label_len)
+        if n.id == card.bits { assert eid == "card.landmark" && lbl == "Card Area"; card_replayed = true }
+        if n.id == card_txt.bits { assert eid == "card.label" && lbl == "Hello"; txt_replayed = true }
+    }
+    assert card_replayed && txt_replayed
+}
+
+priv fn identify_leaves_draw(_s: u64, mut v: ui.View<u64>) {
+    v.col("lroot", ui.Box {}, |mut v| {
+        v.icon("sync_ico", "arrow.triangle.2.circlepath", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {})
+        v.identify("status.sync")
+        v.canvas("chart", ui.Size { w: 120.0, h: 48.0 }, |mut _c, _t| {})
+        v.landmark("chart.main", "Timeline")
+        v.image("hero", ui.Size { w: 32.0, h: 32.0 }, ui.ImageId { raw: 1u32 })
+        v.identify("hero.img")
+        v.spacer("sep", ui.Sizing.Fixed { pt: 12.0 }, ui.Sizing.Fixed { pt: 12.0 })
+        v.identify("sep.rule")
+        // Unidentified non-interactive leaves stay omitted from the semantic tree.
+        v.icon("plain_ico", "checkmark.circle", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {})
+        v.spacer("plain_sp", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: 8.0 })
+        // Explicitly decorative icon stays suppressed even if identified.
+        v.icon("deco_ico", "star.fill", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {})
+        v.identify("deco.star")
+        v.decorative()
+    })
+}
+
+test "View.identify and View.landmark expose non-interactive Icon, Canvas, Image, and Spacer leaves without leaking icon symbol text" {
+    let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, identify_leaves_draw)
+
+    let root = ui.key("lroot")
+    let sync_ico = root.child("sync_ico")
+    let chart = root.child("chart")
+    let hero = root.child("hero")
+    let sep = root.child("sep")
+    let plain_ico = root.child("plain_ico")
+    let plain_sp = root.child("plain_sp")
+    let deco_ico = root.child("deco_ico")
+
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(16u64)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(256u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    // root + 4 identified/landmarked leaves = 5 nodes; plain & decorative leaves omitted.
+    assert nodes.len() == 5u64
+
+    let saw_ico = false
+    let saw_chart = false
+    let saw_hero = false
+    let saw_sep = false
+    for n in nodes {
+        let eid = bytes_slice_str(bytes, n.id_at, n.id_len.to_u32())
+        let lbl = bytes_slice_str(bytes, n.label_at, n.label_len)
+        assert n.id != plain_ico.bits && n.id != plain_sp.bits && n.id != deco_ico.bits
+        if n.id == sync_ico.bits {
+            assert n.role == Role.Group.raw() && eid == "status.sync" && n.id_len == 11u16
+            assert n.label_len == 0u32 && lbl == ""
+            saw_ico = true
+        } else if n.id == chart.bits {
+            assert n.role == Role.Group.raw() && eid == "chart.main" && n.id_len == 10u16
+            assert lbl == "Timeline"
+            saw_chart = true
+        } else if n.id == hero.bits {
+            assert n.role == Role.Group.raw() && eid == "hero.img" && n.id_len == 8u16
+            assert n.label_len == 0u32 && lbl == ""
+            saw_hero = true
+        } else if n.id == sep.bits {
+            assert n.role == Role.Group.raw() && eid == "sep.rule" && n.id_len == 8u16
+            assert n.label_len == 0u32 && lbl == ""
+            saw_sep = true
+        }
+    }
+    assert saw_ico && saw_chart && saw_hero && saw_sep
 }

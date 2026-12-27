@@ -48,7 +48,7 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
 }
 
 /// C ABI semantic node matching `UiA11yNode` in `ui_host_abi.h`:
-/// 64 bytes, align 8, zero implicit padding. `label_at`/`value_at` index the sibling UTF-8 slice.
+/// 64 bytes, align 8, zero implicit padding. `label_at`/`value_at`/`id_at` index the sibling UTF-8 slice.
 @repr(C, nopad) @derive(Eq, Show, abi.C, Copy)
 pub struct A11yNode {
     id: u64
@@ -65,8 +65,8 @@ pub struct A11yNode {
     set_size: u32
     role: u8
     flags: u8
-    reserved: u16
-    pad: u32
+    id_len: u16
+    id_at: u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -102,6 +102,9 @@ pub struct Sem {
     value_at: u32
     value_len: u32
     value: u64
+    id_at: u32 = 0u32
+    id_len: u16 = 0u16
+    id_hash: u64 = std.hash.FNV_BASIS
     flags: u8
     pos_in_set: u64
     set_size: u64
@@ -110,7 +113,8 @@ pub struct Sem {
 
 @budget(max_heap_allocs: 0)
 priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
-    a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
+    a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value
+        && a.id_hash == b.id_hash && a.id_len == b.id_len && a.flags == b.flags
         && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
 }
 
@@ -891,6 +895,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let flags: u8 = 0u8
         let vat: u32 = 0u32
         let vlen: u32 = 0u32
+        let aid_at: u32 = 0u32
+        let aid_len: u16 = 0u16
+        let albl_at: u32 = 0u32
+        let albl_len: u32 = 0u32
         m = loop (q: u64 = m) {
             if q < decl.marks.len() && decl.marks[q].node.to_u64() == i {
                 let mk = decl.marks[q]
@@ -907,6 +915,14 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 if mk.value_len > 0u32 {
                     vat = mk.value_at
                     vlen = mk.value_len
+                }
+                if mk.a11y_id_len > 0u16 {
+                    aid_at = mk.a11y_id_at
+                    aid_len = mk.a11y_id_len
+                }
+                if mk.a11y_label_len > 0u32 {
+                    albl_at = mk.a11y_label_at
+                    albl_len = mk.a11y_label_len
                 }
                 continue(q + 1)
             } else { break q }
@@ -1007,7 +1023,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) && ((decl.has_routes && is_input_handler) || aid_len > 0u16 || albl_len > 0u32) { .Some(ui.engine.Role.Group) } else { .None }
         }
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
@@ -1026,10 +1042,17 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 a11y_emitted_ancestor_overflow(decl, shown, a.curr.ids, p, origins)
             }
             let raw_llen = if k is ui.engine.Kind.Text || k is ui.engine.Kind.Button { decl.text_len[i] } else { 0u32 }
-            let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
+            let (label_at, label_len) = if field_label is .Some(fl) {
+                fl
+            } else if albl_len > 0u32 {
+                (albl_at, albl_len)
+            } else {
+                (decl.text_at[i], raw_llen)
+            }
             let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
             let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
+            let (istart, icopied) = if aid_len == 0u16 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, aid_at, aid_len.to_u32()) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
             let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
             let id = decl.id[i]
@@ -1045,6 +1068,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 value_at: vstart
                 value_len: vcopied
                 value: if vcopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, vat, vcopied) }
+                id_at: istart
+                id_len: icopied.to_u16()
+                id_hash: if icopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(a.curr.bytes, istart, icopied) }
                 flags
                 pos_in_set: pos
                 set_size: of
@@ -1119,10 +1145,13 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             if !offscreen_row(decl, shown, a.curr, s) { seal(mut a.curr); return vis }
             let (lat, llen) = put_text(mut a.curr, a.was.bytes, s.label_at, s.label_len)
             let (vat, vlen) = put_text(mut a.curr, a.was.bytes, s.value_at, s.value_len)
+            let (iat, ilen) = put_text(mut a.curr, a.was.bytes, s.id_at, s.id_len.to_u32())
             s.label_at = lat
             s.label_len = llen
             s.value_at = vat
             s.value_len = vlen
+            s.id_at = iat
+            s.id_len = ilen.to_u16()
             a.curr.ids.push(voice)
             a.curr.nodes.push(s)
         }
@@ -1201,8 +1230,10 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.field_label is .Some(_) { 16u64 } else { 0u64 })
             | (if mark.draggable { 32u64 } else { 0u64 })
             | (if mark.input_handler { 64u64 } else { 0u64 })
+            | (if mark.a11y_id_len != 0u16 { 128u64 } else { 0u64 })
+            | (if mark.a11y_label_len != 0u32 { 256u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
-        h = (h ^ ((mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        h = (h ^ ((mark.flags.to_u64() << 10u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
         if mark.field_label is .Some((lat, llen)) {
             h = (h ^ llen.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             if llen != 0u32 {
@@ -1211,6 +1242,14 @@ fn mark_signature(decl: Decl) -> u64 {
         }
         if mark.value_len != 0 {
             h = (h ^ text_hash(decl.bytes, mark.value_at, mark.value_len)).wrapping_mul(std.hash.FNV_PRIME)
+        }
+        if mark.a11y_id_len != 0u16 {
+            h = (h ^ mark.a11y_id_len.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ text_hash(decl.bytes, mark.a11y_id_at, mark.a11y_id_len.to_u32())).wrapping_mul(std.hash.FNV_PRIME)
+        }
+        if mark.a11y_label_len != 0u32 {
+            h = (h ^ mark.a11y_label_len.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ text_hash(decl.bytes, mark.a11y_label_at, mark.a11y_label_len)).wrapping_mul(std.hash.FNV_PRIME)
         }
     }
     h
@@ -1263,8 +1302,8 @@ pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32) -> ui.engine.A
         set_size: clamp_u32(s.set_size)
         role: s.role.raw()
         flags: s.flags
-        reserved: 0u16
-        pad: 0u32
+        id_len: s.id_len
+        id_at: s.id_at
     }
 }
 
@@ -1291,8 +1330,9 @@ priv fn pack_slice(src_nodes: Vec<ui.engine.Sem>, src_bytes: Vec<u8>, mut nodes:
         let s = src_nodes[k]
         let (lat, llen) = pack_bytes(mut bytes, src_bytes, s.label_at, s.label_len)
         let (vat, vlen) = pack_bytes(mut bytes, src_bytes, s.value_at, s.value_len)
+        let (iat, ilen) = pack_bytes(mut bytes, src_bytes, s.id_at, s.id_len.to_u32())
         let node = s.to_abi(lat, vat)
-        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, ..node })
+        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, id_len: ilen.to_u16(), id_at: iat, ..node })
     }
 }
 

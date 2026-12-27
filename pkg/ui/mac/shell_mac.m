@@ -976,6 +976,18 @@ static uint32_t first_scalar(NSString *str);
 static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
     MacShell *s = (MacShell *)ctx;
     if (!s || node_id == 0uLL) return;
+    if (action == UI_A11Y_ACT_CANCEL) {
+        HostEvent esc = {
+            .kind = 7u,
+            .mods = 0u,
+            .a = UI_KEY_ESCAPE,
+            .b = 53,
+            .t_ns = shell_now_ns(s),
+        };
+        inbox_push(s, esc);
+        if (!s->headless) post_wakeup_event();
+        return;
+    }
     HostEvent ev = {
         .kind = UI_EV_A11Y_ACTION,
         .mods = action,

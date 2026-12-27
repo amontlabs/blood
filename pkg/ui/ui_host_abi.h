@@ -108,6 +108,8 @@
 #define UI_KEY_PAGE_DOWN  0xF72D
 
 // UI_EV_A11Y_ACTION mods values (pkg/ui/shell_core.blood's A11Y_ACT_*).
+// UiA11yNode.(id_at, id_len) optionally slice the sibling UTF-8 buffer for an explicit
+// accessibility identifier (e.g. macOS AXIdentifier) without growing the 64-byte record.
 #define UI_A11Y_ACT_PRESS 1u
 #define UI_A11Y_ACT_FOCUS 2u
 #define UI_A11Y_ACT_VOICE 3u

@@ -328,6 +328,7 @@ extern void ui_metal_test_reset_icon_atlas_idle(UiMetal *);
 extern bool ui_metal_test_budget_active_for_live(UiMetal *);
 extern void ui_metal_test_set_offscreen_size(UiMetal *, uint32_t pw, uint32_t ph);
 extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero);
+extern uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *);
 extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
@@ -2898,6 +2899,21 @@ static bool ax_parent_chain_acyclic(id el, int max_steps) {
     return cur == nil;
 }
 
+typedef struct {
+    uint32_t actions[8];
+    uint64_t nodes[8];
+    uint32_t count;
+} SmokeAxActionLog;
+
+static void smoke_ax_record_action(void *ctx, uint32_t action, uint64_t node_id) {
+    SmokeAxActionLog *log = (SmokeAxActionLog *)ctx;
+    if (log && log->count < 8u) {
+        log->actions[log->count] = action;
+        log->nodes[log->count] = node_id;
+        log->count++;
+    }
+}
+
 // Removing a row must preserve the identity and order of the other rows, even
 // when its parent disappears for one partial update and then arrives late.
 static bool verify_a11y_row_updates(void) {
@@ -3109,6 +3125,114 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(sax, sw, 3u, NULL, 0u, stb, sizeof(stb) - 1u, 0uLL, false);
         ok = ok && [[sroots[2] accessibilityValue] isEqual:@1];
         ui_mac_a11y_destroy(sax);
+
+        // 9. Explicit AXIdentifier, empty AXGroup pruning, TEXT_FIELD label dedup fix,
+        //    UI_A11Y_ACT_VOICE emission on focus, and AXCancel on Role.Dialog.
+        SmokeAxActionLog log = { 0 };
+        NSView *eview = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 480, 400)];
+        UiMacA11y *eax = ui_mac_a11y_create((__bridge void *)eview, smoke_ax_record_action, &log);
+        if (!eax) return false;
+        // Bytes: [0..6)="Search" [6..16)="btn.launch" [16..27)="nav.sidebar" [27..34)="Sidebar" [34..41)="Confirm" [41..47)="Row 12"
+        static const char etxt[] = "Search" "btn.launch" "nav.sidebar" "Sidebar" "Confirm" "Row 12";
+        const uint8_t *etb = (const uint8_t *)etxt;
+        uint64_t etl = sizeof(etxt) - 1u;
+
+        UiA11yNode enodes[7] = {
+            // [0] Empty unlabeled non-interactive AXGroup wrapper (should be ignored: isAccessibilityElement == NO).
+            { .id = 0x101uLL, .parent = 0uLL, .x = 0, .y = 0, .w = 200, .h = 100, .role = UI_A11Y_ROLE_GROUP },
+            // [1] Child button with explicit AXIdentifier "btn.launch" inside empty group.
+            { .id = 0x102uLL, .parent = 0x101uLL, .x = 10, .y = 10, .w = 80, .h = 30,
+              .label_at = 34u, .label_len = 7u, .role = UI_A11Y_ROLE_BUTTON, .id_len = 10u, .id_at = 6u },
+            // [2] Landmark AXGroup with explicit id "nav.sidebar" and label "Sidebar" (exposed: YES).
+            { .id = 0x103uLL, .parent = 0uLL, .x = 220, .y = 0, .w = 100, .h = 200,
+              .label_at = 27u, .label_len = 7u, .role = UI_A11Y_ROLE_GROUP, .id_len = 11u, .id_at = 16u },
+            // [3] TEXT_FIELD where typed valueText equals labelText ("Search" == "Search"): label MUST NOT be suppressed!
+            { .id = 0x104uLL, .parent = 0x101uLL, .x = 10, .y = 50, .w = 140, .h = 28,
+              .label_at = 0u, .label_len = 6u, .value_at = 0u, .value_len = 6u, .role = UI_A11Y_ROLE_TEXT_FIELD },
+            // [4] Enabled Role.Dialog supporting AXCancel.
+            { .id = 0x105uLL, .parent = 0uLL, .x = 0, .y = 220, .w = 160, .h = 100,
+              .label_at = 34u, .label_len = 7u, .role = UI_A11Y_ROLE_DIALOG },
+            // [5] Disabled Role.Dialog refusing AXCancel.
+            { .id = 0x106uLL, .parent = 0uLL, .x = 200, .y = 220, .w = 160, .h = 100,
+              .label_at = 34u, .label_len = 7u, .role = UI_A11Y_ROLE_DIALOG, .flags = UI_A11Y_FLAG_DISABLED },
+            // [6] Virtualized ListItem row targeted by VoiceOver.
+            { .id = 0x107uLL, .parent = 0uLL, .x = 0, .y = 350, .w = 180, .h = 24,
+              .label_at = 41u, .label_len = 6u, .pos_in_set = 12u, .set_size = 500u, .role = UI_A11Y_ROLE_LIST_ITEM },
+        };
+        ok = ok && ui_mac_a11y_update(eax, enodes, 7u, NULL, 0u, etb, etl, 0uLL, false);
+        NSArray<NSAccessibilityElement *> *eroots = (__bridge NSArray *)ui_mac_a11y_root_children(eax);
+        ok = ok && eroots.count == 5;
+        NSAccessibilityElement *empty_grp = eroots[0];
+        NSAccessibilityElement *id_btn = [empty_grp accessibilityChildren][0];
+        NSAccessibilityElement *tf_dup = [empty_grp accessibilityChildren][1];
+        NSAccessibilityElement *landmark_grp = eroots[1];
+        NSAccessibilityElement *dlg_ok = eroots[2];
+        NSAccessibilityElement *dlg_dis = eroots[3];
+        NSAccessibilityElement *row_item = eroots[4];
+
+        // Explicit identifier + fallback to hex when unset.
+        ok = ok && [[id_btn accessibilityIdentifier] isEqualToString:@"btn.launch"]
+            && [[landmark_grp accessibilityIdentifier] isEqualToString:@"nav.sidebar"]
+            && [[landmark_grp accessibilityLabel] isEqualToString:@"Sidebar"]
+            && [[tf_dup accessibilityIdentifier] isEqualToString:@"0000000000000104"];
+
+        // Empty AXGroup pruned (isAccessibilityElement == NO), hit-test skips empty group but hits its child button.
+        ok = ok && ![empty_grp isAccessibilityElement]
+            && [landmark_grp isAccessibilityElement]
+            && [id_btn isAccessibilityElement]
+            && ui_mac_a11y_hit_test(eax, 20.0f, 20.0f) == (__bridge void *)id_btn
+            && ui_mac_a11y_hit_test(eax, 195.0f, 95.0f) == NULL;
+
+        // Focused empty AXGroup becomes exposed while focused and posts AXLayoutChanged
+        // on both NO->YES and YES->NO transitions; focus moves between already-exposed
+        // elements do NOT post spurious AXLayoutChanged notifications.
+#ifdef UI_METAL_TEST
+        uint64_t ln0 = ui_mac_a11y_test_layout_notifications(eax);
+#endif
+        ok = ok && ui_mac_a11y_update(eax, NULL, 0u, NULL, 0u, NULL, 0u, 0x101uLL, true)
+            && [empty_grp isAccessibilityElement];
+#ifdef UI_METAL_TEST
+        uint64_t ln1 = ui_mac_a11y_test_layout_notifications(eax);
+        ok = ok && (ln1 == ln0 + 1uLL);
+#endif
+        ok = ok && ui_mac_a11y_update(eax, NULL, 0u, NULL, 0u, NULL, 0u, 0uLL, true)
+            && ![empty_grp isAccessibilityElement];
+#ifdef UI_METAL_TEST
+        uint64_t ln2 = ui_mac_a11y_test_layout_notifications(eax);
+        ok = ok && (ln2 == ln1 + 1uLL);
+        ok = ok && ui_mac_a11y_update(eax, NULL, 0u, NULL, 0u, NULL, 0u, 0x102uLL, true)
+            && ui_mac_a11y_update(eax, NULL, 0u, NULL, 0u, NULL, 0u, 0x103uLL, true)
+            && ui_mac_a11y_update(eax, NULL, 0u, NULL, 0u, NULL, 0u, 0uLL, true)
+            && ui_mac_a11y_test_layout_notifications(eax) == ln2;
+#endif
+
+        // TEXT_FIELD label is NOT suppressed when valueText equals labelText.
+        ok = ok && [[tf_dup accessibilityLabel] isEqualToString:@"Search"]
+            && [[tf_dup accessibilityValue] isEqualToString:@"Search"];
+
+        // setAccessibilityFocused:YES emits UI_A11Y_ACT_VOICE (3u) + UI_A11Y_ACT_FOCUS (2u).
+        [row_item setAccessibilityFocused:YES];
+        ok = ok && log.count == 2u
+            && log.actions[0] == UI_A11Y_ACT_VOICE && log.nodes[0] == 0x107uLL
+            && log.actions[1] == UI_A11Y_ACT_FOCUS && log.nodes[1] == 0x107uLL;
+
+        // accessibilityPerformCancel: allowed & succeeds ONLY on enabled Role.Dialog.
+        ok = ok && [dlg_ok isAccessibilitySelectorAllowed:@selector(accessibilityPerformCancel)]
+            && ![dlg_dis isAccessibilitySelectorAllowed:@selector(accessibilityPerformCancel)]
+            && ![id_btn isAccessibilitySelectorAllowed:@selector(accessibilityPerformCancel)]
+            && ![id_btn accessibilityPerformCancel]
+            && ![dlg_dis accessibilityPerformCancel]
+            && [dlg_ok accessibilityPerformCancel]
+            && log.count == 3u
+            && log.actions[2] == UI_A11Y_ACT_CANCEL && log.nodes[2] == 0x105uLL;
+
+        // Clearing explicit id reverts accessibilityIdentifier to lowercase 16-hex fallback.
+        enodes[1].id_len = 0u;
+        enodes[1].id_at = 0u;
+        ok = ok && ui_mac_a11y_update(eax, &enodes[1], 1u, NULL, 0u, etb, etl, 0uLL, false)
+            && [[id_btn accessibilityIdentifier] isEqualToString:@"0000000000000102"];
+
+        ui_mac_a11y_destroy(eax);
         return ok && verify_a11y_row_updates();
     }
 }

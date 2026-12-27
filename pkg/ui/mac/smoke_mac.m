@@ -328,6 +328,7 @@ extern void ui_metal_test_reset_icon_atlas_idle(UiMetal *);
 extern bool ui_metal_test_budget_active_for_live(UiMetal *);
 extern void ui_metal_test_set_offscreen_size(UiMetal *, uint32_t pw, uint32_t ph);
 extern bool ui_metal_test_atlas_state(UiMetal *, uint32_t *out_usage, uint32_t *out_storage, bool *out_needs_clear, uint64_t *out_nonzero);
+extern uint64_t ui_metal_test_atlas_clear_passes(UiMetal *);
 extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
@@ -1820,14 +1821,16 @@ static bool verify_glyph_atlas_clear(void) {
     tr.size_milli = 13u * 16u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
+    // First text frame with no rasterized glyphs still clears the newly created private atlas
+    // (fresh MTLStorageModePrivate textures on Apple Silicon AGX read 0xFF until cleared).
     tr.byte_len = 1u;
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false, 0) > 0;
     const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
     ok = ok && ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz) &&
          (usage & want_usage) == want_usage &&
          storage == (uint32_t)MTLStorageModePrivate &&
-         !needs_clear && nz == 0uLL;
+         !needs_clear && nz == 0uLL &&
+         ui_metal_test_atlas_clear_passes(m) == 1uLL;
 
     // Populate atlas texels, then trigger an atlas reset via backing-scale change.
     tr.byte_len = 5u;
@@ -1836,7 +1839,8 @@ static bool verify_glyph_atlas_clear(void) {
 
     ui_metal_resize(m, 64, 32, 2.0f);
     ok = ok && ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0;
-    ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz == 0uLL;
+    ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz == 0uLL &&
+         ui_metal_test_atlas_clear_passes(m) == 2uLL;
 
     // Re-populating after reset works without drops.
     tr.byte_len = 2u;
@@ -4206,7 +4210,7 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     UiMetal *m = ui_metal_create((__bridge void *)base, 32, 32, 1.0f, false);
     if (!m) return false;
     ov.nilContentsCount = 0u;
-    ok = ok && ui_metal_test_overlay_state(m) == 0u;
+    ok = ok && base.maximumDrawableCount == 2u && ui_metal_test_overlay_state(m) == 0u;
 
     ui_metal_set_overlay_layer(m, (__bridge void *)ov);
     ok = ok && ov.nilContentsCount == 0u

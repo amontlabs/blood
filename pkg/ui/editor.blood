@@ -102,7 +102,7 @@ priv fn declare_editor_in<Msg>(mut v: View<Msg>, key: str, label: str, w: Sizing
     let .Some(pane) = s.session(owner) else { return }
     let selection = ui.FieldSelection { anchor: pane.selection.anchor, caret: pane.selection.caret }
     declare_field_styled(mut v, key, label, w, h, font, style_slot, s.doc.text(), selection, s.doc.rev(),
-        .MultiLine, !right.enabled || pane.rev != s.doc.rev())
+        .MultiLine, !right.enabled || pane.rev != s.doc.rev(), false, false)
     if !right.enabled { v.describe(ui.DISABLED, "") }
     let link = ui.engine.EditorTarget { field: v.last_id(), document: s.owner, target: right.target }
     v.fields[v.fields.len() - 1].editor = .Some(link)

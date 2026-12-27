@@ -101,9 +101,35 @@ _Static_assert(offsetof(ImeCursor, sel_end) == 20, "ImeCursor.sel_end: offset");
 _Static_assert(offsetof(ImeCursor, active) == 24, "ImeCursor.active: offset");
 _Static_assert(offsetof(ImeCursor, pad) == 28, "ImeCursor.pad: offset");
 
+typedef struct TextContext {
+    uint64_t id;
+    uint64_t rev;
+    float x;
+    float y;
+    float h;
+    float size_pt;
+    uint32_t sel_start;
+    uint32_t sel_end;
+    uint32_t face;
+    uint32_t flags;
+} TextContext;
+_Static_assert(sizeof(TextContext) == 48, "TextContext: size");
+_Static_assert(_Alignof(TextContext) == 8, "TextContext: align");
+_Static_assert(offsetof(TextContext, id) == 0, "TextContext.id: offset");
+_Static_assert(offsetof(TextContext, rev) == 8, "TextContext.rev: offset");
+_Static_assert(offsetof(TextContext, x) == 16, "TextContext.x: offset");
+_Static_assert(offsetof(TextContext, y) == 20, "TextContext.y: offset");
+_Static_assert(offsetof(TextContext, h) == 24, "TextContext.h: offset");
+_Static_assert(offsetof(TextContext, size_pt) == 28, "TextContext.size_pt: offset");
+_Static_assert(offsetof(TextContext, sel_start) == 32, "TextContext.sel_start: offset");
+_Static_assert(offsetof(TextContext, sel_end) == 36, "TextContext.sel_end: offset");
+_Static_assert(offsetof(TextContext, face) == 40, "TextContext.face: offset");
+_Static_assert(offsetof(TextContext, flags) == 44, "TextContext.flags: offset");
+
 typedef DisplayMetrics UiDisplayMetrics;
 typedef A11yNode UiA11yNode;
 typedef ImeCursor UiImeCursor;
+typedef TextContext UiTextContext;
 
 // Synchronous modal/live-resize callback invoked on the UI thread while blood_ui_poll_live
 // is inside an OS modal tracking loop, or when draining EV_RESIZE on a custom headless shell.
@@ -165,6 +191,7 @@ extern uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out_pt
 extern uint64_t blood_ui_a11y_update(uint64_t host, const A11yNode *nodes_ptr, uint64_t nodes_len, const uint64_t *removed_ptr, uint64_t removed_len, const uint8_t *text_bytes_ptr, uint64_t text_bytes_len, uint64_t focus_id, uint64_t focus_changed);
 extern uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, uint64_t polite);
 extern uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *cursor_ptr, uint64_t cursor_len);
+extern uint64_t blood_ui_set_text_context(uint64_t host, const TextContext *ctx_ptr, uint64_t ctx_len, const uint8_t *text_ptr, uint64_t text_len);
 extern uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind);

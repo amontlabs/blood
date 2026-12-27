@@ -145,6 +145,28 @@ pub fn TextField.ime_cursor(f: TextField, viewport: ui.Rect) -> ui.ImeCursor {
         sel_start: lo, sel_end: hi, active: 1, pad: 0 }
 }
 
+/// Builds a host `TextContext` snapshot for standalone `TextField` callers.
+pub fn TextField.text_context(f: TextField, id: ui.Id, viewport: ui.Rect) -> ui.TextContext {
+    let s = f.selection
+    let lo = if s.start() > 4294967295u64 { 4294967295u32 } else { s.start().to_u32() }
+    let hi = if s.end() > 4294967295u64 { 4294967295u32 } else { s.end().to_u32() }
+    let flags: u32 = (if !f.read_only { ui.TEXT_CTX_EDITABLE } else { 0u32 })
+        | (if f.can_undo() { ui.TEXT_CTX_CAN_UNDO } else { 0u32 })
+        | (if f.can_redo() { ui.TEXT_CTX_CAN_REDO } else { 0u32 })
+    ui.TextContext {
+        id: id.bits
+        rev: f.rev
+        x: viewport.x - f.line.scroll
+        y: viewport.y
+        h: viewport.h
+        size_pt: f.line.font.size
+        sel_start: lo
+        sel_end: hi
+        face: f.line.font.face.to_u32()
+        flags
+    }
+}
+
 @derive(Copy)
 pub enum FieldFocus { Inactive, Visible, BlinkingOff }
 

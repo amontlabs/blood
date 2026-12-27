@@ -2356,6 +2356,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     return 0u;
 #endif
 }
+uint64_t blood_ui_set_text_context(uint64_t host, const UiTextContext *ctx, uint64_t ctx_len, const uint8_t *text, uint64_t text_len) {
+    (void)host; (void)ctx; (void)ctx_len; (void)text; (void)text_len;
+    return 0uLL;
+}
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 #if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
@@ -2688,6 +2692,11 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
 }
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     (void)host; (void)cursor; (void)count;
+    errno = ENOSYS;
+    return 0u;
+}
+uint64_t blood_ui_set_text_context(uint64_t host, const UiTextContext *ctx, uint64_t ctx_len, const uint8_t *text, uint64_t text_len) {
+    (void)host; (void)ctx; (void)ctx_len; (void)text; (void)text_len;
     errno = ENOSYS;
     return 0u;
 }

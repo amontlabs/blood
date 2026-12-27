@@ -465,6 +465,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     let _ = flush_with_flags(mut st.sh, st.decl.bytes.view_of(), kind, active, animating, 0u64)
     if st.sh.core.gpu.error is .None { st.routing.publish(mut st.latch) }
     st.eph.cancel_ime = false
+    st.eph.text_context_resync = false
     1u64
 }
 
@@ -1161,6 +1162,20 @@ pub fn Window.set_ime_cursor(mut sh: ui.Window, cursor: ui.ImeCursor) -> bool ne
     ui.WindowHost.set_ime_cursor(sh.core.host_handle(), one) == 1u64
 }
 
+/// Updates the window's committed focused-field text context snapshot and UTF-8 bytes (`CAP_IME`).
+/// Passes an empty `ctx` slice when `ctx.id == 0` to clear host text context.
+@budget(max_heap_allocs: 0)
+pub fn Window.set_text_context(mut sh: ui.Window, ctx: ui.TextContext, text: [u8]) -> bool needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_IME) { return false }
+    let one: [ui.TextContext; 1] = [ctx]
+    if ctx.id == 0u64 {
+        let empty_ctx: [ui.TextContext] = one[0u64..0u64]
+        let empty_text: [u8] = text[0u64..0u64]
+        return ui.WindowHost.set_text_context(sh.core.host_handle(), empty_ctx, empty_text) == 1u64
+    }
+    ui.WindowHost.set_text_context(sh.core.host_handle(), one, text) == 1u64
+}
+
 /// Copies the window's active UTF-8 IME preedit text into `out` (`CAP_IME`); returns bytes written.
 @budget(max_heap_allocs: 0)
 pub fn Window.ime_preedit(sh: ui.Window, mut out: [u8]) -> u64 needs { ui.WindowHost } {
@@ -1292,6 +1307,10 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
     if sh.core.ime_dirty && sh.set_ime_cursor(sh.core.ime_cursor) {
         sh.core.ime_dirty = false
+    }
+    if sh.core.text_context_dirty && sh.set_text_context(sh.core.text_context, sh.core.text_context_bytes.view_of()) {
+        sh.core.last_synced_text_ctx_id = sh.core.text_context.id
+        sh.core.text_context_dirty = false
     }
 }
 

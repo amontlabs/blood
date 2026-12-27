@@ -1415,6 +1415,20 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     return 0uLL;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_set_text_context(
+    uint64_t host,
+    const TextContext *ctx_ptr,
+    uint64_t ctx_len,
+    const uint8_t *text_ptr,
+    uint64_t text_len) {
+    (void)host;
+    (void)ctx_ptr;
+    (void)ctx_len;
+    (void)text_ptr;
+    (void)text_len;
+    return 0uLL;
+}
+
 // --- Input translation ---
 
 static bool blood_android_find_pointer(

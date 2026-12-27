@@ -527,6 +527,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     collect_surfaces(decl, mut shown)
     resolve_tris(decl, mut shown)
     shown.cancel_ime = eph.cancel_ime
+    shown.text_context_resync = eph.text_context_resync
     // Sweep retires completed tracks after presentation. Observe each
     // completion now: another animation can keep the window busy indefinitely.
     shown.scrolling = eph.scroll_busy(t_ns)

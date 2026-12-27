@@ -48,6 +48,8 @@
 #define BENCH_MAX 512
 #define MAX_HOTKEYS 32
 #define UI_OVERLAY_INLINE_CAP 32u
+#define UI_TEXT_CTX_MAX_BYTES 1048576u
+#define UI_TEXT_CTX_KEEP_CAP  4096u
 // Max lead accepted from CADisplayLink.targetTimestamp ahead of mach_absolute_time (covers 24-120 Hz
 // displays with triple buffering while rejecting stale or bogus post-sleep/mock timestamps).
 #define UI_DISPLAY_LINK_MAX_LEAD_NS 100000000uLL
@@ -186,10 +188,18 @@ typedef struct MacShell {
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
     UiImeCursor        ime_cursor;
+    UiTextContext      text_ctx;
+    bool               text_ctx_valid;
+    uint8_t           *text_ctx_buf;
+    uint32_t           text_ctx_len;
+    uint32_t           text_ctx_cap;
     char               ime_preedit[UI_IME_BUF_CAP];
     uint32_t           ime_preedit_len;
     uint32_t           ime_preedit_sel_start;
     uint32_t           ime_preedit_sel_end;
+    bool               ime_saved_sel_valid;
+    uint32_t           ime_saved_sel_start;
+    uint32_t           ime_saved_sel_end;
     UiImeCommitQueue   ime_commits;
     bool               ime_handled_key;
     bool               ime_in_key;
@@ -495,15 +505,69 @@ static bool inbox_tail_is_preedit_clear_locked(const MacShell *s) {
     return s->inbox[last].kind == UI_EV_PREEDIT && s->inbox[last].mods == 0u;
 }
 
-static void inbox_drop_stale_preedit_locked(MacShell *s) {
-    // Only `mods > 0` events read the single `s->ime_preedit` snapshot buffer; `mods == 0`
-    // events are self-contained clears marking cancellation boundaries and must stay intact.
+// Drops every stale non-zero UI_EV_PREEDIT (mods != 0) from s->inbox[head..tail); `mods == 0`
+// clear boundaries stay intact. When a dropped preedit was guarded (UI_PREEDIT_GUARDED) and
+// immediately preceded by a UI_EV_SELECT (even if unrelated events such as EV_MOVE arrived after
+// it), extracts and removes that paired UI_EV_SELECT as well, returning true and storing it in
+// *saved_select_out.
+static bool inbox_drop_stale_preedit_locked(MacShell *s, HostEvent *saved_select_out) {
+    bool has_saved = false;
+    HostEvent saved = { 0 };
     uint32_t dst = s->inbox_head;
     for (uint32_t src = s->inbox_head; src != s->inbox_tail; src = (src + 1u) % INBOX_CAP) {
-        if (s->inbox[src].kind != UI_EV_PREEDIT || s->inbox[src].mods == 0u) {
-            if (dst != src) s->inbox[dst] = s->inbox[src];
-            dst = (dst + 1u) % INBOX_CAP;
+        HostEvent ev = s->inbox[src];
+        if (ev.kind == UI_EV_PREEDIT && ev.mods != 0u) {
+            if ((ev.mods & UI_PREEDIT_GUARDED) != 0u && dst != s->inbox_head) {
+                uint32_t prev = (dst + INBOX_CAP - 1u) % INBOX_CAP;
+                if (s->inbox[prev].kind == UI_EV_SELECT) {
+                    saved = s->inbox[prev];
+                    has_saved = true;
+                    dst = prev;
+                }
+            }
+            continue;
         }
+        if (dst != src) s->inbox[dst] = ev;
+        dst = (dst + 1u) % INBOX_CAP;
+    }
+    s->inbox_tail = dst;
+    if (has_saved && saved_select_out) *saved_select_out = saved;
+    return has_saved;
+}
+
+// Purges every queued UI_EV_SELECT and its paired guarded UI_EV_PREEDIT / UI_EV_COMMIT events
+// (removing matching entries from s->ime_commits to keep the commit FIFO 1:1, offsetting past any
+// already-polled commits still awaiting blood_ui_ime_commit) when focus switches field id or clears.
+static void inbox_drop_queued_selects_locked(MacShell *s) {
+    uint32_t queued_commits = 0u;
+    for (uint32_t src = s->inbox_head; src != s->inbox_tail; src = (src + 1u) % INBOX_CAP) {
+        if (s->inbox[src].kind == UI_EV_COMMIT && s->inbox[src].a > 0) {
+            queued_commits++;
+        }
+    }
+    uint32_t commit_idx = (s->ime_commits.count > queued_commits)
+        ? (s->ime_commits.count - queued_commits)
+        : 0u;
+    uint32_t dst = s->inbox_head;
+    for (uint32_t src = s->inbox_head; src != s->inbox_tail; src = (src + 1u) % INBOX_CAP) {
+        HostEvent ev = s->inbox[src];
+        if (ev.kind == UI_EV_SELECT) {
+            continue;
+        }
+        if (ev.kind == UI_EV_PREEDIT && (ev.mods & UI_PREEDIT_GUARDED) != 0u) {
+            continue;
+        }
+        if (ev.kind == UI_EV_COMMIT && (ev.mods & UI_COMMIT_GUARDED) != 0u) {
+            if (ev.a > 0) {
+                ui_ime_commit_queue_drop_at(&s->ime_commits, commit_idx);
+            }
+            continue;
+        }
+        if (ev.kind == UI_EV_COMMIT && ev.a > 0) {
+            commit_idx++;
+        }
+        if (dst != src) s->inbox[dst] = ev;
+        dst = (dst + 1u) % INBOX_CAP;
     }
     s->inbox_tail = dst;
 }
@@ -535,26 +599,93 @@ static void inbox_drop_non_quit_locked(MacShell *s) {
     (void)inbox_flush_quit_locked(s);
 }
 
+static uint32_t inbox_atomic_group_len_locked(const MacShell *s, uint32_t head) {
+    if (head == s->inbox_tail) return 0u;
+    HostEvent e0 = s->inbox[head];
+    if (e0.kind == UI_EV_PREEDIT && e0.mods == 0u) {
+        uint32_t nxt = (head + 1u) % INBOX_CAP;
+        if (nxt != s->inbox_tail) {
+            HostEvent e1 = s->inbox[nxt];
+            if (e1.kind == UI_EV_COMMIT && (e1.mods & UI_COMMIT_COMPOSED) != 0u) {
+                uint32_t n = 2u;
+                uint32_t cur = (nxt + 1u) % INBOX_CAP;
+                while (cur != s->inbox_tail && s->inbox[cur].kind == UI_EV_COMMIT &&
+                       (s->inbox[cur].mods & UI_COMMIT_GUARDED) != 0u) {
+                    n++;
+                    cur = (cur + 1u) % INBOX_CAP;
+                }
+                return n;
+            }
+            if (e1.kind == UI_EV_SELECT) {
+                uint32_t n = 2u;
+                uint32_t cur = (nxt + 1u) % INBOX_CAP;
+                if (cur != s->inbox_tail && s->inbox[cur].kind == UI_EV_PREEDIT &&
+                    (s->inbox[cur].mods & UI_PREEDIT_GUARDED) != 0u) {
+                    return n + 1u;
+                }
+                while (cur != s->inbox_tail && s->inbox[cur].kind == UI_EV_COMMIT &&
+                       (s->inbox[cur].mods & UI_COMMIT_GUARDED) != 0u) {
+                    n++;
+                    cur = (cur + 1u) % INBOX_CAP;
+                }
+                return n;
+            }
+        }
+        return 1u;
+    }
+    if (e0.kind == UI_EV_SELECT) {
+        uint32_t n = 1u;
+        uint32_t cur = (head + 1u) % INBOX_CAP;
+        if (cur != s->inbox_tail && s->inbox[cur].kind == UI_EV_PREEDIT &&
+            (s->inbox[cur].mods & UI_PREEDIT_GUARDED) != 0u) {
+            return 2u;
+        }
+        while (cur != s->inbox_tail && s->inbox[cur].kind == UI_EV_COMMIT &&
+               (s->inbox[cur].mods & UI_COMMIT_GUARDED) != 0u) {
+            n++;
+            cur = (cur + 1u) % INBOX_CAP;
+        }
+        return n;
+    }
+    return 1u;
+}
+
 static uint32_t inbox_pop_paired_locked(MacShell *s, uint64_t written, uint64_t ev_cap, uint32_t slot_budget, bool allow_resize, HostEvent *out) {
     if (slot_budget == 0u || s->inbox_head == s->inbox_tail) return 0u;
     uint32_t head = s->inbox_head;
     if (written >= ev_cap && !(allow_resize && s->inbox[head].kind == 2u)) return 0u;
     uint32_t next = (head + 1u) % INBOX_CAP;
     uint32_t consumed = 1u;
-    if (s->inbox[head].kind == UI_EV_PREEDIT &&
-        s->inbox[head].mods == 0u &&
-        next != s->inbox_tail &&
-        s->inbox[next].kind == UI_EV_COMMIT &&
-        (s->inbox[next].mods & UI_COMMIT_COMPOSED) != 0u) {
-        if (slot_budget < 2u) {
-            // Leave the paired clear + composed commit intact when only one slot remains in the poll budget.
-            return 0u;
-        } else if (ev_cap == 1u) {
+    uint32_t group = inbox_atomic_group_len_locked(s, head);
+    if (group > 1u) {
+        if (group == 2u &&
+            s->inbox[head].kind == UI_EV_PREEDIT && s->inbox[head].mods == 0u &&
+            next != s->inbox_tail &&
+            s->inbox[next].kind == UI_EV_COMMIT &&
+            (s->inbox[next].mods & UI_COMMIT_COMPOSED) != 0u &&
+            ev_cap == 1u) {
+            if (slot_budget < 2u) return 0u;
             // A 1-event poll buffer cannot return both; COMMIT_COMPOSED clears preedit atomically.
             head = next;
             next = (head + 1u) % INBOX_CAP;
             consumed = 2u;
-        } else if (written > 0u && written + 1u == ev_cap) {
+        } else if (group == 3u && written == 0u && ev_cap == 2u &&
+                   s->inbox[head].kind == UI_EV_PREEDIT && s->inbox[head].mods == 0u &&
+                   next != s->inbox_tail && s->inbox[next].kind == UI_EV_SELECT) {
+            uint32_t third = (next + 1u) % INBOX_CAP;
+            if (third != s->inbox_tail && s->inbox[third].kind == UI_EV_COMMIT &&
+                (s->inbox[third].mods & UI_COMMIT_COMPOSED) != 0u) {
+                if (slot_budget < 3u) return 0u;
+                // A 2-event poll buffer drops PREEDIT(0) so [SELECT, COMMIT(COMPOSED)] stays paired.
+                head = next;
+                next = (head + 1u) % INBOX_CAP;
+                consumed = 2u;
+            }
+        } else if (slot_budget < group) {
+            // Leave the atomic IME/select group intact when fewer than `group` slots remain in budget.
+            return 0u;
+        } else if (written > 0u && (uint64_t)group <= ev_cap && written + (uint64_t)group > ev_cap) {
+            // Do not split an atomic group across poll boundaries when it fits in a fresh poll.
             return 0u;
         }
     }
@@ -1102,25 +1233,507 @@ static uint32_t utf16_offset_to_utf8(const uint8_t *bytes, uint32_t len, NSUInte
     return i;
 }
 
-typedef struct ImePreeditSnap {
-    UiImeCursor cursor;
-    uint8_t     bytes[UI_IME_BUF_CAP];
-    uint32_t    len;
-    uint32_t    sel_start;
-    uint32_t    sel_end;
-} ImePreeditSnap;
+static uint32_t utf16_offset_to_utf8_ceil(const uint8_t *bytes, uint32_t len, NSUInteger u16_off) {
+    if (!bytes || len == 0u || u16_off == 0u) return 0u;
+    NSUInteger u16 = 0u, step_u16 = 0u;
+    uint32_t i = 0u;
+    while (i < len && u16 < u16_off) {
+        uint32_t step_b = utf8_scalar_step(bytes, len, i, &step_u16);
+        if (step_b == 0u) break;
+        i += step_b;
+        u16 += step_u16;
+    }
+    return i;
+}
 
-static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
+static uint32_t utf8_snap_scalar_down(const uint8_t *bytes, uint32_t len, uint32_t off) {
+    if (!bytes || len == 0u || off == 0u) return 0u;
+    if (off >= len) return len;
+    while (off > 0u && (bytes[off] & 0xC0u) == 0x80u) off--;
+    return off;
+}
+
+static uint32_t utf8_snap_scalar_up(const uint8_t *bytes, uint32_t len, uint32_t off) {
+    if (!bytes || len == 0u || off == 0u) return 0u;
+    if (off >= len) return len;
+    while (off < len && (bytes[off] & 0xC0u) == 0x80u) off++;
+    return off;
+}
+
+// UAX #29 helpers aligning host grapheme expansion with Blood's std.text.next_grapheme_bytes
+// where CoreFoundation splits clusters (Thai sara am U+0E33, Lao am U+0EB3, ZWNJ U+200C,
+// UAX #29 Prepend signs, and SpacingMark/Extend combining marks).
+static bool uax29_scalar_is_control(uint32_t cp) {
+    if (cp < 0x20u || (cp >= 0x7Fu && cp <= 0x9Fu)) return true;
+    return cp == 0x00ADu || cp == 0x061Cu || cp == 0x180Eu || cp == 0x200Bu
+        || cp == 0x200Eu || cp == 0x200Fu || cp == 0x2028u || cp == 0x2029u
+        || (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2060u && cp <= 0x206Fu)
+        || cp == 0xFEFFu || (cp >= 0xFFF9u && cp <= 0xFFFBu);
+}
+
+static bool uax29_scalar_is_prepend(uint32_t cp) {
+    return (cp >= 0x0600u && cp <= 0x0605u) || cp == 0x06DDu || cp == 0x070Fu
+        || cp == 0x0890u || cp == 0x0891u || cp == 0x08E2u || cp == 0x0D4Eu
+        || cp == 0x110BDu || cp == 0x110CDu || cp == 0x111C2u || cp == 0x111C3u
+        || cp == 0x1193Fu || cp == 0x11941u || cp == 0x11A3Au
+        || (cp >= 0x11A84u && cp <= 0x11A89u) || cp == 0x11D46u || cp == 0x11F02u;
+}
+
+static bool uax29_nonbase_excluded_spacing_mark(uint32_t cp) {
+    return cp == 0x102Bu || cp == 0x102Cu || cp == 0x1038u
+        || (cp >= 0x1062u && cp <= 0x1064u) || (cp >= 0x1067u && cp <= 0x106Du)
+        || cp == 0x1083u || (cp >= 0x1087u && cp <= 0x108Cu) || cp == 0x108Fu
+        || (cp >= 0x109Au && cp <= 0x109Cu) || (cp >= 0x19B0u && cp <= 0x19C0u)
+        || cp == 0x19C8u || cp == 0x19C9u || cp == 0x1A61u
+        || cp == 0x1A63u || cp == 0x1A64u || cp == 0xAA7Bu || cp == 0xAA7Du
+        || cp == 0x11720u || cp == 0x11721u;
+}
+
+static bool uax29_scalar_joins_prev(uint32_t cp) {
+    if (cp < 0x80u) return false;
+    if (cp == 0x0E33u || cp == 0x0EB3u || cp == 0x200Cu || cp == 0x200Du) return true;
+    if (cp == 0xFF9Eu || cp == 0xFF9Fu
+        || (cp >= 0x1F3FBu && cp <= 0x1F3FFu)
+        || (cp >= 0xE0020u && cp <= 0xE007Fu)
+        || (cp >= 0xE0100u && cp <= 0xE01EFu)) {
+        return true;
+    }
+    if (uax29_nonbase_excluded_spacing_mark(cp)) return false;
+    CFCharacterSetRef nonbase = CFCharacterSetGetPredefined(kCFCharacterSetNonBase);
+    return nonbase != NULL && CFCharacterSetIsLongCharacterMember(nonbase, (UTF32Char)cp);
+}
+
+static bool utf8_prev_scalar_at(const uint8_t *buf, uint32_t pos, uint32_t *start_out, uint32_t *cp_out) {
+    if (!buf || pos == 0u) return false;
+    uint32_t prev = pos - 1u;
+    while (prev > 0u && (buf[prev] & 0xC0u) == 0x80u) prev--;
+    NSUInteger u16_step = 0u;
+    uint32_t sb = utf8_scalar_step(buf, pos, prev, &u16_step);
+    if (sb == 0u || prev + sb != pos) return false;
+    *start_out = prev;
+    *cp_out = ui_utf8_first_scalar(buf + prev, sb);
+    return true;
+}
+
+// Finds the extended grapheme cluster [lo_out, hi_out) containing UTF-8 scalar boundary `pos`.
+// Uses an O(1) ASCII fast path, CoreFoundation's composed-character sequence on a bounded
+// non-ASCII window, and UAX #29 Extend/SpacingMark/Prepend/ZWJ alignment matching Blood.
+static void grapheme_bounds_at_utf8(
+    const uint8_t *buf, uint32_t len, uint32_t pos,
+    uint32_t *lo_out, uint32_t *hi_out
+) {
+    if (!buf || pos == 0u || pos >= len) {
+        uint32_t p = pos < len ? pos : len;
+        *lo_out = p;
+        *hi_out = p;
+        return;
+    }
+    if (buf[pos - 1u] < 0x80u && buf[pos] < 0x80u && !(buf[pos - 1u] == '\r' && buf[pos] == '\n')) {
+        *lo_out = pos;
+        *hi_out = pos;
+        return;
+    }
+    uint32_t w_lo = pos;
+    uint32_t min_lo = pos > 4096u ? (pos - 4096u) : 0u;
+    while (w_lo > min_lo) {
+        if (buf[w_lo - 1u] < 0x80u && buf[w_lo] < 0x80u && !(buf[w_lo - 1u] == '\r' && buf[w_lo] == '\n')) break;
+        w_lo--;
+    }
+    while (w_lo < pos && (buf[w_lo] & 0xC0u) == 0x80u) w_lo++;
+    uint32_t w_hi = pos;
+    uint32_t max_hi = (len - pos > 4096u) ? (pos + 4096u) : len;
+    while (w_hi < max_hi) {
+        if (w_hi > pos && buf[w_hi - 1u] < 0x80u && buf[w_hi] < 0x80u && !(buf[w_hi - 1u] == '\r' && buf[w_hi] == '\n')) break;
+        w_hi++;
+    }
+    uint32_t slice_len = (uint32_t)ui_utf8_clamp(buf + w_lo, (size_t)(w_hi - w_lo), (size_t)(w_hi - w_lo));
+    if (slice_len == 0u || pos < w_lo || pos - w_lo >= slice_len) {
+        *lo_out = pos;
+        *hi_out = pos;
+        return;
+    }
+    const uint8_t *slice = buf + w_lo;
+    CFStringRef cf = CFStringCreateWithBytesNoCopy(
+        kCFAllocatorDefault, slice, (CFIndex)slice_len,
+        kCFStringEncodingUTF8, false, kCFAllocatorNull
+    );
+    if (!cf) {
+        *lo_out = pos;
+        *hi_out = pos;
+        return;
+    }
+    CFIndex total_u16 = CFStringGetLength(cf);
+    NSUInteger u16_pos = utf8_byte_offset_to_utf16(slice, slice_len, pos - w_lo);
+    if ((CFIndex)u16_pos >= total_u16) {
+        CFRelease(cf);
+        *lo_out = pos;
+        *hi_out = pos;
+        return;
+    }
+    CFRange cr = CFStringGetRangeOfComposedCharactersAtIndex(cf, (CFIndex)u16_pos);
+    uint32_t g_lo = w_lo + utf16_offset_to_utf8(slice, slice_len, (NSUInteger)cr.location);
+    uint32_t g_hi = w_lo + utf16_offset_to_utf8_ceil(slice, slice_len, (NSUInteger)(cr.location + cr.length));
+    // Align leftward/rightward across UAX #29 GB9/GB9a/GB9b joins where CF splits clusters.
+    while (g_lo > w_lo) {
+        NSUInteger cur_u16_step = 0u;
+        uint32_t cur_sb = utf8_scalar_step(buf, len, g_lo, &cur_u16_step);
+        uint32_t prev_off = 0u, prev_cp = 0u;
+        if (cur_sb == 0u || !utf8_prev_scalar_at(buf, g_lo, &prev_off, &prev_cp)) break;
+        uint32_t cur_cp = ui_utf8_first_scalar(buf + g_lo, cur_sb);
+        if (uax29_scalar_is_control(prev_cp) || uax29_scalar_is_control(cur_cp)) break;
+        if (!uax29_scalar_joins_prev(cur_cp) && !uax29_scalar_is_prepend(prev_cp)) break;
+        g_lo = prev_off;
+        if (g_lo >= w_lo) {
+            NSUInteger pu16 = utf8_byte_offset_to_utf16(slice, slice_len, g_lo - w_lo);
+            if ((CFIndex)pu16 < total_u16) {
+                CFRange pcr = CFStringGetRangeOfComposedCharactersAtIndex(cf, (CFIndex)pu16);
+                uint32_t p_lo = w_lo + utf16_offset_to_utf8(slice, slice_len, (NSUInteger)pcr.location);
+                if (p_lo < g_lo) g_lo = p_lo;
+            }
+        }
+    }
+    while (g_hi < w_lo + slice_len) {
+        NSUInteger nxt_u16_step = 0u;
+        uint32_t nxt_sb = utf8_scalar_step(buf, len, g_hi, &nxt_u16_step);
+        uint32_t prev_off = 0u, prev_cp = 0u;
+        if (nxt_sb == 0u || !utf8_prev_scalar_at(buf, g_hi, &prev_off, &prev_cp)) break;
+        uint32_t nxt_cp = ui_utf8_first_scalar(buf + g_hi, nxt_sb);
+        if (uax29_scalar_is_control(prev_cp) || uax29_scalar_is_control(nxt_cp)) break;
+        if (!uax29_scalar_joins_prev(nxt_cp) && !uax29_scalar_is_prepend(prev_cp)) break;
+        g_hi += nxt_sb;
+        if (g_hi > w_lo && g_hi - 1u < w_lo + slice_len) {
+            NSUInteger nu16 = utf8_byte_offset_to_utf16(slice, slice_len, (g_hi - nxt_sb) - w_lo);
+            if ((CFIndex)nu16 < total_u16) {
+                CFRange ncr = CFStringGetRangeOfComposedCharactersAtIndex(cf, (CFIndex)nu16);
+                uint32_t n_hi = w_lo + utf16_offset_to_utf8_ceil(slice, slice_len, (NSUInteger)(ncr.location + ncr.length));
+                if (n_hi > g_hi) g_hi = n_hi;
+            }
+        }
+    }
+    CFRelease(cf);
+    *lo_out = g_lo;
+    *hi_out = g_hi;
+}
+
+// Expands scalar-aligned UTF-8 span [raw_s, raw_e) outward to extended grapheme boundaries so
+// mid-grapheme replacementRange updates never split combining marks or Indic clusters.
+static void expand_grapheme_range_utf8(
+    const uint8_t *buf, uint32_t len, uint32_t raw_s, uint32_t raw_e,
+    uint32_t *exp_s_out, uint32_t *exp_e_out
+) {
+    uint32_t s_lo = raw_s, s_hi = raw_s;
+    grapheme_bounds_at_utf8(buf, len, raw_s, &s_lo, &s_hi);
+    uint32_t exp_s = s_lo;
+    uint32_t exp_e = raw_e;
+    if (raw_e == raw_s) {
+        exp_e = (raw_s > s_lo) ? s_hi : raw_s;
+    } else {
+        uint32_t e_lo = raw_e, e_hi = raw_e;
+        grapheme_bounds_at_utf8(buf, len, raw_e, &e_lo, &e_hi);
+        exp_e = (raw_e > e_lo) ? e_hi : raw_e;
+    }
+    if (exp_e < exp_s) exp_e = exp_s;
+    if (exp_e > len) exp_e = len;
+    *exp_s_out = exp_s;
+    *exp_e_out = exp_e;
+}
+
+// Mirrors ui.field_single_line (pkg/ui/field/field.blood) so optimistic host TextContext splices
+// match Blood's committed bytes and revision counter exactly.
+static size_t ui_single_line_normalize(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap) {
+    if (!in || !out || in_len == 0u || out_cap == 0u) return 0u;
+    size_t at = 0u;
+    size_t pos = 0u;
+    bool cr = false;
+    while (at < in_len) {
+        NSUInteger u16_step = 0u;
+        uint32_t sb = utf8_scalar_step(in, (uint32_t)in_len, (uint32_t)at, &u16_step);
+        if (sb == 0u) { at++; cr = false; continue; }
+        uint32_t cp = ui_utf8_first_scalar(in + at, sb);
+        if (cp == '\n' && cr) {
+            at += sb;
+            cr = false;
+            continue;
+        }
+        cr = (cp == '\r');
+        if (cr || cp == '\n' || cp == '\t' || cp == 0x2028u || cp == 0x2029u || cp == 0x85u) {
+            if (pos + 1u > out_cap) break;
+            out[pos++] = (uint8_t)' ';
+        } else if (cp >= 32u && (cp < 127u || cp >= 160u)) {
+            if (pos + sb > out_cap) break;
+            memcpy(out + pos, in + at, sb);
+            pos += sb;
+        }
+        at += sb;
+    }
+    return pos;
+}
+
+static bool text_ctx_splice_locked(MacShell *s, uint32_t spl_s, uint32_t spl_e, const uint8_t *ins, uint32_t ins_len) {
+    if (!s || !s->text_ctx_valid) return false;
+    uint32_t old_len = s->text_ctx_len;
+    if (spl_s > old_len) spl_s = old_len;
+    if (spl_e > old_len) spl_e = old_len;
+    if (spl_s > spl_e) spl_s = spl_e;
+    uint32_t del_len = spl_e - spl_s;
+    uint64_t new_len64 = (uint64_t)old_len - (uint64_t)del_len + (uint64_t)ins_len;
+    if (new_len64 > (uint64_t)UI_TEXT_CTX_MAX_BYTES) {
+        s->text_ctx = (UiTextContext){ 0 };
+        s->text_ctx_valid = false;
+        s->text_ctx_len = 0u;
+        return false;
+    }
+    uint32_t new_len = (uint32_t)new_len64;
+    if (new_len + 1u > s->text_ctx_cap) {
+        uint32_t new_cap = s->text_ctx_cap > 0u ? s->text_ctx_cap : 64u;
+        while (new_cap < new_len + 1u) {
+            if (new_cap >= UI_TEXT_CTX_MAX_BYTES + 1u) { new_cap = new_len + 1u; break; }
+            new_cap = new_cap > ((UI_TEXT_CTX_MAX_BYTES + 1u) / 2u) ? (new_len + 1u) : (new_cap * 2u);
+        }
+        uint8_t *grown = (uint8_t *)realloc(s->text_ctx_buf, (size_t)new_cap);
+        if (!grown) {
+            s->text_ctx = (UiTextContext){ 0 };
+            s->text_ctx_valid = false;
+            s->text_ctx_len = 0u;
+            return false;
+        }
+        s->text_ctx_buf = grown;
+        s->text_ctx_cap = new_cap;
+    }
+    uint32_t tail_len = old_len - spl_e;
+    if (tail_len > 0u && s->text_ctx_buf) {
+        memmove(s->text_ctx_buf + spl_s + ins_len, s->text_ctx_buf + spl_e, (size_t)tail_len);
+    }
+    if (ins_len > 0u && ins && s->text_ctx_buf) {
+        memcpy(s->text_ctx_buf + spl_s, ins, (size_t)ins_len);
+    }
+    if (s->text_ctx_buf) s->text_ctx_buf[new_len] = 0u;
+    s->text_ctx_len = new_len;
+    return true;
+}
+
+typedef struct TextChunkSpan {
+    size_t off;
+    size_t len;
+} TextChunkSpan;
+
+// Optimistically applies accepted insertText chunks (or a 0-byte range deletion) to s->text_ctx_buf,
+// selection, and rev so back-to-back edits in one tick (e.g. "e" + "é" {0,1}) resolve accurately.
+static void text_ctx_apply_optimistic_locked(
+    MacShell *s, bool has_rep, uint32_t rep_s, uint32_t rep_e,
+    const uint8_t *payload, const TextChunkSpan *chunks, uint32_t num_chunks, bool is_range_delete
+) {
+    if (!s || !s->text_ctx_valid) return;
+    uint32_t spl_s = 0u, spl_e = 0u;
+    if (has_rep) {
+        spl_s = rep_s <= s->text_ctx_len ? rep_s : s->text_ctx_len;
+        spl_e = rep_e <= s->text_ctx_len ? rep_e : s->text_ctx_len;
+    } else {
+        spl_s = s->text_ctx.sel_start <= s->text_ctx_len ? s->text_ctx.sel_start : s->text_ctx_len;
+        spl_e = s->text_ctx.sel_end <= s->text_ctx_len ? s->text_ctx.sel_end : s->text_ctx_len;
+    }
+    if (spl_s > spl_e) { uint32_t tmp = spl_s; spl_s = spl_e; spl_e = tmp; }
+    if (is_range_delete) {
+        if (spl_e > spl_s && text_ctx_splice_locked(s, spl_s, spl_e, NULL, 0u)) {
+            s->text_ctx.sel_start = spl_s;
+            s->text_ctx.sel_end = spl_s;
+            s->text_ctx.rev += 1uLL;
+        }
+        return;
+    }
+    uint8_t norm[UI_IME_BUF_CAP];
+    uint32_t cur = spl_s;
+    for (uint32_t c = 0u; c < num_chunks; c++) {
+        uint32_t nlen = (uint32_t)ui_single_line_normalize(payload + chunks[c].off, chunks[c].len, norm, UI_IME_BUF_CAP - 1u);
+        if (c == 0u) {
+            if (nlen == 0u) {
+                cur = spl_e;
+                continue;
+            }
+            bool same = (spl_e - spl_s == nlen) && s->text_ctx_buf &&
+                        memcmp(s->text_ctx_buf + spl_s, norm, (size_t)nlen) == 0;
+            if (same) {
+                cur = spl_e;
+                s->text_ctx.sel_start = cur;
+                s->text_ctx.sel_end = cur;
+            } else if (text_ctx_splice_locked(s, spl_s, spl_e, norm, nlen)) {
+                cur = spl_s + nlen;
+                s->text_ctx.sel_start = cur;
+                s->text_ctx.sel_end = cur;
+                s->text_ctx.rev += 1uLL;
+            } else {
+                return;
+            }
+        } else {
+            if (nlen == 0u) continue;
+            if (text_ctx_splice_locked(s, cur, cur, norm, nlen)) {
+                cur += nlen;
+                s->text_ctx.sel_start = cur;
+                s->text_ctx.sel_end = cur;
+                s->text_ctx.rev += 1uLL;
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+typedef struct TextContextSnap {
+    bool           valid;
+    UiTextContext  ctx;
+    uint8_t        inline_bytes[UI_IME_BUF_CAP];
+    uint8_t       *heap_bytes;
+    const uint8_t *bytes;
+    uint32_t       len;
+    UiImeCursor    ime_cursor;
+    uint8_t        preedit[UI_IME_BUF_CAP];
+    uint32_t       preedit_len;
+    uint32_t       preedit_sel_start;
+    uint32_t       preedit_sel_end;
+    float          ui_scale;
+} TextContextSnap;
+
+static void snapshot_text_context(MacShell *s, TextContextSnap *out) {
+    memset(out, 0, sizeof(*out));
     pthread_mutex_lock(&s->mu);
-    out->cursor = s->ime_cursor;
-    uint32_t len = s->ime_preedit_len;
-    if (len >= UI_IME_BUF_CAP) len = UI_IME_BUF_CAP - 1u;
-    out->len = len;
-    if (len > 0u) memcpy(out->bytes, s->ime_preedit, len);
-    out->sel_start = s->ime_preedit_sel_start <= len ? s->ime_preedit_sel_start : len;
-    out->sel_end = s->ime_preedit_sel_end <= len ? s->ime_preedit_sel_end : len;
-    if (out->sel_end < out->sel_start) out->sel_end = out->sel_start;
+    out->valid = s->text_ctx_valid;
+    out->ctx = s->text_ctx;
+    out->ime_cursor = s->ime_cursor;
+    out->ui_scale = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
+    uint32_t plen = s->ime_preedit_len;
+    if (plen >= UI_IME_BUF_CAP) plen = UI_IME_BUF_CAP - 1u;
+    out->preedit_len = plen;
+    if (plen > 0u) memcpy(out->preedit, s->ime_preedit, plen);
+    out->preedit_sel_start = s->ime_preedit_sel_start <= plen ? s->ime_preedit_sel_start : plen;
+    out->preedit_sel_end = s->ime_preedit_sel_end <= plen ? s->ime_preedit_sel_end : plen;
+    if (out->preedit_sel_end < out->preedit_sel_start) out->preedit_sel_end = out->preedit_sel_start;
+    if (s->text_ctx_valid && s->text_ctx_buf && s->text_ctx_len > 0u) {
+        uint32_t len = s->text_ctx_len;
+        if (len <= UI_IME_BUF_CAP) {
+            memcpy(out->inline_bytes, s->text_ctx_buf, len);
+            out->bytes = out->inline_bytes;
+            out->len = len;
+        } else {
+            uint8_t *copy = (uint8_t *)malloc((size_t)len);
+            if (copy) {
+                memcpy(copy, s->text_ctx_buf, (size_t)len);
+                out->heap_bytes = copy;
+                out->bytes = copy;
+                out->len = len;
+            } else {
+                out->valid = false;
+            }
+        }
+    }
     pthread_mutex_unlock(&s->mu);
+}
+
+static void text_context_snap_free(TextContextSnap *snap) {
+    free(snap->heap_bytes);
+    snap->heap_bytes = NULL;
+    snap->bytes = NULL;
+}
+
+typedef struct TextContextEffective {
+    uint8_t        inline_buf[UI_IME_BUF_CAP * 2u];
+    uint8_t       *heap_buf;
+    const uint8_t *bytes;
+    uint32_t       len;
+} TextContextEffective;
+
+static bool text_context_build_effective(const TextContextSnap *snap, TextContextEffective *out) {
+    memset(out, 0, sizeof(*out));
+    if (!snap->valid) return false;
+    if (snap->preedit_len == 0u) {
+        out->bytes = snap->bytes;
+        out->len = snap->len;
+        return true;
+    }
+    uint32_t sel_lo = snap->ctx.sel_start <= snap->len ? snap->ctx.sel_start : snap->len;
+    uint32_t sel_hi = snap->ctx.sel_end <= snap->len ? snap->ctx.sel_end : snap->len;
+    if (sel_lo > sel_hi) { uint32_t tmp = sel_lo; sel_lo = sel_hi; sel_hi = tmp; }
+    uint32_t suf_len = snap->len - sel_hi;
+    uint64_t total64 = (uint64_t)sel_lo + (uint64_t)snap->preedit_len + (uint64_t)suf_len;
+    if (total64 > (uint64_t)UI_TEXT_CTX_MAX_BYTES + (uint64_t)UI_IME_BUF_CAP) return false;
+    uint32_t total = (uint32_t)total64;
+    uint8_t *dst = out->inline_buf;
+    if (total > sizeof(out->inline_buf)) {
+        dst = (uint8_t *)malloc((size_t)total);
+        if (!dst) return false;
+        out->heap_buf = dst;
+    }
+    if (sel_lo > 0u && snap->bytes) memcpy(dst, snap->bytes, sel_lo);
+    memcpy(dst + sel_lo, snap->preedit, snap->preedit_len);
+    if (suf_len > 0u && snap->bytes) memcpy(dst + sel_lo + snap->preedit_len, snap->bytes + sel_hi, suf_len);
+    out->bytes = dst;
+    out->len = total;
+    return true;
+}
+
+static void text_context_effective_free(TextContextEffective *eff) {
+    free(eff->heap_buf);
+    eff->heap_buf = NULL;
+    eff->bytes = NULL;
+}
+
+static bool replacement_range_to_utf8_locked(
+    const MacShell *s,
+    NSRange replacementRange,
+    bool had_preedit,
+    uint32_t prev_preedit_len,
+    const uint8_t *prev_preedit,
+    uint32_t *start_out,
+    uint32_t *end_out,
+    uint32_t *rev_lo_out
+) {
+    if (!s || !s->text_ctx_valid || replacementRange.location == NSNotFound) return false;
+    const uint8_t *buf = s->text_ctx_buf;
+    uint32_t len = s->text_ctx_len;
+    uint32_t sel_lo = s->text_ctx.sel_start <= len ? s->text_ctx.sel_start : len;
+    uint32_t sel_hi = s->text_ctx.sel_end <= len ? s->text_ctx.sel_end : len;
+    if (sel_lo > sel_hi) { uint32_t tmp = sel_lo; sel_lo = sel_hi; sel_hi = tmp; }
+
+    uint32_t b0 = 0u, b1 = 0u;
+    if (!had_preedit || prev_preedit_len == 0u || !prev_preedit) {
+        NSUInteger total_u16 = utf8_byte_offset_to_utf16(buf, len, len);
+        if (replacementRange.location > total_u16) return false;
+        NSUInteger avail = total_u16 - replacementRange.location;
+        NSUInteger rlen = replacementRange.length < avail ? replacementRange.length : avail;
+        b0 = utf16_offset_to_utf8(buf, len, replacementRange.location);
+        b1 = (rlen > 0u) ? utf16_offset_to_utf8_ceil(buf, len, replacementRange.location + rlen) : b0;
+    } else {
+        NSUInteger anchor_u16 = utf8_byte_offset_to_utf16(buf, len, sel_lo);
+        NSUInteger pre_u16 = utf8_byte_offset_to_utf16(prev_preedit, prev_preedit_len, prev_preedit_len);
+        uint32_t suf_len = len - sel_hi;
+        NSUInteger suf_u16 = (suf_len > 0u && buf) ? utf8_byte_offset_to_utf16(buf + sel_hi, suf_len, suf_len) : 0u;
+        NSUInteger total_u16 = anchor_u16 + pre_u16 + suf_u16;
+        if (replacementRange.location > total_u16) return false;
+        NSUInteger avail = total_u16 - replacementRange.location;
+        NSUInteger rlen = replacementRange.length < avail ? replacementRange.length : avail;
+        NSUInteger u16_s = replacementRange.location;
+        NSUInteger u16_e = u16_s + rlen;
+        if (u16_s <= anchor_u16) {
+            b0 = utf16_offset_to_utf8(buf, sel_lo, u16_s);
+        } else if (u16_s >= anchor_u16 + pre_u16) {
+            b0 = sel_hi + utf16_offset_to_utf8(buf ? (buf + sel_hi) : NULL, suf_len, u16_s - (anchor_u16 + pre_u16));
+        } else {
+            b0 = sel_lo;
+        }
+        if (rlen == 0u) {
+            b1 = b0;
+        } else if (u16_e <= anchor_u16) {
+            b1 = utf16_offset_to_utf8_ceil(buf, sel_lo, u16_e);
+        } else if (u16_e >= anchor_u16 + pre_u16) {
+            b1 = sel_hi + utf16_offset_to_utf8_ceil(buf ? (buf + sel_hi) : NULL, suf_len, u16_e - (anchor_u16 + pre_u16));
+        } else {
+            b1 = sel_hi;
+        }
+    }
+    if (b0 > b1) { uint32_t tmp = b0; b0 = b1; b1 = tmp; }
+    *start_out = b0;
+    *end_out = b1;
+    *rev_lo_out = (uint32_t)(s->text_ctx.rev & 0xFFFFFFFFuLL);
+    return true;
 }
 
 static NSString *plain_string_from_ime(id string) {
@@ -1372,7 +1985,7 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 @property (nonatomic, assign) uint64_t shellHandle;
 @end
 
-@interface UiMetalView () <NSUserInterfaceValidations, NSMenuItemValidation>
+@interface UiMetalView () <NSUserInterfaceValidations, NSMenuItemValidation, NSServicesMenuRequestor>
 @end
 
 static uint32_t translate_mods(NSEventModifierFlags flags);
@@ -1388,8 +2001,13 @@ static bool is_edit_responder_action(SEL action) {
 }
 
 static bool shell_can_delete_selection_locked(const MacShell *s) {
+    if (s->ime_preedit_len != 0u) return false;
+    if (s->text_ctx_valid) {
+        uint32_t s0 = s->text_ctx.sel_start <= s->text_ctx_len ? s->text_ctx.sel_start : s->text_ctx_len;
+        uint32_t s1 = s->text_ctx.sel_end <= s->text_ctx_len ? s->text_ctx.sel_end : s->text_ctx_len;
+        return (s->text_ctx.flags & UI_TEXT_CTX_EDITABLE) != 0u && s1 > s0;
+    }
     return s->ime_cursor.active != 0u
-        && s->ime_preedit_len == 0u
         && s->ime_cursor.sel_start != s->ime_cursor.sel_end;
 }
 
@@ -1628,71 +2246,224 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     return [super accessibilityHitTest:point];
 }
 
-// --- NSTextInputClient (CJK / dead-key IME; queries read committed s->ime_cursor snapshot) ---
+// --- NSTextInputClient (CJK / dead-key / accent / dictation IME; reads committed text_ctx/ime_cursor) ---
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
-    uint8_t utf8[UI_IME_BUF_CAP];
-    size_t raw_len = nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
+    NSUInteger u16_len = str.length;
+    if (u16_len > (NSUInteger)UI_TEXT_CTX_MAX_BYTES) {
+        pthread_mutex_lock(&s->mu);
+        s->ime_key_repeat = false;
+        s->ime_handled_key = true;
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
+    uint8_t stack_utf8[UI_IME_BUF_CAP];
+    uint8_t *heap_utf8 = NULL;
+    uint8_t *raw_buf = stack_utf8;
+    size_t raw_cap = UI_IME_BUF_CAP - 1u;
+    size_t worst_utf8 = (size_t)u16_len * 3u;
+    if (worst_utf8 > raw_cap) {
+        size_t alloc_cap = worst_utf8 > (size_t)UI_TEXT_CTX_MAX_BYTES ? (size_t)UI_TEXT_CTX_MAX_BYTES : worst_utf8;
+        heap_utf8 = (uint8_t *)malloc(alloc_cap + 1u);
+        if (!heap_utf8) {
+            pthread_mutex_lock(&s->mu);
+            s->ime_key_repeat = false;
+            s->ime_handled_key = true;
+            pthread_mutex_unlock(&s->mu);
+            return;
+        }
+        raw_buf = heap_utf8;
+        raw_cap = alloc_cap;
+    }
+    size_t raw_len = nsstring_to_utf8(str, raw_buf, raw_cap);
     uint64_t ts = shell_now_ns(s);
-    uint32_t scalar = first_scalar(str);
+    uint8_t *comb_heap = NULL;
+    bool wake = false;
     pthread_mutex_lock(&s->mu);
+    if (s->text_ctx_valid && (s->text_ctx.flags & UI_TEXT_CTX_EDITABLE) == 0u) {
+        s->ime_had_preedit = false;
+        s->ime_key_repeat = false;
+        s->ime_handled_key = true;
+        pthread_mutex_unlock(&s->mu);
+        free(heap_utf8);
+        return;
+    }
     bool pushed = false;
     bool composed = s->ime_preedit_len > 0u || s->ime_had_preedit;
     bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
     s->ime_had_preedit = false;
     s->ime_key_repeat = false;
     bool had_preedit = s->ime_preedit_len > 0u;
-    if (had_preedit) {
+    uint32_t raw_rep_s = 0u, raw_rep_e = 0u, rep_rev_lo = 0u;
+    bool has_rep = replacement_range_to_utf8_locked(
+        s, replacementRange, had_preedit, s->ime_preedit_len,
+        (const uint8_t *)s->ime_preedit, &raw_rep_s, &raw_rep_e, &rep_rev_lo
+    );
+    uint32_t rep_s = raw_rep_s;
+    uint32_t rep_e = raw_rep_e;
+    const uint8_t *payload = raw_buf;
+    size_t payload_len = raw_len;
+    uint8_t comb_stack[UI_IME_BUF_CAP];
+    bool need_select = false;
+    bool is_range_delete = false;
+    if (has_rep && (raw_len > 0u || raw_rep_e > raw_rep_s)) {
+        need_select = true;
+        expand_grapheme_range_utf8(s->text_ctx_buf, s->text_ctx_len, raw_rep_s, raw_rep_e, &rep_s, &rep_e);
+        uint32_t pref_len = raw_rep_s - rep_s;
+        uint32_t suf_len = rep_e - raw_rep_e;
+        if ((pref_len > 0u || suf_len > 0u) && s->text_ctx_buf) {
+            size_t total_len = (size_t)pref_len + raw_len + (size_t)suf_len;
+            uint8_t *dst = comb_stack;
+            if (total_len > UI_IME_BUF_CAP - 1u) {
+                comb_heap = (uint8_t *)malloc(total_len + 1u);
+                dst = comb_heap;
+            }
+            if (!dst) {
+                s->ime_handled_key = true;
+                pthread_mutex_unlock(&s->mu);
+                free(heap_utf8);
+                return;
+            }
+            if (pref_len > 0u) memcpy(dst, s->text_ctx_buf + rep_s, (size_t)pref_len);
+            if (raw_len > 0u) memcpy(dst + pref_len, raw_buf, raw_len);
+            if (suf_len > 0u) memcpy(dst + pref_len + raw_len, s->text_ctx_buf + raw_rep_e, (size_t)suf_len);
+            dst[total_len] = 0u;
+            payload = dst;
+            payload_len = total_len;
+        }
+        if (payload_len == 0u && rep_e > rep_s) {
+            is_range_delete = true;
+        }
+    }
+
+    TextChunkSpan chunks[UI_IME_COMMIT_MAX];
+    uint32_t num_chunks = 0u;
+    bool fit_chunks = true;
+    if (payload_len > 0u) {
+        size_t off = 0u;
+        while (off < payload_len) {
+            if (num_chunks >= UI_IME_COMMIT_MAX) { fit_chunks = false; break; }
+            size_t clen = ui_utf8_clamp(payload + off, payload_len - off, UI_IME_BUF_CAP - 1u);
+            if (clen == 0u) { fit_chunks = false; break; }
+            chunks[num_chunks++] = (TextChunkSpan){ .off = off, .len = clen };
+            off += clen;
+        }
+        if (fit_chunks && (UI_IME_COMMIT_MAX - s->ime_commits.count) < num_chunks) {
+            fit_chunks = false;
+        }
+    } else if (is_range_delete) {
+        num_chunks = 1u;
+    }
+
+    if (!fit_chunks) {
+        // Fail closed before queuing UI_EV_SELECT or clearing preedit so existing text is never lost.
+        s->ime_handled_key = true;
+        pthread_mutex_unlock(&s->mu);
+        free(comb_heap);
+        free(heap_utf8);
+        return;
+    }
+
+    if (num_chunks > 0u) {
+        HostEvent saved_sel = { 0 };
+        bool had_saved_select = inbox_drop_stale_preedit_locked(s, &saved_sel);
+        bool emit_select = need_select || had_saved_select;
+        HostEvent sel_ev = need_select
+            ? (HostEvent){ .kind = UI_EV_SELECT, .mods = rep_rev_lo, .a = (int32_t)rep_s, .b = (int32_t)rep_e, .t_ns = ts }
+            : (HostEvent){ .kind = UI_EV_SELECT, .mods = saved_sel.mods, .a = saved_sel.a, .b = saved_sel.b, .t_ns = ts };
+        bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
+        uint32_t min_slots = (emit_select ? 1u : 0u) + num_chunks;
+        uint32_t want = min_slots + (need_clear ? 1u : 0u);
+        while (inbox_free_locked(s) < want) {
+            if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
+        }
+        uint32_t free_slots = inbox_free_locked(s);
+        if (free_slots >= min_slots) {
+            uint32_t saved_tail = s->inbox_tail;
+            uint32_t pushed_commits = 0u;
+            bool ok_push = true;
+            // Always emit UI_EV_PREEDIT(0) BEFORE UI_EV_SELECT so [SELECT, COMMIT(GUARDED)] stays contiguous.
+            if (need_clear && free_slots >= (min_slots + 1u)) {
+                if (inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
+                    need_clear = false;
+                }
+            }
+            if (emit_select) {
+                ok_push = inbox_push_locked(s, sel_ev);
+            }
+            if (ok_push && is_range_delete) {
+                ok_push = inbox_push_locked(s, (HostEvent){
+                    .kind = UI_EV_COMMIT,
+                    .mods = (composed ? UI_COMMIT_COMPOSED : 0u) | UI_COMMIT_GUARDED,
+                    .a = 0,
+                    .b = 0,
+                    .t_ns = ts,
+                });
+            } else if (ok_push) {
+                for (uint32_t c = 0u; c < num_chunks; c++) {
+                    uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, payload + chunks[c].off, chunks[c].len);
+                    if (queued == 0u) { ok_push = false; break; }
+                    pushed_commits++;
+                    uint32_t cmods = (emit_select ? UI_COMMIT_GUARDED : 0u)
+                        | ((c == 0u && composed) ? UI_COMMIT_COMPOSED : 0u)
+                        | ((c == 0u && num_chunks == 1u && repeat) ? UI_MOD_REPEAT : 0u);
+                    uint32_t cscalar = ui_utf8_first_scalar(payload + chunks[c].off, chunks[c].len);
+                    if (!inbox_push_locked(s, (HostEvent){
+                        .kind = UI_EV_COMMIT,
+                        .mods = cmods,
+                        .a = (int32_t)queued,
+                        .b = (int32_t)cscalar,
+                        .t_ns = ts,
+                    })) {
+                        ok_push = false;
+                        break;
+                    }
+                }
+            }
+            if (ok_push) {
+                pushed = true;
+                if (had_preedit) {
+                    s->ime_preedit_len = 0u;
+                    s->ime_preedit_sel_start = 0u;
+                    s->ime_preedit_sel_end = 0u;
+                    s->ime_preedit[0] = '\0';
+                }
+                s->ime_saved_sel_valid = false;
+                text_ctx_apply_optimistic_locked(
+                    s, need_select, rep_s, rep_e, payload, chunks, num_chunks, is_range_delete
+                );
+            } else {
+                s->inbox_tail = saved_tail;
+                while (pushed_commits > 0u) {
+                    ui_ime_commit_queue_unpush(&s->ime_commits);
+                    pushed_commits--;
+                }
+            }
+        }
+    } else if (had_preedit) {
+        (void)inbox_drop_stale_preedit_locked(s, NULL);
+        if (s->ime_saved_sel_valid && s->text_ctx_valid) {
+            s->text_ctx.sel_start = s->ime_saved_sel_start <= s->text_ctx_len ? s->ime_saved_sel_start : s->text_ctx_len;
+            s->text_ctx.sel_end = s->ime_saved_sel_end <= s->text_ctx_len ? s->ime_saved_sel_end : s->text_ctx_len;
+        }
+        s->ime_saved_sel_valid = false;
         s->ime_preedit_len = 0u;
         s->ime_preedit_sel_start = 0u;
         s->ime_preedit_sel_end = 0u;
         s->ime_preedit[0] = '\0';
-    }
-    inbox_drop_stale_preedit_locked(s);
-    bool need_clear = had_preedit && !inbox_tail_is_preedit_clear_locked(s);
-    if (raw_len > 0u) {
-        uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, raw_len);
-        if (queued > 0u) {
-            uint32_t want = need_clear ? 2u : 1u;
-            while (inbox_free_locked(s) < want) {
-                if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
-            }
-            uint32_t free_slots = inbox_free_locked(s);
-            if (free_slots == 0u) {
-                ui_ime_commit_queue_unpush(&s->ime_commits);
-            } else {
-                if (need_clear && free_slots >= 2u &&
-                    inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
-                    need_clear = false;
-                    pushed = true;
-                }
-                if (inbox_push_locked(s, (HostEvent){
-                    .kind = UI_EV_COMMIT,
-                    .mods = (composed ? UI_COMMIT_COMPOSED : 0u) | (repeat ? UI_MOD_REPEAT : 0u),
-                    .a = (int32_t)queued,
-                    .b = (int32_t)scalar,
-                    .t_ns = ts,
-                })) {
-                    // With only one inbox slot left, `UI_COMMIT_COMPOSED` clears preedit atomically.
-                    need_clear = false;
-                    pushed = true;
-                } else {
-                    ui_ime_commit_queue_unpush(&s->ime_commits);
-                }
+        if (!inbox_tail_is_preedit_clear_locked(s)) {
+            if (inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
+                pushed = true;
             }
         }
     }
-    if (need_clear) {
-        if (inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts })) {
-            pushed = true;
-        }
-    }
-    bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
+    wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
     s->ime_handled_key = true;
     pthread_mutex_unlock(&s->mu);
+    free(comb_heap);
+    free(heap_utf8);
     if (wake) post_wakeup_event();
 }
 
@@ -1707,7 +2478,6 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
@@ -1725,24 +2495,102 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     }
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
-    if (copy_len > 0u) memcpy(s->ime_preedit, utf8, copy_len);
-    s->ime_preedit[copy_len] = '\0';
-    s->ime_preedit_len = copy_len;
-    if (s->ime_in_key && copy_len > 0u) s->ime_had_preedit = true;
+    if (s->text_ctx_valid && (s->text_ctx.flags & UI_TEXT_CTX_EDITABLE) == 0u) {
+        s->ime_key_repeat = false;
+        s->ime_handled_key = true;
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
+    uint32_t raw_rep_s = 0u, raw_rep_e = 0u, rep_rev_lo = 0u;
+    bool had_preedit = s->ime_preedit_len > 0u;
+    bool need_select = (copy_len > 0u) && replacement_range_to_utf8_locked(
+        s, replacementRange, had_preedit, s->ime_preedit_len,
+        (const uint8_t *)s->ime_preedit, &raw_rep_s, &raw_rep_e, &rep_rev_lo
+    );
+    uint32_t rep_s = raw_rep_s;
+    uint32_t rep_e = raw_rep_e;
+    uint8_t pre_buf[UI_IME_BUF_CAP];
+    const uint8_t *pre_src = utf8;
+    uint32_t pre_len = copy_len;
+    if (need_select) {
+        expand_grapheme_range_utf8(s->text_ctx_buf, s->text_ctx_len, raw_rep_s, raw_rep_e, &rep_s, &rep_e);
+        uint32_t pref_len = raw_rep_s - rep_s;
+        uint32_t suf_len = rep_e - raw_rep_e;
+        if ((pref_len > 0u || suf_len > 0u) && s->text_ctx_buf) {
+            if ((uint64_t)pref_len + (uint64_t)copy_len + (uint64_t)suf_len > (uint64_t)(UI_IME_BUF_CAP - 1u)) {
+                s->ime_key_repeat = false;
+                s->ime_handled_key = true;
+                pthread_mutex_unlock(&s->mu);
+                return;
+            }
+            if (pref_len > 0u) memcpy(pre_buf, s->text_ctx_buf + rep_s, (size_t)pref_len);
+            memcpy(pre_buf + pref_len, utf8, (size_t)copy_len);
+            if (suf_len > 0u) memcpy(pre_buf + pref_len + copy_len, s->text_ctx_buf + raw_rep_e, (size_t)suf_len);
+            pre_src = pre_buf;
+            pre_len = pref_len + copy_len + suf_len;
+            sel_s += pref_len;
+            sel_e += pref_len;
+        }
+    }
     s->ime_key_repeat = false;
-    s->ime_preedit_sel_start = sel_s;
-    s->ime_preedit_sel_end = sel_e;
-    inbox_drop_stale_preedit_locked(s);
+    HostEvent saved_sel = { 0 };
+    bool had_saved_select = inbox_drop_stale_preedit_locked(s, &saved_sel);
     if (inbox_tail_is_preedit_clear_locked(s)) {
         s->inbox_tail = (s->inbox_tail + INBOX_CAP - 1u) % INBOX_CAP;
     }
-    bool pushed = inbox_push_locked(s, (HostEvent){
-        .kind = UI_EV_PREEDIT,
-        .mods = copy_len,
-        .a = (int32_t)sel_s,
-        .b = (int32_t)sel_e,
-        .t_ns = ts,
-    });
+    bool pushed = false;
+    bool emit_select = (pre_len > 0u) && (need_select || had_saved_select);
+    if (emit_select) {
+        HostEvent sel_ev = need_select
+            ? (HostEvent){ .kind = UI_EV_SELECT, .mods = rep_rev_lo, .a = (int32_t)rep_s, .b = (int32_t)rep_e, .t_ns = ts }
+            : (HostEvent){ .kind = UI_EV_SELECT, .mods = saved_sel.mods, .a = saved_sel.a, .b = saved_sel.b, .t_ns = ts };
+        while (inbox_free_locked(s) < 2u) {
+            if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
+        }
+        if (inbox_free_locked(s) >= 2u && inbox_push_locked(s, sel_ev)) {
+            pushed = inbox_push_locked(s, (HostEvent){
+                .kind = UI_EV_PREEDIT,
+                .mods = pre_len | UI_PREEDIT_GUARDED,
+                .a = (int32_t)sel_s,
+                .b = (int32_t)sel_e,
+                .t_ns = ts,
+            });
+            if (!pushed && s->inbox_head != s->inbox_tail) {
+                s->inbox_tail = (s->inbox_tail + INBOX_CAP - 1u) % INBOX_CAP;
+            } else if (pushed && need_select) {
+                if (!s->ime_saved_sel_valid && s->text_ctx_valid) {
+                    s->ime_saved_sel_start = s->text_ctx.sel_start;
+                    s->ime_saved_sel_end = s->text_ctx.sel_end;
+                    s->ime_saved_sel_valid = true;
+                }
+                s->text_ctx.sel_start = rep_s;
+                s->text_ctx.sel_end = rep_e;
+            }
+        }
+    } else {
+        if (pre_len == 0u) {
+            if (s->ime_saved_sel_valid && s->text_ctx_valid) {
+                s->text_ctx.sel_start = s->ime_saved_sel_start <= s->text_ctx_len ? s->ime_saved_sel_start : s->text_ctx_len;
+                s->text_ctx.sel_end = s->ime_saved_sel_end <= s->text_ctx_len ? s->ime_saved_sel_end : s->text_ctx_len;
+            }
+            s->ime_saved_sel_valid = false;
+        }
+        pushed = inbox_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT,
+            .mods = pre_len,
+            .a = (int32_t)sel_s,
+            .b = (int32_t)sel_e,
+            .t_ns = ts,
+        });
+    }
+    if (pushed || pre_len == 0u) {
+        if (pre_len > 0u) memcpy(s->ime_preedit, pre_src, (size_t)pre_len);
+        s->ime_preedit[pre_len] = '\0';
+        s->ime_preedit_len = pre_len;
+        if (s->ime_in_key && pre_len > 0u) s->ime_had_preedit = true;
+        s->ime_preedit_sel_start = sel_s;
+        s->ime_preedit_sel_end = sel_e;
+    }
     bool wake = pushed && !s->headless && !s->ime_in_key && !tl_live_poll.in_appkit_send;
     s->ime_handled_key = true;
     pthread_mutex_unlock(&s->mu);
@@ -1756,12 +2604,17 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     pthread_mutex_lock(&s->mu);
     bool pushed = false;
     bool had = s->ime_preedit_len > 0u;
+    (void)inbox_drop_stale_preedit_locked(s, NULL);
+    if (s->ime_saved_sel_valid && s->text_ctx_valid) {
+        s->text_ctx.sel_start = s->ime_saved_sel_start <= s->text_ctx_len ? s->ime_saved_sel_start : s->text_ctx_len;
+        s->text_ctx.sel_end = s->ime_saved_sel_end <= s->text_ctx_len ? s->ime_saved_sel_end : s->text_ctx_len;
+    }
+    s->ime_saved_sel_valid = false;
     s->ime_preedit_len = 0u;
     s->ime_key_repeat = false;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
     s->ime_preedit[0] = '\0';
-    inbox_drop_stale_preedit_locked(s);
     if (had && !inbox_tail_is_preedit_clear_locked(s)) {
         pushed = inbox_push_locked(s, (HostEvent){ .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts });
     }
@@ -1771,32 +2624,59 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     if (wake) post_wakeup_event();
 }
 
-// Anchors both markedRange and selectedRange at cursor.sel_start and converts UTF-8 byte offsets
-// inside ime_preedit to UTF-16 code units (UiImeCursor carries no surrounding document bytes).
 - (NSRange)selectedRange {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSMakeRange(NSNotFound, 0);
-    ImePreeditSnap snap;
-    snapshot_ime_preedit(s, &snap);
-    if (!snap.cursor.active && snap.len == 0u) return NSMakeRange(NSNotFound, 0);
-    NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    if (snap.len > 0u) {
-        NSUInteger s16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_start);
-        NSUInteger e16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.sel_end);
-        return NSMakeRange(anchor + s16, e16 >= s16 ? (e16 - s16) : 0u);
+    TextContextSnap snap;
+    snapshot_text_context(s, &snap);
+    NSRange res = NSMakeRange(NSNotFound, 0);
+    if (snap.valid) {
+        uint32_t sel_lo = snap.ctx.sel_start <= snap.len ? snap.ctx.sel_start : snap.len;
+        uint32_t sel_hi = snap.ctx.sel_end <= snap.len ? snap.ctx.sel_end : snap.len;
+        if (sel_lo > sel_hi) { uint32_t tmp = sel_lo; sel_lo = sel_hi; sel_hi = tmp; }
+        NSUInteger anchor = utf8_byte_offset_to_utf16(snap.bytes, snap.len, sel_lo);
+        if (snap.preedit_len > 0u) {
+            NSUInteger s16 = utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, snap.preedit_sel_start);
+            NSUInteger e16 = utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, snap.preedit_sel_end);
+            res = NSMakeRange(anchor + s16, e16 >= s16 ? (e16 - s16) : 0u);
+        } else {
+            NSUInteger end16 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, sel_hi);
+            res = NSMakeRange(anchor, end16 >= anchor ? (end16 - anchor) : 0u);
+        }
+    } else if (snap.ime_cursor.active || snap.preedit_len > 0u) {
+        NSUInteger anchor = snap.ime_cursor.active ? (NSUInteger)snap.ime_cursor.sel_start : 0u;
+        if (snap.preedit_len > 0u) {
+            NSUInteger s16 = utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, snap.preedit_sel_start);
+            NSUInteger e16 = utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, snap.preedit_sel_end);
+            res = NSMakeRange(anchor + s16, e16 >= s16 ? (e16 - s16) : 0u);
+        } else {
+            uint32_t end = snap.ime_cursor.sel_end >= snap.ime_cursor.sel_start
+                ? snap.ime_cursor.sel_end : snap.ime_cursor.sel_start;
+            res = NSMakeRange(anchor, (NSUInteger)(end - snap.ime_cursor.sel_start));
+        }
     }
-    uint32_t end = snap.cursor.sel_end >= snap.cursor.sel_start ? snap.cursor.sel_end : snap.cursor.sel_start;
-    return NSMakeRange(anchor, (NSUInteger)(end - snap.cursor.sel_start));
+    text_context_snap_free(&snap);
+    return res;
 }
 
 - (NSRange)markedRange {
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSMakeRange(NSNotFound, 0);
-    ImePreeditSnap snap;
-    snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return NSMakeRange(NSNotFound, 0);
-    NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    return NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len));
+    TextContextSnap snap;
+    snapshot_text_context(s, &snap);
+    NSRange res = NSMakeRange(NSNotFound, 0);
+    if (snap.preedit_len > 0u) {
+        NSUInteger anchor = 0u;
+        if (snap.valid) {
+            uint32_t sel_lo = snap.ctx.sel_start <= snap.len ? snap.ctx.sel_start : snap.len;
+            anchor = utf8_byte_offset_to_utf16(snap.bytes, snap.len, sel_lo);
+        } else if (snap.ime_cursor.active) {
+            anchor = (NSUInteger)snap.ime_cursor.sel_start;
+        }
+        res = NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, snap.preedit_len));
+    }
+    text_context_snap_free(&snap);
+    return res;
 }
 
 - (BOOL)hasMarkedText {
@@ -1812,23 +2692,69 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
     BORROW_SHELL(s, self.shellHandle);
     if (!s || range.location == NSNotFound) return nil;
-    ImePreeditSnap snap;
-    snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return nil;
-    NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len)));
-    if (inter.length == 0u) return nil;
-    uint32_t b0 = utf16_offset_to_utf8(snap.bytes, snap.len, inter.location - anchor);
-    uint32_t b1 = utf16_offset_to_utf8(snap.bytes, snap.len, (inter.location - anchor) + inter.length);
-    if (b1 <= b0) return nil;
-    NSString *sub = [[NSString alloc] initWithBytes:snap.bytes + b0 length:(NSUInteger)(b1 - b0) encoding:NSUTF8StringEncoding];
-    if (!sub) return nil;
-    if (actualRange) {
-        NSUInteger a0 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b0);
-        NSUInteger a1 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b1);
-        *actualRange = NSMakeRange(anchor + a0, a1 >= a0 ? (a1 - a0) : 0u);
+    TextContextSnap snap;
+    snapshot_text_context(s, &snap);
+    NSAttributedString *result = nil;
+    if (snap.valid) {
+        TextContextEffective eff;
+        if (text_context_build_effective(&snap, &eff)) {
+            NSUInteger total_u16 = utf8_byte_offset_to_utf16(eff.bytes, eff.len, eff.len);
+            if (range.location <= total_u16) {
+                NSUInteger avail = total_u16 - range.location;
+                NSUInteger rlen = range.length < avail ? range.length : avail;
+                if (rlen == 0u) {
+                    if (range.length == 0u) {
+                        uint32_t b0 = utf16_offset_to_utf8(eff.bytes, eff.len, range.location);
+                        NSUInteger a0 = utf8_byte_offset_to_utf16(eff.bytes, eff.len, b0);
+                        if (actualRange) *actualRange = NSMakeRange(a0, 0u);
+                        result = [[NSAttributedString alloc] initWithString:@""];
+                    }
+                } else {
+                    uint32_t b0 = utf16_offset_to_utf8(eff.bytes, eff.len, range.location);
+                    uint32_t b1 = utf16_offset_to_utf8_ceil(eff.bytes, eff.len, range.location + rlen);
+                    if (b1 > b0 && eff.bytes) {
+                        NSString *sub = [[NSString alloc] initWithBytes:eff.bytes + b0
+                                                                 length:(NSUInteger)(b1 - b0)
+                                                               encoding:NSUTF8StringEncoding];
+                        if (sub) {
+                            if (actualRange) {
+                                NSUInteger a0 = utf8_byte_offset_to_utf16(eff.bytes, eff.len, b0);
+                                NSUInteger a1 = utf8_byte_offset_to_utf16(eff.bytes, eff.len, b1);
+                                *actualRange = NSMakeRange(a0, a1 >= a0 ? (a1 - a0) : 0u);
+                            }
+                            result = [[NSAttributedString alloc] initWithString:sub];
+                        }
+                    }
+                }
+            }
+            text_context_effective_free(&eff);
+        }
+    } else if (snap.preedit_len > 0u) {
+        NSUInteger anchor = snap.ime_cursor.active ? (NSUInteger)snap.ime_cursor.sel_start : 0u;
+        NSRange inter = NSIntersectionRange(
+            range,
+            NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, snap.preedit_len))
+        );
+        if (inter.length > 0u) {
+            uint32_t b0 = utf16_offset_to_utf8(snap.preedit, snap.preedit_len, inter.location - anchor);
+            uint32_t b1 = utf16_offset_to_utf8_ceil(snap.preedit, snap.preedit_len, (inter.location - anchor) + inter.length);
+            if (b1 > b0) {
+                NSString *sub = [[NSString alloc] initWithBytes:snap.preedit + b0
+                                                         length:(NSUInteger)(b1 - b0)
+                                                       encoding:NSUTF8StringEncoding];
+                if (sub) {
+                    if (actualRange) {
+                        NSUInteger a0 = utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, b0);
+                        NSUInteger a1 = utf8_byte_offset_to_utf16(snap.preedit, snap.preedit_len, b1);
+                        *actualRange = NSMakeRange(anchor + a0, a1 >= a0 ? (a1 - a0) : 0u);
+                    }
+                    result = [[NSAttributedString alloc] initWithString:sub];
+                }
+            }
+        }
     }
-    return [[NSAttributedString alloc] initWithString:sub];
+    text_context_snap_free(&snap);
+    return result;
 }
 
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
@@ -1839,23 +2765,282 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     if (actualRange) *actualRange = range;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return NSZeroRect;
-    pthread_mutex_lock(&s->mu);
-    UiImeCursor c = s->ime_cursor;
-    float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-    pthread_mutex_unlock(&s->mu);
-    double x = isfinite(c.x) ? (double)c.x : 0.0;
-    double y = isfinite(c.y) ? (double)c.y : 0.0;
-    double w = (isfinite(c.w) && c.w > 0.0f) ? (double)c.w : 1.0;
-    double h = (isfinite(c.h) && c.h > 0.0f) ? (double)c.h : 16.0;
-    NSRect vr = NSMakeRect(x * (double)ui_sc, y * (double)ui_sc, w * (double)ui_sc, h * (double)ui_sc);
+    TextContextSnap snap;
+    snapshot_text_context(s, &snap);
+    NSRect vr = NSZeroRect;
+    if (snap.valid) {
+        TextContextEffective eff;
+        double lo_x = 0.0;
+        double hi_x = 0.0;
+        bool has_span = false;
+        float size_pt = (isfinite(snap.ctx.size_pt) && snap.ctx.size_pt > 0.0f) ? snap.ctx.size_pt : 13.0f;
+        uint64_t face = (uint64_t)snap.ctx.face;
+        if (text_context_build_effective(&snap, &eff)) {
+            NSUInteger total_u16 = utf8_byte_offset_to_utf16(eff.bytes, eff.len, eff.len);
+            NSUInteger loc = (range.location == NSNotFound || range.location > total_u16) ? total_u16 : range.location;
+            NSUInteger avail = total_u16 - loc;
+            NSUInteger rlen = (range.location == NSNotFound) ? 0u : (range.length < avail ? range.length : avail);
+            uint32_t b0 = utf16_offset_to_utf8(eff.bytes, eff.len, loc);
+            uint32_t b1 = (rlen > 0u) ? utf16_offset_to_utf8_ceil(eff.bytes, eff.len, loc + rlen) : b0;
+            if (actualRange) {
+                NSUInteger a0 = utf8_byte_offset_to_utf16(eff.bytes, eff.len, b0);
+                NSUInteger a1 = (b1 > b0) ? utf8_byte_offset_to_utf16(eff.bytes, eff.len, b1) : a0;
+                *actualRange = NSMakeRange(a0, a1 >= a0 ? (a1 - a0) : 0u);
+            }
+            if (eff.len > 0u && eff.bytes && s->metal) {
+                if (b0 == b1) {
+                    uint64_t b = (uint64_t)b0;
+                    float x = 0.0f;
+                    if (ui_metal_field_offsets(s->metal, eff.bytes, eff.len, size_pt, face, &b, 1u, &x, 1u) == 1u && isfinite(x)) {
+                        lo_x = (double)x;
+                        hi_x = lo_x;
+                    }
+                } else {
+                    uint64_t bs[2] = { (uint64_t)b0, (uint64_t)b1 };
+                    float xs[2] = { 0.0f, 0.0f };
+                    if (ui_metal_field_offsets(s->metal, eff.bytes, eff.len, size_pt, face, bs, 2u, xs, 2u) == 2u &&
+                        isfinite(xs[0]) && isfinite(xs[1])) {
+                        lo_x = xs[0] <= xs[1] ? (double)xs[0] : (double)xs[1];
+                        hi_x = xs[0] <= xs[1] ? (double)xs[1] : (double)xs[0];
+                        has_span = hi_x > lo_x;
+                    }
+                }
+            }
+            text_context_effective_free(&eff);
+        }
+        double base_x = isfinite(snap.ctx.x) ? (double)snap.ctx.x : 0.0;
+        double base_y = isfinite(snap.ctx.y) ? (double)snap.ctx.y : 0.0;
+        double h = (isfinite(snap.ctx.h) && snap.ctx.h > 0.0f) ? (double)snap.ctx.h : (double)size_pt;
+        double w = has_span ? (hi_x - lo_x) : 1.0;
+        double ui_sc = (double)snap.ui_scale;
+        vr = NSMakeRect((base_x + lo_x) * ui_sc, base_y * ui_sc, w * ui_sc, h * ui_sc);
+        NSRect bounds = self.bounds;
+        if (!NSIsEmptyRect(bounds)) {
+            CGFloat bx0 = NSMinX(bounds), by0 = NSMinY(bounds);
+            CGFloat bx1 = NSMaxX(bounds), by1 = NSMaxY(bounds);
+            CGFloat x0 = vr.origin.x < bx0 ? bx0 : (vr.origin.x > bx1 ? bx1 : vr.origin.x);
+            CGFloat x1 = (vr.origin.x + vr.size.width) < x0 ? x0 : ((vr.origin.x + vr.size.width) > bx1 ? bx1 : (vr.origin.x + vr.size.width));
+            CGFloat y0 = vr.origin.y < by0 ? by0 : (vr.origin.y > by1 ? by1 : vr.origin.y);
+            CGFloat y1 = (vr.origin.y + vr.size.height) < y0 ? y0 : ((vr.origin.y + vr.size.height) > by1 ? by1 : (vr.origin.y + vr.size.height));
+            vr = NSMakeRect(x0, y0, (x1 > x0) ? (x1 - x0) : 1.0, (y1 > y0) ? (y1 - y0) : vr.size.height);
+        }
+    } else {
+        UiImeCursor c = snap.ime_cursor;
+        double ui_sc = (double)snap.ui_scale;
+        double x = isfinite(c.x) ? (double)c.x : 0.0;
+        double y = isfinite(c.y) ? (double)c.y : 0.0;
+        double w = (isfinite(c.w) && c.w > 0.0f) ? (double)c.w : 1.0;
+        double h = (isfinite(c.h) && c.h > 0.0f) ? (double)c.h : 16.0;
+        vr = NSMakeRect(x * ui_sc, y * ui_sc, w * ui_sc, h * ui_sc);
+    }
+    text_context_snap_free(&snap);
     if (!self.window) return vr;
     NSRect wr = [self convertRect:vr toView:nil];
     return [self.window convertRectToScreen:wr];
 }
 
 - (NSUInteger)characterIndexForPoint:(NSPoint)point {
-    (void)point;
-    return NSNotFound;
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s) return NSNotFound;
+    TextContextSnap snap;
+    snapshot_text_context(s, &snap);
+    if (!snap.valid) {
+        text_context_snap_free(&snap);
+        return NSNotFound;
+    }
+    NSPoint vp = point;
+    if (self.window) {
+        NSRect sr = NSMakeRect(point.x, point.y, 0.0, 0.0);
+        NSRect wr = [self.window convertRectFromScreen:sr];
+        vp = [self convertPoint:wr.origin fromView:nil];
+    }
+    NSRect bounds = self.bounds;
+    if (!NSIsEmptyRect(bounds) && !NSPointInRect(vp, NSInsetRect(bounds, -1.0, -1.0))) {
+        text_context_snap_free(&snap);
+        return NSNotFound;
+    }
+    double ui_sc = (double)snap.ui_scale;
+    double lx = vp.x / ui_sc;
+    double ly = vp.y / ui_sc;
+    double base_x = isfinite(snap.ctx.x) ? (double)snap.ctx.x : 0.0;
+    double base_y = isfinite(snap.ctx.y) ? (double)snap.ctx.y : 0.0;
+    float size_pt = (isfinite(snap.ctx.size_pt) && snap.ctx.size_pt > 0.0f) ? snap.ctx.size_pt : 13.0f;
+    double h = (isfinite(snap.ctx.h) && snap.ctx.h > 0.0f) ? (double)snap.ctx.h : (double)size_pt;
+    if (!isfinite(lx) || !isfinite(ly) || ly < base_y - 1.0 || ly > base_y + h + 1.0) {
+        text_context_snap_free(&snap);
+        return NSNotFound;
+    }
+    NSUInteger result = NSNotFound;
+    TextContextEffective eff;
+    if (text_context_build_effective(&snap, &eff)) {
+        if (eff.len == 0u || !eff.bytes) {
+            result = NSNotFound;
+        } else if (s->metal) {
+            uint32_t scalar_count = 0u;
+            for (uint32_t i = 0u; i < eff.len; ) {
+                NSUInteger su16 = 0u;
+                uint32_t sb = utf8_scalar_step(eff.bytes, eff.len, i, &su16);
+                if (sb == 0u) break;
+                i += sb;
+                scalar_count++;
+            }
+            uint32_t stops = scalar_count + 1u;
+            enum { STACK_STOPS = 256 };
+            uint64_t stack_bytes[STACK_STOPS];
+            NSUInteger stack_u16[STACK_STOPS];
+            float stack_xs[STACK_STOPS];
+            uint64_t *bytes_arr = stack_bytes;
+            NSUInteger *u16_arr = stack_u16;
+            float *xs_arr = stack_xs;
+            bool heap_alloc = stops > STACK_STOPS;
+            if (heap_alloc) {
+                bytes_arr = (uint64_t *)malloc((size_t)stops * sizeof(uint64_t));
+                u16_arr = (NSUInteger *)malloc((size_t)stops * sizeof(NSUInteger));
+                xs_arr = (float *)malloc((size_t)stops * sizeof(float));
+            }
+            if (bytes_arr && u16_arr && xs_arr) {
+                uint32_t k = 0u;
+                NSUInteger u16_pos = 0u;
+                bytes_arr[0] = 0uLL;
+                u16_arr[0] = 0u;
+                for (uint32_t i = 0u; i < eff.len && k < scalar_count; ) {
+                    NSUInteger su16 = 0u;
+                    uint32_t sb = utf8_scalar_step(eff.bytes, eff.len, i, &su16);
+                    if (sb == 0u) break;
+                    i += sb;
+                    u16_pos += su16;
+                    k++;
+                    bytes_arr[k] = (uint64_t)i;
+                    u16_arr[k] = u16_pos;
+                }
+                uint32_t actual_stops = k + 1u;
+                uint64_t got = ui_metal_field_offsets(
+                    s->metal, eff.bytes, eff.len, size_pt, (uint64_t)snap.ctx.face,
+                    bytes_arr, (uint64_t)actual_stops, xs_arr, (uint64_t)actual_stops
+                );
+                if (got == (uint64_t)actual_stops && actual_stops >= 2u) {
+                    double local_x = lx - base_x;
+                    double min_x = (double)xs_arr[0];
+                    double max_x = (double)xs_arr[0];
+                    for (uint32_t j = 1u; j < actual_stops; j++) {
+                        if ((double)xs_arr[j] < min_x) min_x = (double)xs_arr[j];
+                        if ((double)xs_arr[j] > max_x) max_x = (double)xs_arr[j];
+                    }
+                    if (local_x < min_x - 1.0 || local_x > max_x + 1.0) {
+                        result = NSNotFound;
+                    } else if (local_x < min_x) {
+                        result = ((double)xs_arr[0] <= (double)xs_arr[actual_stops - 1u])
+                            ? u16_arr[0] : u16_arr[actual_stops - 1u];
+                    } else if (local_x >= max_x) {
+                        result = ((double)xs_arr[0] <= (double)xs_arr[actual_stops - 1u])
+                            ? u16_arr[actual_stops - 1u] : u16_arr[0];
+                    } else {
+                        for (uint32_t j = 0u; j + 1u < actual_stops; j++) {
+                            double a = (double)xs_arr[j];
+                            double b = (double)xs_arr[j + 1u];
+                            double lo = a <= b ? a : b;
+                            double hi = a <= b ? b : a;
+                            if (hi > lo && local_x >= lo && local_x < hi) {
+                                result = u16_arr[j];
+                                break;
+                            }
+                        }
+                        if (result == NSNotFound) {
+                            double best_d = fabs(local_x - (double)xs_arr[0]);
+                            NSUInteger best_u16 = u16_arr[0];
+                            for (uint32_t j = 1u; j < actual_stops; j++) {
+                                double d = fabs(local_x - (double)xs_arr[j]);
+                                if (d < best_d) { best_d = d; best_u16 = u16_arr[j]; }
+                            }
+                            result = best_u16;
+                        }
+                    }
+                }
+            }
+            if (heap_alloc) {
+                free(bytes_arr);
+                free(u16_arr);
+                free(xs_arr);
+            }
+        }
+        text_context_effective_free(&eff);
+    }
+    text_context_snap_free(&snap);
+    return result;
+}
+
+// --- macOS Services (NSServicesMenuRequestor) ---
+- (nullable id)validRequestorForSendType:(nullable NSPasteboardType)sendType
+                              returnType:(nullable NSPasteboardType)returnType {
+    if (sendType && !returnType && [sendType isEqualToString:NSPasteboardTypeString]) {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s) {
+            bool is_first_responder = (s->headless && !self.window)
+                ? true
+                : (self.window != nil && self.window.firstResponder == self);
+            if (is_first_responder) {
+                pthread_mutex_lock(&s->mu);
+                bool has_sel = false;
+                if (s->ime_preedit_len == 0u && s->text_ctx_valid && s->text_ctx_buf && s->text_ctx_len > 0u) {
+                    uint32_t s0 = s->text_ctx.sel_start <= s->text_ctx_len ? s->text_ctx.sel_start : s->text_ctx_len;
+                    uint32_t s1 = s->text_ctx.sel_end <= s->text_ctx_len ? s->text_ctx.sel_end : s->text_ctx_len;
+                    has_sel = (s1 > s0);
+                }
+                pthread_mutex_unlock(&s->mu);
+                if (has_sel) return self;
+            }
+        }
+    }
+    return [super validRequestorForSendType:sendType returnType:returnType];
+}
+
+- (BOOL)writeSelectionToPasteboard:(NSPasteboard *)pboard
+                             types:(NSArray<NSPasteboardType> *)types {
+    if (!pboard || ![types containsObject:NSPasteboardTypeString]) return NO;
+    uint8_t stack_buf[UI_IME_BUF_CAP];
+    uint8_t *heap_buf = NULL;
+    const uint8_t *copy_src = NULL;
+    uint32_t copy_len = 0u;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (!s) return NO;
+        bool is_first_responder = (s->headless && !self.window)
+            ? true
+            : (self.window != nil && self.window.firstResponder == self);
+        if (!is_first_responder) return NO;
+        pthread_mutex_lock(&s->mu);
+        if (s->ime_preedit_len == 0u && s->text_ctx_valid && s->text_ctx_buf && s->text_ctx_len > 0u) {
+            uint32_t s0 = s->text_ctx.sel_start <= s->text_ctx_len ? s->text_ctx.sel_start : s->text_ctx_len;
+            uint32_t s1 = s->text_ctx.sel_end <= s->text_ctx_len ? s->text_ctx.sel_end : s->text_ctx_len;
+            if (s1 > s0) {
+                uint32_t n = s1 - s0;
+                if (n <= sizeof(stack_buf)) {
+                    memcpy(stack_buf, s->text_ctx_buf + s0, (size_t)n);
+                    copy_src = stack_buf;
+                    copy_len = n;
+                } else {
+                    heap_buf = (uint8_t *)malloc((size_t)n);
+                    if (heap_buf) {
+                        memcpy(heap_buf, s->text_ctx_buf + s0, (size_t)n);
+                        copy_src = heap_buf;
+                        copy_len = n;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+    }
+    if (!copy_src || copy_len == 0u) {
+        free(heap_buf);
+        return NO;
+    }
+    NSString *selected = [[NSString alloc] initWithBytes:copy_src
+                                                  length:(NSUInteger)copy_len
+                                                encoding:NSUTF8StringEncoding];
+    free(heap_buf);
+    if (!selected || selected.length == 0u) return NO;
+    [pboard clearContents];
+    return [pboard setString:selected forType:NSPasteboardTypeString];
 }
 
 // --- Standard Cocoa Edit responder actions & validation (menu bar -> synthetic EV_KEY) ---
@@ -1870,13 +3055,33 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
         ? true
         : (self.window != nil && self.window.firstResponder == self);
     if (!is_first_responder) return NO;
-    if (action == @selector(copy:)) return YES;
     pthread_mutex_lock(&s->mu);
-    bool enabled = (action == @selector(delete:))
-        ? shell_can_delete_selection_locked(s)
-        : ((s->ime_cursor.active != 0u) || (s->ime_preedit_len > 0u));
+    bool has_ctx = s->text_ctx_valid;
+    UiTextContext tc = s->text_ctx;
+    uint32_t tc_len = s->text_ctx_len;
+    bool composing = s->ime_preedit_len > 0u;
+    bool can_delete = shell_can_delete_selection_locked(s);
+    bool ime_focused = (s->ime_cursor.active != 0u) || composing;
     pthread_mutex_unlock(&s->mu);
-    return enabled ? YES : NO;
+    if (has_ctx) {
+        uint32_t s0 = tc.sel_start <= tc_len ? tc.sel_start : tc_len;
+        uint32_t s1 = tc.sel_end <= tc_len ? tc.sel_end : tc_len;
+        bool has_sel = !composing && (s1 > s0);
+        bool editable = (tc.flags & UI_TEXT_CTX_EDITABLE) != 0u;
+        bool can_undo = editable && ((tc.flags & UI_TEXT_CTX_CAN_UNDO) != 0u);
+        bool can_redo = editable && ((tc.flags & UI_TEXT_CTX_CAN_REDO) != 0u);
+        if (action == @selector(undo:))      return can_undo ? YES : NO;
+        if (action == @selector(redo:))      return can_redo ? YES : NO;
+        if (action == @selector(cut:))       return (editable && has_sel) ? YES : NO;
+        if (action == @selector(copy:))      return has_sel ? YES : NO;
+        if (action == @selector(paste:))     return editable ? YES : NO;
+        if (action == @selector(selectAll:)) return editable ? YES : NO;
+        if (action == @selector(delete:))    return can_delete ? YES : NO;
+        return NO;
+    }
+    if (action == @selector(copy:)) return YES;
+    if (action == @selector(delete:)) return can_delete ? YES : NO;
+    return ime_focused ? YES : NO;
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
@@ -1930,7 +3135,10 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
                 .b = (int32_t)kVK_Delete,
                 .t_ns = ts,
             });
-            if (pushed) s->ime_cursor.sel_end = s->ime_cursor.sel_start;
+            if (pushed) {
+                if (s->text_ctx_valid) s->text_ctx.sel_end = s->text_ctx.sel_start;
+                s->ime_cursor.sel_end = s->ime_cursor.sel_start;
+            }
         }
         pthread_mutex_unlock(&s->mu);
         wake = pushed && !s->headless && !tl_live_poll.in_appkit_send;
@@ -2336,6 +3544,7 @@ static void ensure_app_initialized(NSString *title) {
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
     build_native_menus(g_app_delegate, title);
+    [NSApp registerServicesMenuSendTypes:@[NSPasteboardTypeString] returnTypes:@[]];
     [NSApp finishLaunching];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
@@ -4462,6 +5671,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         s->ime_preedit_sel_start = 0u;
         s->ime_preedit_sel_end = 0u;
         s->ime_preedit[0] = '\0';
+        s->ime_saved_sel_valid = false;
         s->ime_had_preedit = false;
         s->ime_key_repeat = false;
     }
@@ -4472,6 +5682,98 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         }
     }
     return 1u;
+}
+
+uint64_t blood_ui_set_text_context(uint64_t host, const UiTextContext *ctx, uint64_t ctx_len,
+                                   const uint8_t *text, uint64_t text_len) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    if (ctx_len == 0uLL) {
+        pthread_mutex_lock(&s->mu);
+        if (s->text_ctx_valid) inbox_drop_queued_selects_locked(s);
+        s->text_ctx = (UiTextContext){ 0 };
+        s->text_ctx_valid = false;
+        s->text_ctx_len = 0u;
+        s->ime_saved_sel_valid = false;
+        if (s->text_ctx_cap > UI_TEXT_CTX_KEEP_CAP) {
+            free(s->text_ctx_buf);
+            s->text_ctx_buf = NULL;
+            s->text_ctx_cap = 0u;
+        } else if (s->text_ctx_buf) {
+            s->text_ctx_buf[0] = 0u;
+        }
+        pthread_mutex_unlock(&s->mu);
+        return 1uLL;
+    }
+    if (!ctx || (text_len > 0uLL && !text)) return 0uLL;
+    if (text_len > (uint64_t)UI_TEXT_CTX_MAX_BYTES) {
+        // Reject oversized (>1 MiB) text rather than clamping offsets to mismatched positions.
+        pthread_mutex_lock(&s->mu);
+        if (s->text_ctx_valid) inbox_drop_queued_selects_locked(s);
+        s->text_ctx = (UiTextContext){ 0 };
+        s->text_ctx_valid = false;
+        s->text_ctx_len = 0u;
+        s->ime_saved_sel_valid = false;
+        if (s->text_ctx_cap > UI_TEXT_CTX_KEEP_CAP) {
+            free(s->text_ctx_buf);
+            s->text_ctx_buf = NULL;
+            s->text_ctx_cap = 0u;
+        } else if (s->text_ctx_buf) {
+            s->text_ctx_buf[0] = 0u;
+        }
+        pthread_mutex_unlock(&s->mu);
+        return 0uLL;
+    }
+    UiTextContext next = ctx[0];
+    uint32_t copy_len = 0u;
+    if (text_len > 0uLL) {
+        copy_len = (uint32_t)ui_utf8_clamp(text, (size_t)text_len, (size_t)text_len);
+    }
+    if (next.sel_start > copy_len) next.sel_start = copy_len;
+    if (next.sel_end > copy_len) next.sel_end = copy_len;
+    if (next.sel_start > next.sel_end) {
+        uint32_t tmp = next.sel_start;
+        next.sel_start = next.sel_end;
+        next.sel_end = tmp;
+    }
+    if (copy_len > 0u) {
+        uint32_t raw_s = next.sel_start;
+        uint32_t raw_e = next.sel_end;
+        next.sel_start = utf8_snap_scalar_down(text, copy_len, raw_s);
+        next.sel_end = (raw_e > raw_s)
+            ? utf8_snap_scalar_up(text, copy_len, raw_e)
+            : next.sel_start;
+    }
+    pthread_mutex_lock(&s->mu);
+    if (s->text_ctx_valid && next.id != s->text_ctx.id) {
+        inbox_drop_queued_selects_locked(s);
+        s->ime_preedit_len = 0u;
+        s->ime_preedit_sel_start = 0u;
+        s->ime_preedit_sel_end = 0u;
+        s->ime_preedit[0] = '\0';
+    }
+    if (copy_len + 1u > s->text_ctx_cap) {
+        uint32_t new_cap = s->text_ctx_cap > 0u ? s->text_ctx_cap : 64u;
+        while (new_cap < copy_len + 1u) {
+            if (new_cap >= UI_TEXT_CTX_MAX_BYTES + 1u) { new_cap = copy_len + 1u; break; }
+            new_cap = new_cap > ((UI_TEXT_CTX_MAX_BYTES + 1u) / 2u) ? (copy_len + 1u) : (new_cap * 2u);
+        }
+        uint8_t *grown = (uint8_t *)realloc(s->text_ctx_buf, (size_t)new_cap);
+        if (!grown) {
+            pthread_mutex_unlock(&s->mu);
+            return 0uLL;
+        }
+        s->text_ctx_buf = grown;
+        s->text_ctx_cap = new_cap;
+    }
+    if (copy_len > 0u) memcpy(s->text_ctx_buf, text, (size_t)copy_len);
+    s->text_ctx_buf[copy_len] = 0u;
+    s->text_ctx = next;
+    s->text_ctx_len = copy_len;
+    s->text_ctx_valid = true;
+    s->ime_saved_sel_valid = false;
+    pthread_mutex_unlock(&s->mu);
+    return 1uLL;
 }
 
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
@@ -4964,6 +6266,11 @@ static void finish_close_shell(MacShell *s) {
     free(s->overlay_hits_heap);
     s->overlay_hits_heap = NULL;
     s->overlay_hits_len = 0u;
+    free(s->text_ctx_buf);
+    s->text_ctx_buf = NULL;
+    s->text_ctx_len = 0u;
+    s->text_ctx_cap = 0u;
+    s->text_ctx_valid = false;
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->a11y_mu);
@@ -5042,10 +6349,21 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->left_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
+    s->text_ctx = (UiTextContext){ 0 };
+    s->text_ctx_valid = false;
+    s->text_ctx_len = 0u;
+    if (s->text_ctx_cap > UI_TEXT_CTX_KEEP_CAP) {
+        free(s->text_ctx_buf);
+        s->text_ctx_buf = NULL;
+        s->text_ctx_cap = 0u;
+    } else if (s->text_ctx_buf) {
+        s->text_ctx_buf[0] = 0u;
+    }
     s->ime_preedit_len = 0u;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;
     s->ime_preedit[0] = '\0';
+    s->ime_saved_sel_valid = false;
     s->ime_commits = (UiImeCommitQueue){ 0 };
     s->ime_handled_key = false;
     s->ime_in_key = false;

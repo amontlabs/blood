@@ -101,9 +101,15 @@ pub enum Input {
     Pan { x: f32, y: f32, dy: f32 }
     Key { key: ui.KeyIn, mods: ui.Mods = ui.Mods {} }
     /// Active IME preedit updated in the focused field; an empty `text` clears composition.
-    Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
-    /// Committed text for the focused field (`composed` is true when IME preedit preceded it).
-    Commit { text: str, composed: bool = false }
+    /// When `guarded` is true, the event is paired with a preceding `Select` and dropped if that
+    /// selection was rejected.
+    Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32, guarded: bool = false }
+    /// Committed text for the focused field (`composed` is true when IME preedit preceded it;
+    /// `guarded` is true when paired with a preceding `Select` and dropped if that selection was rejected).
+    Commit { text: str, composed: bool = false, guarded: bool = false }
+    /// Host-requested selection update for the focused field (`start`/`end` in UTF-8 bytes,
+    /// `rev_lo` = low 32 bits of the field revision the host observed; stale revisions are dropped).
+    Select { start: u32, end: u32, rev_lo: u32 }
     /// Drop pointer capture without committing a click (blur or pointer cancellation).
     Cancel
     /// Focus or activate an enabled control in the last presented frame by stable identity.
@@ -1257,6 +1263,7 @@ priv fn can_reuse_shown_pose<Msg>(
         && w.slab.shown.id.len() == n
         && w.slab.shown.exiting_from.to_u64() == n
         && !w.slab.shown.cancel_ime
+        && !w.slab.shown.text_context_resync
         && !w.slab.shown.scrolling
         && !w.slab.shown.moving
         && !w.slab.shown.bounds_settled
@@ -1282,6 +1289,7 @@ priv fn can_reuse_shown_pose<Msg>(
         && w.eph.pointer_focus == w.last_commit_pointer_focus
         && (!w.slab.v.reads_hover || w.eph.hover == w.slab.v.hovered)
         && !w.eph.cancel_ime
+        && !w.eph.text_context_resync
         && w.eph.caret is .None
         && w.eph.selection is .None
         && w.eph.preedit is .None
@@ -1344,6 +1352,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             && !w.slab.prev.moving
             && !w.slab.prev.bounds_settled
             && !w.slab.prev.cancel_ime
+            && !w.slab.prev.text_context_resync
             && !w.slab.prev.has_hover_effects
             && w.last_projects_paint == projects_paint
             && w.eph.voice == w.a11y.voice
@@ -1444,6 +1453,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                 && !w.slab.shown.scrolling
                 && !w.slab.shown.bounds_settled
                 && !w.slab.shown.cancel_ime
+                && !w.slab.shown.text_context_resync
                 && w.slab.shown.id.len() == w.slab.v.decl.len()
                 && w.slab.shown.exiting_from.to_u64() == w.slab.shown.id.len()
                 && w.slab.shown.id.len() > 0u64
@@ -1470,6 +1480,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         w.slab.ran.push(ui.engine.Phase.Paint)
         ui.engine.Backend.present(mut shell, w.slab.v.decl, w.slab.shown, w.slab.out, kind)
         w.eph.cancel_ime = false
+        w.eph.text_context_resync = false
         if w.auto_confirm {
             let prev_stamp = w.latch.routes().stamp
             w.routing.publish(mut w.latch)
@@ -1988,8 +1999,9 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise }
         ui.Input.Pan { x, y, dy } => ui.Input.Pan { x, y, dy }
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
-        ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
-        ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
+        ui.Input.Preedit { text, cursor_start, cursor_end, guarded } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end, guarded }
+        ui.Input.Commit { text, composed, guarded } => ui.Input.Commit { text: text.clone(), composed, guarded }
+        ui.Input.Select { start, end, rev_lo } => ui.Input.Select { start, end, rev_lo }
         ui.Input.Cancel => ui.Input.Cancel
         ui.Input.Focus { id } => ui.Input.Focus { id }
         ui.Input.Activate { id } => ui.Input.Activate { id }
@@ -2542,8 +2554,10 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
             let plan = ui.input_begin(mut w, ev, d.input_serial)
             return apply_input_plan(mut d, mut w, move plan)
         }
-        ui.Input.Preedit { text, cursor_end, .. } => {
+        ui.Input.Preedit { text, cursor_end, guarded, .. } => {
+            if guarded && w.eph.select_dropped { return .Done }
             if focused_input_target(w) is .Some((tgt, rect)) {
+                w.eph.select_dropped = false
                 w.input_stashed = .Some(clone_input(ev))
                 let meta = d.input_meta
                 return start_probe(mut d, mut w, tgt.owner.key, .Composing { key: tgt.owner.key, empty: text.is_empty() }, make_focus_ev(.Composing { text: text.clone(), caret: cursor_end.to_u64() }, rect, meta.mods, meta.time_ns))
@@ -2551,8 +2565,10 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
             let plan = ui.input_begin(mut w, ev, d.input_serial)
             return apply_input_plan(mut d, mut w, move plan)
         }
-        ui.Input.Commit { text, .. } => {
+        ui.Input.Commit { text, guarded, .. } => {
+            if guarded && w.eph.select_dropped { return .Done }
             if !text.is_empty() && focused_input_target(w) is .Some((tgt, rect)) {
+                w.eph.select_dropped = false
                 w.input_stashed = .Some(clone_input(ev))
                 let meta = d.input_meta
                 return start_probe(mut d, mut w, tgt.owner.key, .CommitText { key: tgt.owner.key }, make_focus_ev(.Text { text: text.clone() }, rect, meta.mods, meta.time_ns))
@@ -4011,6 +4027,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
     w.hover_only_paint = false
     let (need, action): (ui.engine.FrameKind, InputAction<Msg>) = match ev {
         ui.Input.Up { x, y } => {
+            w.eph.select_dropped = false
             if serial != w.eph.grip_serial { return .Skip }
             let prev_x = w.eph.pointer_x
             let prev_y = w.eph.pointer_y
@@ -4044,6 +4061,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             return .Ready { need: paint_if(released || flushed), action: .Done }
         }
         ui.Input.Activate { id } => {
+            w.eph.select_dropped = false
             let act: InputAction<Msg> = if w.control(id) is .Some(p) {
                 match take_pick_msg(mut w, p) {
                     .Some(msg) => .Send { msg: move msg }
@@ -4087,6 +4105,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
         }
         ui.Input.Down { x, y } => {
+            w.eph.select_dropped = false
             clear_pending_focus(mut w)
             let prev_drag = w.eph.drag
             let prev_x = w.eph.pointer_x
@@ -4136,6 +4155,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             (down_need, .Done)
         }
         ui.Input.Cancel => {
+            w.eph.select_dropped = false
             let active_drag = w.eph.drag
             w.eph.drag = .None
             let released = w.eph.press_to(ui.Id.none())
@@ -4161,6 +4181,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
         ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
         ui.Input.Key { key, mods } => {
+            w.eph.select_dropped = false
             let reveal = w.eph.pointer_focus
             w.eph.pointer_focus = false
             let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound_key_slot(w, key, mods) is .Some((b, i)) {
@@ -4171,17 +4192,36 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.key_handled = !(kn is .Idle && act is .Done)
             (kn.join(paint_if(reveal)), move act)
         }
-        ui.Input.Preedit { text, cursor_start, cursor_end } => {
-            (paint_if(ui.engine.field_preedit(mut w, text, cursor_start, cursor_end)), .Done)
-        }
-        ui.Input.Commit { text, composed } => {
-            let prep = ui.engine.field_commit(mut w, text, composed)
-            match move prep.pending {
-                .Some(p) => (ui.engine.FrameKind.Idle, .Commit { pending: move p, had: prep.had })
-                .None => (paint_if(prep.had), .Done)
+        ui.Input.Preedit { text, cursor_start, cursor_end, guarded } => {
+            w.eph.text_context_resync = true
+            if guarded && w.eph.select_dropped {
+                (ui.engine.FrameKind.Idle, .Done)
+            } else {
+                w.eph.select_dropped = false
+                (paint_if(ui.engine.field_preedit(mut w, text, cursor_start, cursor_end)), .Done)
             }
         }
+        ui.Input.Commit { text, composed, guarded } => {
+            w.eph.text_context_resync = true
+            if guarded && w.eph.select_dropped {
+                (ui.engine.FrameKind.Idle, .Done)
+            } else {
+                w.eph.select_dropped = false
+                let prep = ui.engine.field_commit(mut w, text, ui.engine.CommitFlags { composed, guarded })
+                match move prep.pending {
+                    .Some(p) => (ui.engine.FrameKind.Idle, .Commit { pending: move p, had: prep.had })
+                    .None => (paint_if(prep.had), .Done)
+                }
+            }
+        }
+        ui.Input.Select { start, end, rev_lo } => {
+            w.eph.text_context_resync = true
+            let (accepted, changed) = ui.engine.field_select(mut w, start, end, rev_lo)
+            w.eph.select_dropped = !accepted
+            (paint_if(changed), .Done)
+        }
         ui.Input.Focus { id } => {
+            w.eph.select_dropped = false
             if id.is_none() {
                 clear_pending_focus(mut w)
                 (paint_if(focus_button(mut w.eph, ui.Id.none())), .Done)

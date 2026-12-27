@@ -1282,6 +1282,9 @@ pub struct Shown {
     text_cuts: Vec<ui.engine.TextCutAt> = []
     field_preedit_node: u32 = ui.NO_NODE
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    text_context: ui.TextContext = ui.TextContext.inactive()
+    text_context_at: u32 = 0u32
+    text_context_len: u32 = 0u32
     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
     /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
     fade_texts: Vec<ui.engine.FadeText> = []
@@ -1310,6 +1313,8 @@ pub struct Shown {
     /// True when any live node in this committed frame declares `hover_opacity`, `pressed_opacity`, or `inherit_hover`.
     has_hover_effects: bool = false
     cancel_ime: bool = false
+    /// Forces `ShellCore.encode` to mark `text_context_dirty` after `Commit`/`Select`/`Preedit`.
+    text_context_resync: bool = false
     moving: bool = false
     /// A sprung scroll is still settling, whatever any other track is doing.
     scrolling: bool = false
@@ -1381,10 +1386,14 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.ghost_bytes_from = 0u32
     s.field_preedit_node = ui.NO_NODE
     s.ime_cursor = ui.ImeCursor.inactive()
+    s.text_context = ui.TextContext.inactive()
+    s.text_context_at = 0u32
+    s.text_context_len = 0u32
     s.focus_anchor = ui.NO_NODE
     s.focus_visible = false
     s.has_hover_effects = false
     s.cancel_ime = false
+    s.text_context_resync = false
     s.moving = false
     s.scrolling = false
     s.bounds_settled = false

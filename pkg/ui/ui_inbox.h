@@ -3,8 +3,9 @@
 // - EV_UP, UI_EV_KEY_UP, and UI_EV_COMMIT make room when saturated by evicting the oldest
 //   lowest-rank non-protected event: Rank 1 ephemeral, Rank 2 ordinary discrete, Rank 3 other
 //   stateful, preserving exact FIFO order of survivors.
-// - Protected (Rank 0): EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, EV_QUIT, EV_RESIZE,
-//   UI_EV_PREEDIT with mods == 0 (a clear boundary paired with UI_EV_COMMIT), and every
+// - Protected (Rank 0): EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, EV_QUIT, EV_RESIZE, UI_EV_REOPEN,
+//   UI_EV_SELECT, UI_EV_PREEDIT with mods == 0 (a clear boundary paired with UI_EV_COMMIT) or
+//   UI_PREEDIT_GUARDED (paired with UI_EV_SELECT), and every
 //   unknown/custom event kind (fail-closed: never evicted, including one-shot FD watch wakes
 //   such as ui.app.FD_WAKE_EVENT_KIND). If all cap - 1 slots are already protected,
 //   ui_inbox_evict_one returns false without dropping any protected event (so
@@ -34,6 +35,7 @@ static inline bool ui_inbox_is_never_drop(uint32_t kind) {
         case UI_EV_KEY_UP:
         case UI_EV_COMMIT:
         case UI_EV_REOPEN:
+        case UI_EV_SELECT:
         case UI_INBOX_EV_QUIT:
             return true;
         default:
@@ -51,9 +53,10 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
         case UI_INBOX_EV_QUIT:
         case UI_INBOX_EV_RESIZE:
         case UI_EV_REOPEN:
+        case UI_EV_SELECT:
             return 0u;
         case UI_EV_PREEDIT:
-            return ev.mods == 0u ? 0u : 1u;
+            return ((ev.mods & UI_PREEDIT_LEN_MASK) == 0u || (ev.mods & UI_PREEDIT_GUARDED) != 0u) ? 0u : 1u;
         case UI_INBOX_EV_TICK:
         case UI_INBOX_EV_MOVE:
         case UI_INBOX_EV_SCROLL:

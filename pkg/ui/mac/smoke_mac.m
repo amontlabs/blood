@@ -23,6 +23,7 @@
 #import <AppKit/NSEvent.h>
 #import <AppKit/NSMenu.h>
 #import <AppKit/NSMenuItem.h>
+#import <AppKit/NSPasteboard.h>
 #import <AppKit/NSTextInputClient.h>
 #import <AppKit/NSTextView.h>
 #import <AppKit/NSUserInterfaceValidation.h>
@@ -5018,6 +5019,792 @@ static bool verify_edit_responder(void) {
         return ok;
     }
 }
+
+static bool verify_text_context(void) {
+    @autoreleasepool {
+        static const char title[] = "text-context-test";
+        uint64_t h = blood_ui_open(320, 180, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+        if (!h) {
+            fprintf(stderr, "text_context failed: blood_ui_open returned 0\n");
+            return false;
+        }
+        NSWindow *win = (__bridge NSWindow *)blood_mac_nswindow(h);
+        Class mvCls = NSClassFromString(@"UiMetalView");
+        NSView<NSTextInputClient> *mv = nil;
+        if (win && mvCls) {
+            for (NSView *sub in win.contentView.subviews) {
+                if ([sub isKindOfClass:mvCls]) { mv = (NSView<NSTextInputClient> *)sub; break; }
+            }
+        }
+        if (!win || !mv) {
+            fprintf(stderr, "text_context failed: missing NSWindow or UiMetalView\n");
+            blood_ui_close(h);
+            return false;
+        }
+        (void)[win makeFirstResponder:mv];
+        smoke_drain_all_events(h);
+
+        bool ok = true;
+
+        // 1. Input validation, >1 MiB rejection, and UTF-8 scalar boundary snapping on blood_ui_set_text_context.
+        UiTextContext bad = { .id = 1uLL };
+        ok = ok && blood_ui_set_text_context(0uLL, &bad, 1u, (const uint8_t *)"a", 1u) == 0uLL;
+        ok = ok && blood_ui_set_text_context(h, NULL, 1u, (const uint8_t *)"a", 1u) == 0uLL;
+        ok = ok && blood_ui_set_text_context(h, &bad, 1u, NULL, 1u) == 0uLL;
+        ok = ok && blood_ui_set_text_context(h, NULL, 0u, NULL, 0u) == 1uLL;
+        ok = ok && blood_ui_set_text_context(h, &bad, 1u, (const uint8_t *)"a", (1uLL << 20) + 1uLL) == 0uLL;
+        ok = ok && [mv selectedRange].location == NSNotFound;
+        if (!ok) {
+            fprintf(stderr, "text_context failed: argument validation\n");
+            blood_ui_close(h);
+            return false;
+        }
+
+        // 2. Press-and-hold accent: "e" followed by insertText:@"é" replacementRange:{0, 1}
+        //    queues UI_EV_SELECT(0, 1, rev_lo) right before guarded UI_EV_COMMIT("é").
+        const uint8_t e_bytes[] = "e";
+        UiTextContext ctx_e = {
+            .id = 101uLL, .rev = 7uLL,
+            .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+            .sel_start = 1u, .sel_end = 1u, .face = 0u,
+            .flags = UI_TEXT_CTX_EDITABLE,
+        };
+        ok = ok && blood_ui_set_text_context(h, &ctx_e, 1u, e_bytes, 1u) == 1uLL;
+        smoke_drain_all_events(h);
+        [mv insertText:@"\u00E9" replacementRange:NSMakeRange(0, 1)];
+        HostEvent evs[16] = { 0 };
+        uint64_t n = blood_ui_poll(h, 0, evs, 16);
+        uint8_t com[1024] = { 0 };
+        uint64_t clen = blood_ui_ime_commit(h, com, sizeof(com));
+        if (!(n == 2uLL &&
+              evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 1 && evs[0].mods == 7u &&
+              evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+              clen == 2uLL && memcmp(com, "\xC3\xA9", 2) == 0)) {
+            fprintf(stderr, "text_context failed: accent replacementRange n=%llu k0=%u(%d..%d,m=%u) k1=%u(m=%u) clen=%llu\n",
+                    (unsigned long long)n, evs[0].kind, evs[0].a, evs[0].b, evs[0].mods,
+                    evs[1].kind, evs[1].mods, (unsigned long long)clen);
+            ok = false;
+        }
+
+        // 2b. Back-to-back "e" then "é" {0,1} in ONE tick (no Blood poll between calls) resolves
+        //     via optimistic host sync to [COMMIT("e"), SELECT(0,1,rev+1), COMMIT("é", GUARDED)].
+        if (ok) {
+            UiTextContext ctx_empty = {
+                .id = 101uLL, .rev = 10uLL,
+                .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+                .sel_start = 0u, .sel_end = 0u, .face = 0u,
+                .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &ctx_empty, 1u, (const uint8_t *)"", 0u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"e" replacementRange:NSMakeRange(NSNotFound, 0)];
+            [mv insertText:@"\u00E9" replacementRange:NSMakeRange(0, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            uint8_t c0[16] = { 0 }, c1[16] = { 0 };
+            uint64_t l0 = blood_ui_ime_commit(h, c0, sizeof(c0));
+            uint64_t l1 = blood_ui_ime_commit(h, c1, sizeof(c1));
+            NSAttributedString *opt_e = [mv attributedSubstringForProposedRange:NSMakeRange(0, 1) actualRange:NULL];
+            if (!(n == 3uLL &&
+                  evs[0].kind == UI_EV_COMMIT && evs[0].mods == 0u && l0 == 1uLL && c0[0] == 'e' &&
+                  evs[1].kind == UI_EV_SELECT && evs[1].a == 0 && evs[1].b == 1 && evs[1].mods == 11u &&
+                  evs[2].kind == UI_EV_COMMIT && evs[2].mods == UI_COMMIT_GUARDED &&
+                  l1 == 2uLL && memcmp(c1, "\xC3\xA9", 2) == 0 &&
+                  opt_e && [opt_e.string isEqualToString:@"\u00E9"])) {
+                fprintf(stderr, "text_context failed: back-to-back one-tick accent n=%llu k0=%u k1=%u(m=%u) k2=%u\n",
+                        (unsigned long long)n, evs[0].kind, evs[1].kind, evs[1].mods, evs[2].kind);
+                ok = false;
+            }
+        }
+
+        // 2c. Combining mark "ae\u0301" and Devanagari "कि" mid-grapheme outward expansion:
+        //     replacing 'e' {1,1} with 'o' selects [1..4) and commits "o\u0301" -> "ao\u0301".
+        if (ok) {
+            const uint8_t comb_bytes[] = "ae\xCC\x81";
+            UiTextContext ctx_comb = {
+                .id = 105uLL, .rev = 3uLL,
+                .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+                .sel_start = 4u, .sel_end = 4u, .face = 0u,
+                .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &ctx_comb, 1u, comb_bytes, 4u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"o" replacementRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            NSAttributedString *opt_comb = [mv attributedSubstringForProposedRange:NSMakeRange(0, 3) actualRange:NULL];
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 4 && evs[0].mods == 3u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+                  clen == 3uLL && memcmp(com, "o\xCC\x81", 3) == 0 &&
+                  opt_comb && [opt_comb.string isEqualToString:@"ao\u0301"])) {
+                fprintf(stderr, "text_context failed: combining mark expansion n=%llu sel=%d..%d clen=%llu\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, (unsigned long long)clen);
+                ok = false;
+            }
+
+            // Devanagari "कि" (\xE0\xA4\x95 + \xE0\xA4\xBF): replacing vowel sign {1,1} with U+0940 preserves base "क".
+            const uint8_t dev_bytes[] = "\xE0\xA4\x95\xE0\xA4\xBF";
+            UiTextContext ctx_dev = ctx_comb;
+            ctx_dev.id = 106uLL; ctx_dev.rev = 5uLL; ctx_dev.sel_start = 6u; ctx_dev.sel_end = 6u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_dev, 1u, dev_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"\u0940" replacementRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 6 && evs[0].mods == 5u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+                  clen == 6uLL && memcmp(com, "\xE0\xA4\x95\xE0\xA5\x80", 6) == 0)) {
+                fprintf(stderr, "text_context failed: Devanagari expansion n=%llu sel=%d..%d clen=%llu\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, (unsigned long long)clen);
+                ok = false;
+            }
+
+            // Thai "กำ" (U+0E01 + U+0E33) and Lao "ກຳ" (U+0E81 + U+0EB3): replacing sara am / am preserves base consonant.
+            const uint8_t thai_bytes[] = "\xE0\xB8\x81\xE0\xB8\xB3";
+            UiTextContext ctx_thai = ctx_dev;
+            ctx_thai.id = 109uLL; ctx_thai.rev = 6uLL; ctx_thai.sel_start = 6u; ctx_thai.sel_end = 6u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_thai, 1u, thai_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"\u0E32" replacementRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 6 && evs[0].mods == 6u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+                  clen == 6uLL && memcmp(com, "\xE0\xB8\x81\xE0\xB8\xB2", 6) == 0)) {
+                fprintf(stderr, "text_context failed: Thai expansion n=%llu sel=%d..%d clen=%llu\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, (unsigned long long)clen);
+                ok = false;
+            }
+
+            const uint8_t lao_bytes[] = "\xE0\xBA\x81\xE0\xBA\xB3";
+            UiTextContext ctx_lao = ctx_dev;
+            ctx_lao.id = 110uLL; ctx_lao.rev = 7uLL; ctx_lao.sel_start = 6u; ctx_lao.sel_end = 6u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_lao, 1u, lao_bytes, 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"\u0EB2" replacementRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 6 && evs[0].mods == 7u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+                  clen == 6uLL && memcmp(com, "\xE0\xBA\x81\xE0\xBA\xB2", 6) == 0)) {
+                fprintf(stderr, "text_context failed: Lao expansion n=%llu sel=%d..%d clen=%llu\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, (unsigned long long)clen);
+                ok = false;
+            }
+
+            // ZWNJ (U+200C) and Prepend (U+0600) align with UAX #29 clusters.
+            const uint8_t zwnj_bytes[] = "a\xE2\x80\x8C" "b";
+            UiTextContext ctx_zwnj = ctx_dev;
+            ctx_zwnj.id = 111uLL; ctx_zwnj.rev = 8uLL; ctx_zwnj.sel_start = 5u; ctx_zwnj.sel_end = 5u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_zwnj, 1u, zwnj_bytes, 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"x" replacementRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 4 && evs[0].mods == 8u &&
+                  evs[1].kind == UI_EV_COMMIT && clen == 2uLL && memcmp(com, "ax", 2) == 0)) {
+                fprintf(stderr, "text_context failed: ZWNJ expansion n=%llu sel=%d..%d clen=%llu\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, (unsigned long long)clen);
+                ok = false;
+            }
+
+            const uint8_t prep_bytes[] = "\xD8\x80" "1";
+            UiTextContext ctx_prep = ctx_dev;
+            ctx_prep.id = 112uLL; ctx_prep.rev = 9uLL; ctx_prep.sel_start = 3u; ctx_prep.sel_end = 3u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_prep, 1u, prep_bytes, 3u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"2" replacementRange:NSMakeRange(1, 1)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 3 && evs[0].mods == 9u &&
+                  evs[1].kind == UI_EV_COMMIT && clen == 3uLL && memcmp(com, "\xD8\x80" "2", 3) == 0)) {
+                fprintf(stderr, "text_context failed: Prepend expansion n=%llu sel=%d..%d clen=%llu\n",
+                        (unsigned long long)n, evs[0].a, evs[0].b, (unsigned long long)clen);
+                ok = false;
+            }
+        }
+
+        // 2d. >1,023-byte replacement splits across guarded UTF-8 chunks without destroying text;
+        //     >16 KiB oversized replacement fails closed before pushing UI_EV_SELECT.
+        if (ok) {
+            UiTextContext ctx_big_rep = {
+                .id = 107uLL, .rev = 20uLL,
+                .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+                .sel_start = 5u, .sel_end = 5u, .face = 0u,
+                .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &ctx_big_rep, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            NSMutableString *s1500 = [NSMutableString stringWithCapacity:1500];
+            for (int i = 0; i < 1500; i++) [s1500 appendString:@"x"];
+            [mv insertText:s1500 replacementRange:NSMakeRange(0, 5)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            uint8_t ch0[1024] = { 0 }, ch1[1024] = { 0 };
+            uint64_t cl0 = blood_ui_ime_commit(h, ch0, sizeof(ch0));
+            uint64_t cl1 = blood_ui_ime_commit(h, ch1, sizeof(ch1));
+            if (!(n == 3uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 0 && evs[0].b == 5 && evs[0].mods == 20u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED && cl0 == 1023uLL &&
+                  evs[2].kind == UI_EV_COMMIT && evs[2].mods == UI_COMMIT_GUARDED && cl1 == 477uLL &&
+                  [mv selectedRange].location == 1500u)) {
+                fprintf(stderr, "text_context failed: 1500-byte chunked replacement n=%llu cl0=%llu cl1=%llu\n",
+                        (unsigned long long)n, (unsigned long long)cl0, (unsigned long long)cl1);
+                ok = false;
+            }
+            // Oversized 20,000-byte replacement fails closed without pushing UI_EV_SELECT.
+            ok = ok && blood_ui_set_text_context(h, &ctx_big_rep, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            smoke_drain_all_events(h);
+            NSMutableString *s20k = [NSMutableString stringWithCapacity:20000];
+            for (int i = 0; i < 20000; i++) [s20k appendString:@"z"];
+            [mv insertText:s20k replacementRange:NSMakeRange(0, 5)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            NSAttributedString *still_hello = [mv attributedSubstringForProposedRange:NSMakeRange(0, 5) actualRange:NULL];
+            if (!(n == 0uLL && still_hello && [still_hello.string isEqualToString:@"hello"])) {
+                fprintf(stderr, "text_context failed: 20k replacement did not fail closed n=%llu\n", (unsigned long long)n);
+                ok = false;
+            }
+        }
+
+        // 2e. Empty-string range deletion (Dictation "delete that") queues SELECT + 0-byte guarded COMMIT,
+        //     read-only field ignores insertText/setMarkedText, inbox_pop_paired never splits [SELECT, COMMIT],
+        //     and switching ctx.id drops stale queued SELECT + guarded COMMIT without desyncing ime_commits.
+        if (ok) {
+            UiTextContext ctx_del = {
+                .id = 108uLL, .rev = 30uLL,
+                .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+                .sel_start = 10u, .sel_end = 10u, .face = 0u,
+                .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &ctx_del, 1u, (const uint8_t *)"hello wrld", 10u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"" replacementRange:NSMakeRange(6, 4)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            NSAttributedString *after_del = [mv attributedSubstringForProposedRange:NSMakeRange(0, 6) actualRange:NULL];
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 6 && evs[0].b == 10 && evs[0].mods == 30u &&
+                  evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED && evs[1].a == 0 &&
+                  after_del && [after_del.string isEqualToString:@"hello "])) {
+                fprintf(stderr, "text_context failed: empty-string range deletion n=%llu a1=%d\n",
+                        (unsigned long long)n, evs[1].a);
+                ok = false;
+            }
+
+            // Read-only field ignores insertText & setMarkedText.
+            UiTextContext ctx_ro = ctx_del;
+            ctx_ro.flags = 0u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_ro, 1u, (const uint8_t *)"locked", 6u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"x" replacementRange:NSMakeRange(0, 1)];
+            [mv setMarkedText:@"y" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(0, 1)];
+            if (blood_ui_poll(h, 0, evs, 16) != 0uLL) {
+                fprintf(stderr, "text_context failed: read-only field accepted IME edit\n");
+                ok = false;
+            }
+
+            // Atomic inbox pairing: [EV_MOVE, SELECT, COMMIT(GUARDED)] polled with ev_cap=2 never splits [SELECT, COMMIT],
+            // and [EV_MOVE, PREEDIT(0), SELECT, COMMIT(COMPOSED|GUARDED)] polled with ev_cap=3 keeps all 3 together.
+            ok = ok && blood_ui_set_text_context(h, &ctx_e, 1u, e_bytes, 1u) == 1uLL;
+            smoke_drain_all_events(h);
+            ok = ok && blood_ui_post_event(h, 3u, 0u, 16, 16) == 1uLL;
+            [mv insertText:@"\u00E9" replacementRange:NSMakeRange(0, 1)];
+            HostEvent pair_buf[3] = { 0 };
+            uint64_t p1 = blood_ui_poll(h, 0, pair_buf, 2);
+            uint64_t p2 = blood_ui_poll(h, 0, pair_buf, 2);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(p1 == 1uLL && p2 == 2uLL &&
+                  pair_buf[0].kind == UI_EV_SELECT && pair_buf[1].kind == UI_EV_COMMIT &&
+                  clen == 2uLL)) {
+                fprintf(stderr, "text_context failed: atomic poll pairing p1=%llu p2=%llu k0=%u k1=%u\n",
+                        (unsigned long long)p1, (unsigned long long)p2, pair_buf[0].kind, pair_buf[1].kind);
+                ok = false;
+            }
+            ok = ok && blood_ui_set_text_context(h, &ctx_e, 1u, e_bytes, 1u) == 1uLL;
+            [mv setMarkedText:@"a" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            ok = ok && blood_ui_post_event(h, 3u, 0u, 16, 16) == 1uLL;
+            [mv insertText:@"\u00E9" replacementRange:NSMakeRange(0, 1)];
+            uint64_t q1 = blood_ui_poll(h, 0, pair_buf, 3);
+            uint64_t q2 = blood_ui_poll(h, 0, pair_buf, 3);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(q1 == 1uLL && q2 == 3uLL &&
+                  pair_buf[0].kind == UI_EV_PREEDIT && pair_buf[0].mods == 0u &&
+                  pair_buf[1].kind == UI_EV_SELECT &&
+                  pair_buf[2].kind == UI_EV_COMMIT && (pair_buf[2].mods & (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED)) == (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED) &&
+                  clen == 2uLL)) {
+                fprintf(stderr, "text_context failed: atomic 3-event pairing q1=%llu q2=%llu k=%u,%u,%u\n",
+                        (unsigned long long)q1, (unsigned long long)q2, pair_buf[0].kind, pair_buf[1].kind, pair_buf[2].kind);
+                ok = false;
+            }
+
+            // Switching ctx.id drops queued SELECT + guarded COMMIT without desyncing unguarded ime_commits,
+            // EVEN when an earlier unguarded commit was already polled from inbox and awaits blood_ui_ime_commit.
+            ok = ok && blood_ui_set_text_context(h, &ctx_e, 1u, e_bytes, 1u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"u" replacementRange:NSMakeRange(NSNotFound, 0)];
+            [mv insertText:@"g" replacementRange:NSMakeRange(0, 1)];
+            UiTextContext ctx_other = ctx_e;
+            ctx_other.id = 999uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_other, 1u, (const uint8_t *)"other", 5u) == 1uLL;
+            n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            uint64_t extra = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(n == 1uLL && evs[0].kind == UI_EV_COMMIT && evs[0].mods == 0u &&
+                  clen == 1uLL && com[0] == 'u' && extra == 0uLL)) {
+                fprintf(stderr, "text_context failed: ctx.id switch purge n=%llu clen=%llu extra=%llu\n",
+                        (unsigned long long)n, (unsigned long long)clen, (unsigned long long)extra);
+                ok = false;
+            }
+            // Mid-poll case: "first" is already polled (NOT yet popped from ime_commits), then guarded
+            // "second" is queued and purged on ctx.id switch -> "first" MUST survive in ime_commits!
+            ok = ok && blood_ui_set_text_context(h, &ctx_e, 1u, e_bytes, 1u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv insertText:@"first" replacementRange:NSMakeRange(NSNotFound, 0)];
+            HostEvent polled_first[2] = { 0 };
+            uint64_t pf_n = blood_ui_poll(h, 0, polled_first, 2);
+            [mv insertText:@"second" replacementRange:NSMakeRange(0, 1)];
+            ctx_other.id = 1000uLL;
+            ok = ok && blood_ui_set_text_context(h, &ctx_other, 1u, (const uint8_t *)"other", 5u) == 1uLL;
+            uint64_t after_purge_n = blood_ui_poll(h, 0, evs, 16);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            extra = blood_ui_ime_commit(h, com, sizeof(com));
+            if (!(pf_n == 1uLL && polled_first[0].kind == UI_EV_COMMIT && after_purge_n == 0uLL &&
+                  clen == 5uLL && memcmp(com, "first", 5) == 0 && extra == 0uLL)) {
+                fprintf(stderr, "text_context failed: mid-poll purge corrupted polled commit pf=%llu after=%llu clen=%llu\n",
+                        (unsigned long long)pf_n, (unsigned long long)after_purge_n, (unsigned long long)clen);
+                ok = false;
+            }
+        }
+
+        // 3. Emoji / UTF-16 surrogate pairs: "a😀b" (UTF-8 len 6, UTF-16 len 4),
+        //    mid-scalar sel_start/sel_end snap outward, and replacementRange:{1, 2} -> UI_EV_SELECT(1, 5, rev_lo).
+        const uint8_t emoji_bytes[] = "a\xF0\x9F\x98\x80" "b";
+        UiTextContext ctx_em = {
+            .id = 102uLL, .rev = 0x10000000BuLL,
+            .x = 20.0f, .y = 14.0f, .h = 20.0f, .size_pt = 14.0f,
+            .sel_start = 2u, .sel_end = 3u, .face = 0u,
+            .flags = UI_TEXT_CTX_EDITABLE | UI_TEXT_CTX_CAN_UNDO,
+        };
+        ok = ok && blood_ui_set_text_context(h, &ctx_em, 1u, emoji_bytes, 6u) == 1uLL;
+        NSRange sel_em = [mv selectedRange];
+        if (!(sel_em.location == 1u && sel_em.length == 2u)) {
+            fprintf(stderr, "text_context failed: emoji selectedRange=(%lu,%lu)\n",
+                    (unsigned long)sel_em.location, (unsigned long)sel_em.length);
+            ok = false;
+        }
+        smoke_drain_all_events(h);
+        [mv insertText:@"\U0001F389" replacementRange:NSMakeRange(1, 2)];
+        n = blood_ui_poll(h, 0, evs, 16);
+        clen = blood_ui_ime_commit(h, com, sizeof(com));
+        NSAttributedString *opt_em = [mv attributedSubstringForProposedRange:NSMakeRange(0, 4) actualRange:NULL];
+        if (!(n == 2uLL &&
+              evs[0].kind == UI_EV_SELECT && evs[0].a == 1 && evs[0].b == 5 && evs[0].mods == 11u &&
+              evs[1].kind == UI_EV_COMMIT && evs[1].mods == UI_COMMIT_GUARDED &&
+              clen == 4uLL && memcmp(com, "\xF0\x9F\x8E\x89", 4) == 0 &&
+              opt_em && [opt_em.string isEqualToString:@"a\U0001F389b"])) {
+            fprintf(stderr, "text_context failed: emoji replacementRange n=%llu a=%d b=%d mods=%u clen=%llu\n",
+                    (unsigned long long)n, evs[0].a, evs[0].b, evs[0].mods, (unsigned long long)clen);
+            ok = false;
+        }
+
+        // Restore "a😀b" for substring & geometry queries.
+        ctx_em.sel_start = 1u; ctx_em.sel_end = 5u;
+        ok = ok && blood_ui_set_text_context(h, &ctx_em, 1u, emoji_bytes, 6u) == 1uLL;
+
+        // 4. attributedSubstringForProposedRange:actualRange: on "a😀b" including clamping, mid-surrogate, & zero-len low surrogate.
+        NSRange actual = NSMakeRange(NSNotFound, 0);
+        NSAttributedString *s_em = [mv attributedSubstringForProposedRange:NSMakeRange(1, 2) actualRange:&actual];
+        if (!s_em || ![s_em.string isEqualToString:@"\U0001F600"] || actual.location != 1u || actual.length != 2u) {
+            fprintf(stderr, "text_context failed: attributedSubstring emoji\n");
+            ok = false;
+        }
+        NSAttributedString *s_mid = [mv attributedSubstringForProposedRange:NSMakeRange(1, 1) actualRange:&actual];
+        if (!s_mid || ![s_mid.string isEqualToString:@"\U0001F600"] || actual.location != 1u || actual.length != 2u) {
+            fprintf(stderr, "text_context failed: attributedSubstring mid-surrogate\n");
+            ok = false;
+        }
+        NSAttributedString *s_zlow = [mv attributedSubstringForProposedRange:NSMakeRange(2, 0) actualRange:&actual];
+        if (!s_zlow || s_zlow.length != 0u || actual.location != 1u || actual.length != 0u) {
+            fprintf(stderr, "text_context failed: attributedSubstring zero-len low surrogate actual=(%lu,%lu)\n",
+                    (unsigned long)actual.location, (unsigned long)actual.length);
+            ok = false;
+        }
+        NSAttributedString *s_clamp = [mv attributedSubstringForProposedRange:NSMakeRange(0, 99) actualRange:&actual];
+        if (!s_clamp || ![s_clamp.string isEqualToString:@"a\U0001F600b"] || actual.location != 0u || actual.length != 4u) {
+            fprintf(stderr, "text_context failed: attributedSubstring clamped\n");
+            ok = false;
+        }
+        NSAttributedString *s_oob = [mv attributedSubstringForProposedRange:NSMakeRange(10, 2) actualRange:&actual];
+        if (s_oob != nil || actual.location != NSNotFound) {
+            fprintf(stderr, "text_context failed: attributedSubstring oob\n");
+            ok = false;
+        }
+
+        // 5. firstRectForCharacterRange:actualRange: and characterIndexForPoint: round-trip
+        //    in real screen coordinates (ASCII, emoji, OOB X/empty field, RTL b0==0, and scroll clipping).
+        if (ok) {
+            NSRect r_a = [mv firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
+            NSRect r_em = [mv firstRectForCharacterRange:NSMakeRange(1, 2) actualRange:&actual];
+            NSRect r_b = [mv firstRectForCharacterRange:NSMakeRange(3, 1) actualRange:NULL];
+            if (!(actual.location == 1u && actual.length == 2u &&
+                  r_a.size.width > 2.0 && r_em.size.width > 4.0 && r_b.size.width > 2.0 &&
+                  r_em.origin.x > r_a.origin.x + 1.0 && r_b.origin.x > r_em.origin.x + 2.0 &&
+                  fabs(r_a.size.height - 20.0) < 0.01)) {
+                fprintf(stderr, "text_context failed: emoji firstRect ra=(%.2f,%.2f) rem=(%.2f,%.2f) rb=(%.2f,%.2f)\n",
+                        r_a.origin.x, r_a.size.width, r_em.origin.x, r_em.size.width, r_b.origin.x, r_b.size.width);
+                ok = false;
+            }
+            NSUInteger idx_a = [mv characterIndexForPoint:NSMakePoint(NSMidX(r_a), NSMidY(r_a))];
+            NSUInteger idx_em = [mv characterIndexForPoint:NSMakePoint(NSMidX(r_em), NSMidY(r_em))];
+            NSUInteger idx_b = [mv characterIndexForPoint:NSMakePoint(NSMidX(r_b), NSMidY(r_b))];
+            NSUInteger idx_far_y = [mv characterIndexForPoint:NSMakePoint(NSMidX(r_a), NSMidY(r_a) + 120.0)];
+            NSUInteger idx_far_l = [mv characterIndexForPoint:NSMakePoint(NSMinX(r_a) - 10.0, NSMidY(r_a))];
+            NSUInteger idx_far_r = [mv characterIndexForPoint:NSMakePoint(NSMaxX(r_b) + 10.0, NSMidY(r_a))];
+            if (!(idx_a == 0u && idx_em == 1u && idx_b == 3u &&
+                  idx_far_y == NSNotFound && idx_far_l == NSNotFound && idx_far_r == NSNotFound)) {
+                fprintf(stderr, "text_context failed: characterIndexForPoint got=%lu,%lu,%lu far=%lu,%lu,%lu\n",
+                        (unsigned long)idx_a, (unsigned long)idx_em, (unsigned long)idx_b,
+                        (unsigned long)idx_far_y, (unsigned long)idx_far_l, (unsigned long)idx_far_r);
+                ok = false;
+            }
+            // Empty field returns NSNotFound for characterIndexForPoint:.
+            UiTextContext ctx_zero = ctx_em;
+            ctx_zero.sel_start = 0u; ctx_zero.sel_end = 0u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_zero, 1u, (const uint8_t *)"", 0u) == 1uLL;
+            if ([mv characterIndexForPoint:NSMakePoint(NSMidX(r_a), NSMidY(r_a))] != NSNotFound) {
+                fprintf(stderr, "text_context failed: empty field characterIndexForPoint did not return NSNotFound\n");
+                ok = false;
+            }
+            // RTL byte 0 (b0 == b1 == 0) queries CoreText right edge rather than assuming x == 0.
+            const uint8_t rtl_bytes[] = "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7"; // "مرحبا"
+            UiTextContext ctx_rtl = ctx_em;
+            ctx_rtl.sel_start = 0u; ctx_rtl.sel_end = 0u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_rtl, 1u, rtl_bytes, sizeof(rtl_bytes) - 1u) == 1uLL;
+            NSRect r_rtl0 = [mv firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+            NSRect r_rtl_end = [mv firstRectForCharacterRange:NSMakeRange(5, 0) actualRange:NULL];
+            if (!(r_rtl0.origin.x > r_rtl_end.origin.x + 5.0)) {
+                fprintf(stderr, "text_context failed: RTL b0==0 rect x0=%.2f xend=%.2f\n",
+                        r_rtl0.origin.x, r_rtl_end.origin.x);
+                ok = false;
+            }
+            // Scrolled-offscreen ctx.x clips inside view/window bounds.
+            UiTextContext ctx_off = ctx_em;
+            ctx_off.x = -500.0f;
+            ok = ok && blood_ui_set_text_context(h, &ctx_off, 1u, emoji_bytes, 6u) == 1uLL;
+            NSRect r_off_scr = [mv firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
+            NSRect r_off_win = [win convertRectFromScreen:r_off_scr];
+            NSRect r_off_v = [mv convertRect:r_off_win fromView:nil];
+            if (!(r_off_v.origin.x >= NSMinX(mv.bounds) - 0.01 && r_off_v.origin.x <= NSMaxX(mv.bounds) + 0.01)) {
+                fprintf(stderr, "text_context failed: offscreen firstRect not clipped x=%.2f\n", r_off_v.origin.x);
+                ok = false;
+            }
+            // Font size_pt and face affect firstRectForCharacterRange CoreText advance.
+            UiTextContext ctx_big = ctx_em;
+            ctx_big.size_pt = 28.0f;
+            ok = ok && blood_ui_set_text_context(h, &ctx_big, 1u, emoji_bytes, 6u) == 1uLL;
+            NSRect r_a_big = [mv firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
+            if (!(r_a_big.size.width > r_a.size.width * 1.6)) {
+                fprintf(stderr, "text_context failed: size_pt scaling w14=%.2f w28=%.2f\n",
+                        r_a.size.width, r_a_big.size.width);
+                ok = false;
+            }
+            UiTextContext ctx_mono = ctx_em;
+            ctx_mono.face = 4u;
+            ok = ok && blood_ui_set_text_context(h, &ctx_mono, 1u, (const uint8_t *)"iW", 2u) == 1uLL;
+            NSRect r_mi = [mv firstRectForCharacterRange:NSMakeRange(0, 1) actualRange:NULL];
+            NSRect r_mw = [mv firstRectForCharacterRange:NSMakeRange(1, 1) actualRange:NULL];
+            if (!(r_mi.size.width > 3.0 && fabs(r_mi.size.width - r_mw.size.width) < 0.25)) {
+                fprintf(stderr, "text_context failed: mono face advance wi=%.2f ww=%.2f\n",
+                        r_mi.size.width, r_mw.size.width);
+                ok = false;
+            }
+        }
+
+        // 6. Dictation / setMarkedText:selectedRange:replacementRange: on "hello wrld", plus
+        //    committing marked text with replacementRange == markedRange must not eat trailing text.
+        if (ok) {
+            const uint8_t dict_bytes[] = "hello wrld";
+            UiTextContext ctx_d = {
+                .id = 103uLL, .rev = 42uLL,
+                .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+                .sel_start = 10u, .sel_end = 10u, .face = 0u,
+                .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &ctx_d, 1u, dict_bytes, 10u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"world" selectedRange:NSMakeRange(5, 0) replacementRange:NSMakeRange(6, 4)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            uint8_t pre[64] = { 0 };
+            uint64_t plen = blood_ui_ime_preedit(h, pre, sizeof(pre));
+            NSRange mr = [mv markedRange];
+            NSRange sr = [mv selectedRange];
+            NSAttributedString *sub_w = [mv attributedSubstringForProposedRange:NSMakeRange(6, 5) actualRange:NULL];
+            if (!(n == 2uLL &&
+                  evs[0].kind == UI_EV_SELECT && evs[0].a == 6 && evs[0].b == 10 && evs[0].mods == 42u &&
+                  evs[1].kind == UI_EV_PREEDIT && evs[1].mods == (5u | UI_PREEDIT_GUARDED) &&
+                  plen == 5uLL && memcmp(pre, "world", 5) == 0 &&
+                  mr.location == 6u && mr.length == 5u &&
+                  sr.location == 11u && sr.length == 0u &&
+                  sub_w && [sub_w.string isEqualToString:@"world"])) {
+                fprintf(stderr, "text_context failed: setMarkedText replacementRange n=%llu m1=%u mr=(%lu,%lu) sr=(%lu,%lu)\n",
+                        (unsigned long long)n, evs[1].mods, (unsigned long)mr.location, (unsigned long)mr.length,
+                        (unsigned long)sr.location, (unsigned long)sr.length);
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+
+            // 6b. setMarkedText:replacementRange: + intervening EV_MOVE + unmarkText discards
+            //     the paired UI_EV_SELECT and restores pre-marked selection {10, 0}.
+            ok = ok && blood_ui_set_text_context(h, &ctx_d, 1u, dict_bytes, 10u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"world" selectedRange:NSMakeRange(5, 0) replacementRange:NSMakeRange(6, 4)];
+            ok = ok && blood_ui_post_event(h, 3u, 0u, 32, 32) == 1uLL;
+            [mv unmarkText];
+            NSRange restored_sr = [mv selectedRange];
+            n = blood_ui_poll(h, 0, evs, 16);
+            if (!(restored_sr.location == 10u && restored_sr.length == 0u &&
+                  n == 2uLL && evs[0].kind == 3u && evs[1].kind == UI_EV_PREEDIT && evs[1].mods == 0u)) {
+                fprintf(stderr, "text_context failed: unmarkText restore sr=(%lu,%lu) n=%llu k0=%u k1=%u\n",
+                        (unsigned long)restored_sr.location, (unsigned long)restored_sr.length,
+                        (unsigned long long)n, evs[0].kind, evs[1].kind);
+                ok = false;
+            }
+
+            // 6c. setMarkedText:replacementRange: + intervening EV_MOVE + insertText:replacementRange:{NSNotFound, 0}
+            //     relocates [PREEDIT(0), SELECT, COMMIT(COMPOSED|GUARDED)] contiguously at the tail (never
+            //     putting PREEDIT(0) between SELECT and COMMIT), and keeps all 3 atomic under ev_cap=3.
+            ok = ok && blood_ui_set_text_context(h, &ctx_d, 1u, dict_bytes, 10u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"world" selectedRange:NSMakeRange(5, 0) replacementRange:NSMakeRange(6, 4)];
+            ok = ok && blood_ui_post_event(h, 3u, 0u, 48, 48) == 1uLL;
+            [mv insertText:@"world" replacementRange:NSMakeRange(NSNotFound, 0)];
+            HostEvent c3_buf[3] = { 0 };
+            uint64_t r1 = blood_ui_poll(h, 0, c3_buf, 3);
+            uint64_t r2 = blood_ui_poll(h, 0, c3_buf, 3);
+            clen = blood_ui_ime_commit(h, com, sizeof(com));
+            NSAttributedString *after_mc = [mv attributedSubstringForProposedRange:NSMakeRange(0, 11) actualRange:NULL];
+            if (!(r1 == 1uLL && r2 == 3uLL &&
+                  c3_buf[0].kind == UI_EV_PREEDIT && c3_buf[0].mods == 0u &&
+                  c3_buf[1].kind == UI_EV_SELECT && c3_buf[1].a == 6 && c3_buf[1].b == 10 && c3_buf[1].mods == 42u &&
+                  c3_buf[2].kind == UI_EV_COMMIT && (c3_buf[2].mods & (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED)) == (UI_COMMIT_COMPOSED | UI_COMMIT_GUARDED) &&
+                  clen == 5uLL && memcmp(com, "world", 5) == 0 &&
+                  after_mc && [after_mc.string isEqualToString:@"hello world"])) {
+                fprintf(stderr, "text_context failed: marked+NSNotFound commit order r1=%llu r2=%llu k=%u,%u,%u\n",
+                        (unsigned long long)r1, (unsigned long long)r2, c3_buf[0].kind, c3_buf[1].kind, c3_buf[2].kind);
+                ok = false;
+            }
+
+            // 6d. setMarkedText:replacementRange: + EV_MOVE + setMarkedText:@"worlds" {NSNotFound,0}
+            //     relocates [SELECT, PREEDIT(6|GUARDED)] contiguously, then setMarkedText:@"" restores selection.
+            ok = ok && blood_ui_set_text_context(h, &ctx_d, 1u, dict_bytes, 10u) == 1uLL;
+            smoke_drain_all_events(h);
+            [mv setMarkedText:@"world" selectedRange:NSMakeRange(5, 0) replacementRange:NSMakeRange(6, 4)];
+            ok = ok && blood_ui_post_event(h, 3u, 0u, 64, 64) == 1uLL;
+            [mv setMarkedText:@"worlds" selectedRange:NSMakeRange(6, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            if (!(n == 3uLL && evs[0].kind == 3u &&
+                  evs[1].kind == UI_EV_SELECT && evs[1].a == 6 && evs[1].b == 10 && evs[1].mods == 42u &&
+                  evs[2].kind == UI_EV_PREEDIT && evs[2].mods == (6u | UI_PREEDIT_GUARDED))) {
+                fprintf(stderr, "text_context failed: marked+NSNotFound preedit relocate n=%llu k=%u,%u,%u m2=%u\n",
+                        (unsigned long long)n, evs[0].kind, evs[1].kind, evs[2].kind, evs[2].mods);
+                ok = false;
+            }
+            [mv setMarkedText:@"" selectedRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            NSRange restored_sr2 = [mv selectedRange];
+            if (!(restored_sr2.location == 10u && restored_sr2.length == 0u)) {
+                fprintf(stderr, "text_context failed: setMarkedText:@\"\" restore sr=(%lu,%lu)\n",
+                        (unsigned long)restored_sr2.location, (unsigned long)restored_sr2.length);
+                ok = false;
+            }
+            smoke_drain_all_events(h);
+
+            // Marked text at [1, 1] inside "ab" followed by insertText with replacementRange == markedRange {1, 5}.
+            const uint8_t ab_bytes[] = "ab";
+            UiTextContext ctx_ab = {
+                .id = 104uLL, .rev = 9uLL,
+                .x = 20.0f, .y = 14.0f, .h = 18.0f, .size_pt = 14.0f,
+                .sel_start = 1u, .sel_end = 1u, .face = 0u,
+                .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &ctx_ab, 1u, ab_bytes, 2u) == 1uLL;
+            [mv setMarkedText:@"nihon" selectedRange:NSMakeRange(5, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            smoke_drain_all_events(h);
+            [mv insertText:@"\u65E5\u672C" replacementRange:NSMakeRange(1, 5)];
+            n = blood_ui_poll(h, 0, evs, 16);
+            bool found_sel = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (evs[i].kind == UI_EV_SELECT) {
+                    found_sel = (evs[i].a == 1 && evs[i].b == 1 && evs[i].mods == 9u);
+                }
+            }
+            if (!found_sel) {
+                fprintf(stderr, "text_context failed: marked replacementRange ate suffix\n");
+                ok = false;
+            }
+            smoke_drain_all_events(h);
+        }
+
+        // 7. validateMenuItem: & delete: honor TextContext flags, selection, and active preedit.
+        if (ok) {
+            const SEL editSels[7] = {
+                @selector(undo:), @selector(redo:), @selector(cut:), @selector(copy:),
+                @selector(paste:), @selector(selectAll:), @selector(delete:),
+            };
+            NSMutableArray<NSMenuItem *> *items = [NSMutableArray arrayWithCapacity:7];
+            for (int i = 0; i < 7; i++) {
+                [items addObject:[[NSMenuItem alloc] initWithTitle:@"Item" action:editSels[i] keyEquivalent:@""]];
+            }
+            // 7a. Editable, empty sel, no undo/redo: paste & selectAll ONLY (delete: is NO on empty sel).
+            UiTextContext c1 = { .id = 200uLL, .rev = 1uLL, .x = 10.0f, .y = 10.0f, .h = 18.0f, .size_pt = 13.0f, .sel_start = 2u, .sel_end = 2u, .flags = UI_TEXT_CTX_EDITABLE };
+            ok = ok && blood_ui_set_text_context(h, &c1, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            const bool w1[7] = { false, false, false, false, true, true, false };
+            ok = ok && smoke_check_edit_validation(mv, items, w1, "tc_editable_nosel");
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), items[6]);
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "text_context failed: delete: on empty sel pushed EV_KEY\n");
+                ok = false;
+            }
+
+            // 7b. Editable + can_undo + non-empty sel: undo, cut, copy, paste, selectAll, delete;
+            //     delete: pushes 1 Backspace(kVK_Delete) and collapses sel_end so second delete: is a no-op.
+            UiTextContext c2 = c1;
+            c2.sel_start = 1u; c2.sel_end = 4u;
+            c2.flags = UI_TEXT_CTX_EDITABLE | UI_TEXT_CTX_CAN_UNDO;
+            ok = ok && blood_ui_set_text_context(h, &c2, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            const bool w2[7] = { true, false, true, true, true, true, true };
+            ok = ok && smoke_check_edit_validation(mv, items, w2, "tc_undo_sel");
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), items[6]);
+            HostEvent del_ev = { 0 };
+            uint32_t del_cnt = smoke_drain_ev_keys(h, &del_ev);
+            if (!(del_cnt == 1u && del_ev.a == UI_KEY_BACKSPACE && del_ev.b == (int32_t)kVK_Delete)) {
+                fprintf(stderr, "text_context failed: delete: on selection cnt=%u a=%d b=%d\n", del_cnt, del_ev.a, del_ev.b);
+                ok = false;
+            }
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), items[6]);
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "text_context failed: second delete: did not observe collapsed selection\n");
+                ok = false;
+            }
+
+            // 7c. Editable + can_redo + empty sel: redo, paste, selectAll ONLY (delete: is NO).
+            UiTextContext c3 = c1;
+            c3.flags = UI_TEXT_CTX_EDITABLE | UI_TEXT_CTX_CAN_REDO;
+            ok = ok && blood_ui_set_text_context(h, &c3, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            const bool w3[7] = { false, true, false, false, true, true, false };
+            ok = ok && smoke_check_edit_validation(mv, items, w3, "tc_redo_nosel");
+
+            // 7d. Read-only + non-empty sel: copy ONLY (selectAll: and delete: disabled on non-editable).
+            UiTextContext c4 = c2;
+            c4.flags = 0u;
+            ok = ok && blood_ui_set_text_context(h, &c4, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            const bool w4[7] = { false, false, false, true, false, false, false };
+            ok = ok && smoke_check_edit_validation(mv, items, w4, "tc_readonly_sel");
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), items[6]);
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "text_context failed: delete: on read-only sel pushed EV_KEY\n");
+                ok = false;
+            }
+
+            // 7e. Active preedit disables cut:/copy:/delete: even when underlying text_ctx had selection.
+            ok = ok && blood_ui_set_text_context(h, &c2, 1u, (const uint8_t *)"hello", 5u) == 1uLL;
+            [mv setMarkedText:@"a" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            const bool w_pre[7] = { true, false, false, false, true, true, false };
+            ok = ok && smoke_check_edit_validation(mv, items, w_pre, "tc_preedit_active");
+            smoke_drain_all_events(h);
+            ((void (*)(id, SEL, id))objc_msgSend)(mv, @selector(delete:), items[6]);
+            if (smoke_drain_ev_keys(h, NULL) != 0u) {
+                fprintf(stderr, "text_context failed: delete: during active preedit pushed EV_KEY\n");
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+
+            // 8. macOS Services: validRequestorForSendType:returnType: & writeSelectionToPasteboard:types:
+            //    honors firstResponder, active preedit, and selection.
+            UiTextContext c_svc = {
+                .id = 201uLL, .rev = 2uLL, .x = 10.0f, .y = 10.0f, .h = 18.0f, .size_pt = 13.0f,
+                .sel_start = 1u, .sel_end = 6u, .flags = UI_TEXT_CTX_EDITABLE,
+            };
+            ok = ok && blood_ui_set_text_context(h, &c_svc, 1u, emoji_bytes, 6u) == 1uLL;
+            id req_ok = [mv validRequestorForSendType:NSPasteboardTypeString returnType:nil];
+            id req_ret = [mv validRequestorForSendType:NSPasteboardTypeString returnType:NSPasteboardTypeString];
+            id req_png = [mv validRequestorForSendType:NSPasteboardTypePNG returnType:nil];
+            if (req_ok != mv || req_ret != nil || req_png != nil) {
+                fprintf(stderr, "text_context failed: validRequestorForSendType\n");
+                ok = false;
+            }
+            NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+            BOOL wrote = [(id<NSServicesMenuRequestor>)mv writeSelectionToPasteboard:pb types:@[NSPasteboardTypeString]];
+            NSString *got_pb = [pb stringForType:NSPasteboardTypeString];
+            if (!wrote || ![got_pb isEqualToString:@"\U0001F600b"]) {
+                fprintf(stderr, "text_context failed: writeSelectionToPasteboard wrote=%d got=%s\n",
+                        wrote ? 1 : 0, got_pb ? got_pb.UTF8String : "nil");
+                ok = false;
+            }
+
+            // Services rejects during active preedit.
+            [mv setMarkedText:@"z" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            if ([mv validRequestorForSendType:NSPasteboardTypeString returnType:nil] != nil ||
+                [(id<NSServicesMenuRequestor>)mv writeSelectionToPasteboard:pb types:@[NSPasteboardTypeString]]) {
+                fprintf(stderr, "text_context failed: active preedit offered Services\n");
+                ok = false;
+            }
+            [mv unmarkText];
+            smoke_drain_all_events(h);
+
+            // Services rejects when mv is NOT first responder.
+            (void)[win makeFirstResponder:win];
+            if ([mv validRequestorForSendType:NSPasteboardTypeString returnType:nil] != nil ||
+                [(id<NSServicesMenuRequestor>)mv writeSelectionToPasteboard:pb types:@[NSPasteboardTypeString]]) {
+                fprintf(stderr, "text_context failed: non-first-responder offered Services\n");
+                ok = false;
+            }
+            (void)[win makeFirstResponder:mv];
+            [pb releaseGlobally];
+
+            // Empty selection rejects Services.
+            c_svc.sel_start = 1u; c_svc.sel_end = 1u;
+            ok = ok && blood_ui_set_text_context(h, &c_svc, 1u, emoji_bytes, 6u) == 1uLL;
+            if ([mv validRequestorForSendType:NSPasteboardTypeString returnType:nil] != nil) {
+                fprintf(stderr, "text_context failed: empty sel offered Services\n");
+                ok = false;
+            }
+
+            // 9. Clearing TextContext (empty ctx slice) restores unfocused state.
+            ok = ok && blood_ui_set_text_context(h, NULL, 0u, NULL, 0u) == 1uLL;
+            const bool w_unfocused[7] = { false, false, false, true, false, false, false };
+            ok = ok && smoke_check_edit_validation(mv, items, w_unfocused, "tc_cleared");
+            if ([mv selectedRange].location != NSNotFound ||
+                [mv attributedSubstringForProposedRange:NSMakeRange(0, 1) actualRange:NULL] != nil ||
+                [mv characterIndexForPoint:NSMakePoint(20.0, 20.0)] != NSNotFound) {
+                fprintf(stderr, "text_context failed: cleared context still answered queries\n");
+                ok = false;
+            }
+        }
+
+        // 10. blood_ui_adopt clears cached TextContext.
+        if (ok) {
+            ok = ok && blood_ui_set_text_context(h, &ctx_e, 1u, e_bytes, 1u) == 1uLL;
+            ok = ok && blood_ui_adopt(h) == h;
+            if ([mv selectedRange].location != NSNotFound) {
+                fprintf(stderr, "text_context failed: adopt left stale TextContext\n");
+                ok = false;
+            }
+        }
+
+        blood_ui_close(h);
+        return ok;
+    }
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -5045,9 +5832,10 @@ int main(int argc, char **argv) {
             bool ime_repeat = ui_shell_test_ime_repeat();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
             bool edit_responder = verify_edit_responder();
+            bool text_context = verify_text_context();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s edit_responder=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s edit_responder=%s text_context=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
@@ -5056,8 +5844,9 @@ int main(int argc, char **argv) {
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    edit_responder ? "ok" : "FAILED",
+                   text_context ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && edit_responder && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && edit_responder && text_context && color_emoji ? 0 : 1;
         }
     }
 #endif

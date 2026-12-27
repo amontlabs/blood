@@ -113,6 +113,26 @@ static inline void ui_ime_commit_queue_unpush(UiImeCommitQueue *q) {
     q->count--;
 }
 
+// Removes the queued commit at logical FIFO offset `offset` (0 = oldest), shifting subsequent
+// entries down by one so remaining commits stay paired 1:1 with inbox UI_EV_COMMIT events.
+static inline void ui_ime_commit_queue_drop_at(UiImeCommitQueue *q, uint32_t offset) {
+    if (!q || offset >= q->count) return;
+    for (uint32_t i = offset; i + 1u < q->count; i++) {
+        uint32_t dst = (q->head + i) % UI_IME_COMMIT_MAX;
+        uint32_t src = (q->head + i + 1u) % UI_IME_COMMIT_MAX;
+        uint32_t len = q->lens[src];
+        if (len >= UI_IME_BUF_CAP) len = UI_IME_BUF_CAP - 1u;
+        if (len > 0u) memcpy(q->slots[dst], q->slots[src], (size_t)len);
+        q->slots[dst][len] = '\0';
+        q->lens[dst] = len;
+    }
+    uint32_t last = (q->head + q->count - 1u) % UI_IME_COMMIT_MAX;
+    q->slots[last][0] = '\0';
+    q->lens[last] = 0u;
+    q->tail = last;
+    q->count--;
+}
+
 // Returns the valid UTF-8 byte length of the oldest queued commit without popping, or 0 if empty.
 static inline size_t ui_ime_commit_queue_peek_len(const UiImeCommitQueue *q) {
     if (!q || q->count == 0u) return 0u;

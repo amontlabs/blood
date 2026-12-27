@@ -191,6 +191,11 @@ pub fn Capabilities.has(c: ui.Capabilities, bit: u64) -> bool { (c.bits & bit) =
 @budget(max_heap_allocs: 0)
 pub fn Capabilities.is_empty(c: ui.Capabilities) -> bool { c.bits == 0u64 }
 
+/// `TextContext.flags` bitmask values (`UI_TEXT_CTX_*` in `ui_host_abi.h`).
+pub const TEXT_CTX_EDITABLE: u32 = 1u32
+pub const TEXT_CTX_CAN_UNDO: u32 = 2u32
+pub const TEXT_CTX_CAN_REDO: u32 = 4u32
+
 /// Committed IME cursor snapshot matching `UiImeCursor` in `ui_host_abi.h`:
 /// 32 bytes, align 4, zero implicit padding. Answered synchronously by OS IME candidate queries
 /// (`firstRectForCharacterRange:` / `selectedRange` / Wayland `set_cursor_rectangle`) without touching `mut App`.
@@ -216,6 +221,32 @@ pub fn ImeCursor.at(rect: ui.Rect, sel_start: u32, sel_end: u32) -> ui.ImeCursor
     let s = if sel_start <= sel_end { sel_start } else { sel_end }
     let e = if sel_start <= sel_end { sel_end } else { sel_start }
     ui.ImeCursor { x: rect.x, y: rect.y, w: rect.w, h: rect.h, sel_start: s, sel_end: e, active: 1u32, pad: 0u32 }
+}
+
+/// Focused-field text context snapshot matching `UiTextContext` in `ui_host_abi.h`:
+/// 48 bytes, align 8, zero implicit padding. Answered synchronously by OS text-input queries
+/// (`attributedSubstringForProposedRange:`, `selectedRange`, `firstRectForCharacterRange:`,
+/// `characterIndexForPoint:`, Edit menu validation, and macOS Services) without touching `mut App`.
+@repr(C, nopad) @derive(Eq, Show, std.Default, abi.C, Copy)
+pub struct TextContext {
+    pub id: u64
+    pub rev: u64
+    pub x: f32
+    pub y: f32
+    pub h: f32
+    pub size_pt: f32
+    pub sel_start: u32
+    pub sel_end: u32
+    pub face: u32
+    pub flags: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TextContext.inactive() -> ui.TextContext {
+    ui.TextContext {
+        id: 0u64, rev: 0u64, x: 0.0, y: 0.0, h: 0.0, size_pt: 0.0,
+        sel_start: 0u32, sel_end: 0u32, face: 0u32, flags: 0u32,
+    }
 }
 
 /// Physical backing dimensions `(w, h)` in pixels reported by `Window.pixel_size`.
@@ -497,6 +528,8 @@ pub extern service WindowHost {
     fn a11y_update(host: u64, nodes: [ui.engine.A11yNode], removed: [u64], text_bytes: [u8], focus_id: u64, focus_changed: u64) -> u64 = "blood_ui_a11y_update"
     fn a11y_announce(host: u64, text: [u8], polite: u64) -> u64 = "blood_ui_a11y_announce"
     fn set_ime_cursor(host: u64, cursor: [ui.ImeCursor]) -> u64 = "blood_ui_set_ime_cursor"
+    /// Syncs the focused field's text context and UTF-8 text bytes; an empty `ctx` slice clears it.
+    fn set_text_context(host: u64, ctx: [ui.TextContext], text: [u8]) -> u64 = "blood_ui_set_text_context"
     fn ime_preedit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_preedit"
     fn ime_commit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_commit"
 
@@ -543,15 +576,16 @@ priv fn host_abi_c_protos() -> str {
     out
 }
 
-/// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
-/// the 59 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`,
+/// `TextContext`, and the 60 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
 /// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
 pub fn host_abi_c_header() -> str {
     let dm: Option<ui.DisplayMetrics> = .None
     let ax: Option<ui.engine.A11yNode> = .None
     let im: Option<ui.ImeCursor> = .None
+    let tc: Option<ui.TextContext> = .None
     let prelude: str = "#include \"mac/ui_types.h\"\n#ifdef __cplusplus\nextern \"C\" {\n#endif"
-    let aliases: str = "typedef DisplayMetrics UiDisplayMetrics;\ntypedef A11yNode UiA11yNode;\ntypedef ImeCursor UiImeCursor;\n\n// Synchronous modal/live-resize callback invoked on the UI thread while blood_ui_poll_live\n// is inside an OS modal tracking loop, or when draining EV_RESIZE on a custom headless shell.\n// Returning non-zero marks the event handled synchronously; returning 0 leaves it in target_host's\n// inbox. Re-entrant invocations while a callback is already active on the thread are suppressed.\ntypedef uint64_t (*UiLiveEventFn)(uint64_t target_host, const HostEvent *ev, uint64_t ctx);\n_Static_assert(sizeof(size_t) == sizeof(uint64_t), \"WindowHost slice lengths require 64-bit size_t\");"
+    let aliases: str = "typedef DisplayMetrics UiDisplayMetrics;\ntypedef A11yNode UiA11yNode;\ntypedef ImeCursor UiImeCursor;\ntypedef TextContext UiTextContext;\n\n// Synchronous modal/live-resize callback invoked on the UI thread while blood_ui_poll_live\n// is inside an OS modal tracking loop, or when draining EV_RESIZE on a custom headless shell.\n// Returning non-zero marks the event handled synchronously; returning 0 leaves it in target_host's\n// inbox. Re-entrant invocations while a callback is already active on the thread are suppressed.\ntypedef uint64_t (*UiLiveEventFn)(uint64_t target_host, const HostEvent *ev, uint64_t ctx);\n_Static_assert(sizeof(size_t) == sizeof(uint64_t), \"WindowHost slice lengths require 64-bit size_t\");"
     let epilogue: str = "#ifdef __cplusplus\n}\n#endif"
     let out: str = "// Generated by ui.host_abi_c_header() from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C).\n// Do not edit by hand; window_host_tests.blood verifies this file byte-for-byte.\n"
     out.push(abi.c_header("UI_HOST_ABI_GEN_H", [
@@ -559,6 +593,7 @@ pub fn host_abi_c_header() -> str {
         abi.C.c_decl(dm),
         abi.C.c_decl(ax),
         abi.C.c_decl(im),
+        abi.C.c_decl(tc),
         aliases,
         host_abi_c_protos(),
         epilogue,

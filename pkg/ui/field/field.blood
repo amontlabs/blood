@@ -49,6 +49,9 @@ pub struct TextField {
     read_only: bool = false
     // AppKit may send a preedit clear immediately before the commit.
     ended_preedit: bool = false
+    // Set when an EV_SELECT revision check failed or targeted a read-only field;
+    // subsequent guarded EV_COMMIT/EV_PREEDIT events are discarded until cleared.
+    select_dropped: bool = false
     value: str = ""
     rev: u64 = 0
     selection: FieldSelection = FieldSelection {}
@@ -125,6 +128,16 @@ pub fn TextField.selected(f: TextField) -> str {
     f.value[f.selection.start()..f.selection.end()].clone()
 }
 
+/// Whether the field has an undo step available and is editable.
+pub fn TextField.can_undo(f: TextField) -> bool {
+    !f.read_only && f.undo_stack.entries.len() > 0u64
+}
+
+/// Whether the field has a redo step available and is editable.
+pub fn TextField.can_redo(f: TextField) -> bool {
+    !f.read_only && f.redo_stack.entries.len() > 0u64
+}
+
 @budget(max_heap_allocs: 0)
 fn field_boundary(s: str, at: u64, forward: bool) -> u64 {
     ui.doc.boundary(s, at, if forward { .After } else { .Before })
@@ -142,6 +155,7 @@ pub fn TextField.blur(mut f: TextField) {
     f.unmark()
     f.group = .Separate
     f.ended_preedit = false
+    f.select_dropped = false
     f.pointer = FieldPointer {}
 }
 

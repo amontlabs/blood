@@ -197,6 +197,11 @@ uint64_t blood_ui_set_ime_cursor(uint64_t h, const UiImeCursor *cursor, uint64_t
     return 1;
 }
 
+uint64_t blood_ui_set_text_context(uint64_t h, const UiTextContext *ctx, uint64_t ctx_len, const uint8_t *text, uint64_t text_len) {
+    (void)h; (void)ctx; (void)ctx_len; (void)text; (void)text_len;
+    return 0;
+}
+
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
 @implementation BloodSurface

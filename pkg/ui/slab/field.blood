@@ -218,6 +218,9 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
     shown.field_text.clear()
     shown.field_preedit_node = ui.NO_NODE
     shown.ime_cursor = ui.ImeCursor.inactive()
+    shown.text_context = ui.TextContext.inactive()
+    shown.text_context_at = 0u32
+    shown.text_context_len = 0u32
     if fields.len == 0 { return }
     let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
     for f in fields {
@@ -240,9 +243,10 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             .Some(c_at) => if focused { field_clamp_u32(c_at, value_len) } else { field_clamp_u32(f.selection.caret.to_u32(), value_len) }
             .None => field_clamp_u32(f.selection.caret.to_u32(), value_len)
         }
+        let anchor_fallback: u32 = if focused { fallback } else { field_clamp_u32(f.selection.anchor.to_u32(), value_len) }
         let anchor: u32 = match eph.selection {
-            .Some(s) => if s.field == f.id { field_clamp_u32(s.anchor, value_len) } else { fallback }
-            .None => fallback
+            .Some(s) => if s.field == f.id { field_clamp_u32(s.anchor, value_len) } else { anchor_fallback }
+            .None => anchor_fallback
         }
         let head: u32 = match eph.selection {
             .Some(s) => if s.field == f.id { field_clamp_u32(s.head, value_len) } else { fallback }
@@ -335,6 +339,23 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
             let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
             shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+            let ctx_flags: u32 = ui.TEXT_CTX_EDITABLE
+                | (if f.can_undo { ui.TEXT_CTX_CAN_UNDO } else { 0u32 })
+                | (if f.can_redo { ui.TEXT_CTX_CAN_REDO } else { 0u32 })
+            shown.text_context = ui.TextContext {
+                id: f.id.bits
+                rev: f.text_rev
+                x: at.x + ox - scroll
+                y: at.y + oy
+                h
+                size_pt: decl.font[i].effective_pt()
+                sel_start: lo
+                sel_end: hi
+                face: run_face.to_u32()
+                flags: ctx_flags
+            }
+            shown.text_context_at = text_at
+            shown.text_context_len = avail
             continue
         }
         let line_w = field_line_width(decl, laid, f, stops)
@@ -348,7 +369,31 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         } else { 0.0 }
         let wide_field = min_w > tr.w
         shown.field_slides.push(ui.engine.TextSlide { node: f.node, dx: 0.0 - scroll, dy: 0.0, fade_y: 0.0, min_w })
-        if !focused || (value_len == 0u32 && tr.w <= 0.0) { continue }
+        if !focused {
+            if f.read_only && eph.focus == f.id {
+                let avail = field_span_avail(bytes, text_at, value_len)
+                let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, line_w, wide_field)
+                let ox = (tr.x - at.x) + align_dx
+                let run_face = ui.engine.effective_face(decl.font[i], st)
+                // Read-only Scene fields clear local selection and do not support copy/selectAll.
+                shown.text_context = ui.TextContext {
+                    id: f.id.bits
+                    rev: f.text_rev
+                    x: at.x + ox - scroll
+                    y: at.y + oy
+                    h
+                    size_pt: decl.font[i].effective_pt()
+                    sel_start: 0u32
+                    sel_end: 0u32
+                    face: run_face.to_u32()
+                    flags: 0u32
+                }
+                shown.text_context_at = text_at
+                shown.text_context_len = avail
+            }
+            continue
+        }
+        if value_len == 0u32 && tr.w <= 0.0 { continue }
         let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, line_w, wide_field)
         let ox = (tr.x - at.x) + align_dx
         if anchor != head {
@@ -373,6 +418,25 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+        let avail = field_span_avail(bytes, text_at, value_len)
+        let run_face = ui.engine.effective_face(decl.font[i], st)
+        let ctx_flags: u32 = ui.TEXT_CTX_EDITABLE
+            | (if f.can_undo { ui.TEXT_CTX_CAN_UNDO } else { 0u32 })
+            | (if f.can_redo { ui.TEXT_CTX_CAN_REDO } else { 0u32 })
+        shown.text_context = ui.TextContext {
+            id: f.id.bits
+            rev: f.text_rev
+            x: at.x + ox - scroll
+            y: at.y + oy
+            h
+            size_pt: decl.font[i].effective_pt()
+            sel_start: if sel_lo <= avail { sel_lo } else { avail }
+            sel_end: if sel_hi <= avail { sel_hi } else { avail }
+            face: run_face.to_u32()
+            flags: ctx_flags
+        }
+        shown.text_context_at = text_at
+        shown.text_context_len = avail
     }
 }
 
@@ -825,16 +889,55 @@ fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor
     w.eph.set_preedit(f.id, bytes.view_of(), cs, ce)
 }
 
-fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitPrep {
+/// Applies a host-requested UTF-8 byte selection `[start, end]` on the focused single-line field
+/// when `w.slab.shown.text_context.id` matches `f.id` and `rev_lo` matches the low 32 bits of
+/// `f.text_rev` (dropping stale revisions and cross-field selections safely). Clamps and expands
+/// non-empty mid-grapheme offsets outward to UTF-8 grapheme boundaries. Returns `(accepted, changed)`.
+fn field_select<Msg>(mut w: ui.Scene<Msg>, start: u32, end: u32, rev_lo: u32) -> (bool, bool) {
+    let .Some(f) = focused_single_field(w) else { return (false, false) }
+    if w.slab.shown.text_context.id != f.id.bits { return (false, false) }
+    if (f.text_rev & 0xFFFFFFFFu64).to_u32() != rev_lo { return (false, false) }
+    let .Some(span) = current_span(w, f.id) else { return (false, false) }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let raw_lo = if start <= end { start } else { end }
+    let raw_hi = if start <= end { end } else { start }
+    let lo = clamp_field_offset(bytes, span.0, span.1, raw_lo.to_u64())
+    let hi = if raw_hi > raw_lo {
+        clamp_field_offset_ceil(bytes, span.0, span.1, raw_hi.to_u64())
+    } else {
+        lo
+    }
+    w.eph.deferred_selection = .None
+    let changed = sync_field_eph(mut w, f.id, ui.FieldSelection { anchor: lo.to_u64(), caret: hi.to_u64() })
+    (true, changed)
+}
+
+/// Flags describing an incoming `Input.Commit` dispatch.
+@derive(Copy)
+struct CommitFlags {
+    composed: bool = false
+    guarded: bool = false
+}
+
+fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, flags: CommitFlags) -> CommitPrep {
     let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
     let field = f.id
     let (had, pre) = w.eph.take_commit_preedit(field)
     let clean = ui.field_single_line(text)
     if clean.len == 0u64 {
+        if flags.guarded && text.len == 0u64 {
+            let sel = input_selection(w, field, f)
+            if sel.anchor != sel.caret {
+                let del_pending = field_change(mut w, field, ui.FieldOperation.Backspace, "")
+                if del_pending is .Some(_) {
+                    return CommitPrep { pending: move del_pending, had }
+                }
+            }
+        }
         let flushed = flush_deferred_selection(mut w)
         return CommitPrep { pending: .None, had: had || flushed }
     }
-    let op = if composed || pre { ui.FieldOperation.Commit } else { ui.FieldOperation.Type }
+    let op = if flags.composed || pre { ui.FieldOperation.Commit } else { ui.FieldOperation.Type }
     let pending = field_change(mut w, field, op, move clean)
     if pending is .None {
         let flushed = flush_deferred_selection(mut w)
@@ -899,6 +1002,21 @@ fn field_slide_info(shown: ui.engine.Shown, row: u64, mut cursor: u64) -> (f32, 
 @budget(max_heap_allocs: 0)
 priv fn clamp_field_offset(bytes: [u8], at: u32, len: u32, pos: u64) -> u32 {
     ui.edit_snap(bytes, at.to_u64(), field_span_avail(bytes, at, len).to_u64(), pos).to_u32()
+}
+
+/// `pos` clamped into the field's span of `bytes` and rounded up to a grapheme boundary when
+/// `pos` falls strictly inside a grapheme cluster (unchanged if already on a boundary).
+priv fn clamp_field_offset_ceil(bytes: [u8], at: u32, len: u32, pos: u64) -> u32 {
+    let avail = field_span_avail(bytes, at, len).to_u64()
+    let clamped = if pos > avail { avail } else { pos }
+    let base = at.to_u64()
+    let limit = base + avail
+    let down = ui.snap_utf8_cluster(bytes, base, limit, base + clamped) - base
+    if down < clamped && base + down < limit {
+        (ui.next_utf8_cluster(bytes, base + down, limit) - base).to_u32()
+    } else {
+        down.to_u32()
+    }
 }
 
 @budget(max_heap_allocs: 0)

@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 59 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 60 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -3559,6 +3559,12 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         }
     }
     return 1uLL;
+}
+
+// 41b. blood_ui_set_text_context (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_set_text_context(uint64_t host, const UiTextContext *ctx, uint64_t ctx_len, const uint8_t *text, uint64_t text_len) {
+    (void)host; (void)ctx; (void)ctx_len; (void)text; (void)text_len;
+    return 0uLL;
 }
 
 // 42. blood_ui_ime_preedit

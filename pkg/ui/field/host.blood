@@ -20,14 +20,14 @@ fn field_clipboard(mut f: TextField, host: u64, action: FieldAction) -> FieldAct
     }
 }
 
-/// Drain every EV_COMMIT, even if focus moved during this poll batch.
+/// Drain every non-empty EV_COMMIT, even if focus moved during this poll batch.
 /// EV_PREEDIT is a snapshot; EV_COMMIT payloads are a FIFO.
 pub fn field_ime_text(host: u64, ev: ui.engine.HostEvent) -> str needs { ui.WindowHost } {
     if host == 0 { return "" }
     provide { Arena } {
         let out: [u8] = std.slice.new<u8>(1024, 0)
-        let n = if ev.kind == ui.engine.EV_COMMIT { ui.WindowHost.ime_commit(host, mut out) }
-            else if ev.kind == ui.engine.EV_PREEDIT && ev.mods > 0 { ui.WindowHost.ime_preedit(host, mut out) }
+        let n = if ev.kind == ui.engine.EV_COMMIT && ev.a > 0 { ui.WindowHost.ime_commit(host, mut out) }
+            else if ev.kind == ui.engine.EV_PREEDIT && (ev.mods & ui.engine.PREEDIT_LEN_MASK) > 0u32 { ui.WindowHost.ime_preedit(host, mut out) }
             else { 0u64 }
         field_decode(out, n)
     }
@@ -37,15 +37,41 @@ pub fn field_ime_text(host: u64, ev: ui.engine.HostEvent) -> str needs { ui.Wind
 /// committed value changed; Handled includes selection-only and preedit edits.
 pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) -> FieldAction needs { ui.WindowHost } {
     if ev.kind == ui.engine.EV_BLUR { f.blur(); return .Handled }
+    if ev.kind == ui.engine.EV_SELECT {
+        if f.read_only || ev.mods != (f.rev & 0xFFFFFFFFu64).to_u32() {
+            f.select_dropped = true
+            return .Handled
+        }
+        f.select_dropped = false
+        let start = if ev.a < 0 { 0u64 } else { ev.a.to_u64() }
+        let end = if ev.b < 0 { 0u64 } else { ev.b.to_u64() }
+        let lo = if start <= end { start } else { end }
+        let hi = if start <= end { end } else { start }
+        let a = field_boundary(f.value, lo, false)
+        let b = if hi > lo { field_boundary(f.value, hi, true) } else { a }
+        field_place(mut f, a, b)
+        return .Handled
+    }
     if ev.kind == ui.engine.EV_PREEDIT {
+        let guarded = (ev.mods & ui.engine.PREEDIT_GUARDED) != 0u32
+        if guarded && f.select_dropped { return .Handled }
+        f.select_dropped = false
         f.preedit(ui.field_ime_text(host, ev), ev.a.to_u64(), ev.b.to_u64())
         f.ended_preedit = false
         return .Handled
     }
     if ev.kind == ui.engine.EV_COMMIT {
+        // Always drain UiImeCommitQueue (when ev.a > 0) before checking guarded drop.
         let text = ui.field_ime_text(host, ev)
+        let guarded = (ev.mods & ui.engine.COMMIT_GUARDED) != 0u32
+        if guarded && f.select_dropped { return .Handled }
+        f.select_dropped = false
+        if guarded && ev.a == 0 && text.len == 0 {
+            return if !f.selection.empty() { f.cut() } else { .Handled }
+        }
         return if (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32 { f.commit_ime(text, ev.t_ns) } else { f.commit(text, ev.t_ns) }
     }
+    f.select_dropped = false
     let action = f.key(ev)
     if action is .Copy || action is .Cut || action is .Paste {
         return field_clipboard(mut f, host, action)

@@ -1,0 +1,505 @@
+/// Focused-field `ui.TextContext` host sync and `UI_EV_SELECT` (`ui.engine.EV_SELECT = 20`)
+/// regression tests: press-and-hold accent replacement (`"e"` -> `"é"`), emoji UTF-16 surrogate
+/// pair replacement (`"a😀b"` -> `"a🎉b"`), dictation replacement + preedit, stale revision
+/// rejection, UTF-8 boundary clamping, change-only sync with zero redundant idle copies, and
+/// live macOS `UiMetalView` + `Window` end-to-end verification.
+namespace ui.text_context_tests
+
+enum TcMsg {
+    Changed { change: ui.FieldChange }
+    DigitsChanged { change: ui.FieldChange }
+    SimpleChanged { text: str }
+    SetMain { text: str }
+    FocusMain
+    FocusDigits
+    FocusSimple
+    FocusReadOnly
+    BlurToBtn
+    ShiftLayout
+}
+
+priv fn on_field(move change: ui.FieldChange) -> TcMsg {
+    .Changed { change: move change }
+}
+
+priv fn on_digits(move change: ui.FieldChange) -> TcMsg {
+    .DigitsChanged { change: move change }
+}
+
+priv fn on_simple(move text: str) -> TcMsg {
+    .SimpleChanged { text: move text }
+}
+
+struct TcApp {
+    field: ui.TextField = ui.TextField {}
+    digits: ui.TextField = ui.TextField {}
+    simple: str = ""
+    locked: ui.TextField = ui.TextField { read_only: true }
+    shifted: bool = false
+}
+
+priv fn tc_draw(s: TcApp, mut v: ui.View<TcMsg>) {
+    v.col("root", ui.Box { gap: 6.0 }, |mut v| {
+        if s.shifted { v.spacer("top", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: 20.0 }) }
+        v.text_field("main", "Main", s.field, ui.FieldSpec { w: .Fixed { pt: 180.0 } }, on_field)
+        v.text_field("digits", "Digits", s.digits, ui.FieldSpec { w: .Fixed { pt: 180.0 } }, on_digits)
+        v.field("simple", "Simple", s.simple, ui.FieldSpec { w: .Fixed { pt: 180.0 } }, on_simple)
+        v.text_field("ro", "Locked", s.locked, ui.FieldSpec { w: .Fixed { pt: 180.0 } }, on_field)
+        v.button("btn", "Done", TcMsg.BlurToBtn)
+    })
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn tc_on(mut s: TcApp, move msg: TcMsg, move cmds: ui.Cmds<TcMsg>) -> ui.Cmds<TcMsg> {
+    match msg {
+        .Changed { change } => { let _ = s.field.apply_change(change) }
+        .DigitsChanged { change } => {
+            if change.text.len == 0u64 || is_ascii_digits(change.text) {
+                let _ = s.digits.apply_change(change)
+            }
+        }
+        .SimpleChanged { text } => { s.simple = move text }
+        .SetMain { text } => { s.field.set(text) }
+        .FocusMain => cmds.focus(ui.key("root").child("main"))
+        .FocusDigits => cmds.focus(ui.key("root").child("digits"))
+        .FocusSimple => cmds.focus(ui.key("root").child("simple"))
+        .FocusReadOnly => cmds.focus(ui.key("root").child("ro"))
+        .BlurToBtn => cmds.focus(ui.key("root").child("btn"))
+        .ShiftLayout => { s.shifted = true }
+    }
+    cmds
+}
+
+priv fn main_id() -> ui.Id { ui.key("root").child("main") }
+priv fn digits_id() -> ui.Id { ui.key("root").child("digits") }
+priv fn simple_id() -> ui.Id { ui.key("root").child("simple") }
+priv fn ro_id() -> ui.Id { ui.key("root").child("ro") }
+
+priv fn select_ev(start: i32, end: i32, rev: u64, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent {
+        kind: ui.engine.EV_SELECT
+        mods: (rev & 0xFFFFFFFFu64).to_u32()
+        a: start
+        b: end
+        t_ns
+    }
+}
+
+test "TextField.handle applies valid EV_SELECT for accents and emoji, clamps UTF-8 boundaries, and drops stale revisions" {
+    provide { ui.WindowHost } {
+        // 1. Press-and-hold accent: "e" + EV_SELECT(0, 1, rev) + commit("é") -> "é" (not "eé").
+        let f = ui.TextField {}
+        let _ = f.commit("e", 1u64)
+        assert f.value == "e" && f.selection.start() == 1u64 && f.selection.end() == 1u64
+        let rev_e = f.rev
+        assert f.handle(0u64, select_ev(0, 1, rev_e, 2u64)) is ui.FieldAction.Handled
+        assert f.selection.start() == 0u64 && f.selection.end() == 1u64
+        assert f.commit("é", 3u64) is ui.FieldAction.Changed
+        assert f.value == "é"
+
+        // 2. Stale revision is dropped cleanly AND drops following guarded commit/preedit without corrupting text.
+        let cur_sel_s = f.selection.start()
+        let cur_sel_e = f.selection.end()
+        assert f.handle(0u64, select_ev(0, 1, rev_e, 4u64)) is ui.FieldAction.Handled
+        assert f.selection.start() == cur_sel_s && f.selection.end() == cur_sel_e
+        assert f.handle(0u64, ui.engine.HostEvent { kind: ui.engine.EV_COMMIT, mods: ui.engine.COMMIT_GUARDED, a: 0, b: 0, t_ns: 4u64 }) is ui.FieldAction.Handled
+        assert f.handle(0u64, ui.engine.HostEvent { kind: ui.engine.EV_PREEDIT, mods: 1u32 | ui.engine.PREEDIT_GUARDED, a: 1, b: 1, t_ns: 4u64 }) is ui.FieldAction.Handled
+        assert f.value == "é" && f.marked_line == ""
+
+        // 2b. Combining mark outward grapheme expansion ("ae\u{0301}" with EV_SELECT(1, 2) -> [1, 4)).
+        f.set("ae\u{0301}")
+        let rev_comb = f.rev
+        assert f.handle(0u64, select_ev(1, 2, rev_comb, 4u64)) is ui.FieldAction.Handled
+        assert f.selection.start() == 1u64 && f.selection.end() == 4u64
+        assert f.commit("o\u{0301}", 4u64) is ui.FieldAction.Changed
+        assert f.value == "ao\u{0301}"
+
+        // 2c. Guarded empty-string range deletion (Dictation "delete that"): "hello wrld" -> "hello ".
+        f.set("hello wrld")
+        let rev_del = f.rev
+        assert f.handle(0u64, select_ev(6, 10, rev_del, 4u64)) is ui.FieldAction.Handled
+        assert f.handle(0u64, ui.engine.HostEvent { kind: ui.engine.EV_COMMIT, mods: ui.engine.COMMIT_GUARDED, a: 0, b: 0, t_ns: 4u64 }) is ui.FieldAction.Changed
+        assert f.value == "hello "
+
+        // 3. Emoji surrogate replacement: "a😀b" (bytes 0..1, 1..5, 5..6) -> "a🎉b".
+        f.set("a😀b")
+        let rev_em = f.rev
+        assert f.handle(0u64, select_ev(1, 5, rev_em, 5u64)) is ui.FieldAction.Handled
+        assert f.selected() == "😀"
+        assert f.commit("🎉", 6u64) is ui.FieldAction.Changed
+        assert f.value == "a🎉b"
+
+        // 4. Mid-UTF-8 byte offsets clamp and expand outward safely to grapheme boundaries.
+        let rev_after = f.rev
+        assert f.handle(0u64, select_ev(2, 99, rev_after, 7u64)) is ui.FieldAction.Handled
+        assert f.selection.start() == 1u64 && f.selection.end() == 6u64
+
+        // 4b. Read-only TextField rejects EV_SELECT and does not mutate selection.
+        let ro_sel = ui.TextField { read_only: true }
+        ro_sel.set("locked")
+        let ro_rev = ro_sel.rev
+        assert ro_sel.handle(0u64, select_ev(0, 3, ro_rev, 8u64)) is ui.FieldAction.Handled
+        assert ro_sel.selection.start() == 6u64 && ro_sel.selection.end() == 6u64
+
+        // 5. TextField.text_context reflects editable, can_undo, can_redo, and read_only flags.
+        let vp = ui.Rect.new(12.0, 24.0, 160.0, 22.0)
+        let tc1 = f.text_context(main_id(), vp)
+        assert tc1.id == main_id().bits && tc1.rev == f.rev
+        assert tc1.flags == (ui.TEXT_CTX_EDITABLE | ui.TEXT_CTX_CAN_UNDO)
+        assert tc1.sel_start == 1u32 && tc1.sel_end == 6u32
+        let _ = f.apply_change(ui.FieldChange { operation: .Undo, selection: f.selection, basis: .Some(f.rev) })
+        let tc2 = f.text_context(main_id(), vp)
+        assert tc2.flags == (ui.TEXT_CTX_EDITABLE | ui.TEXT_CTX_CAN_REDO)
+        let ro = ui.TextField { read_only: true }
+        ro.set("abc")
+        let tc_ro = ro.text_context(ro_id(), vp)
+        assert tc_ro.flags == 0u32
+    }
+}
+
+test "Scene View.text_field and View.field handle EV_SELECT accents, emoji, dictation, and stale revision drops" {
+    let app = TcApp {}
+    let w = ui.Scene.open<TcMsg>(64, 300.0, 180.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+
+    // 1. View.text_field: type "e", then EV_SELECT(0, 1, rev) + Commit("é") -> "é" (NOT "eé").
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusMain, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    w.input_with(mut app, ui.Input.Commit { text: "e" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert app.field.value == "e"
+    let rev1 = app.field.rev
+    assert sh.core.text_context.id == main_id().bits
+    assert sh.core.text_context.rev == rev1
+    assert std.text.from_utf8_lossy(sh.core.text_context_bytes.view_of()) == "e"
+
+    let .Some(sel_in) = select_ev(0, 1, rev1, 10u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, sel_in, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "é" }, tc_draw, tc_on)
+    assert app.field.value == "é"
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context.rev == app.field.rev
+    assert std.text.from_utf8_lossy(sh.core.text_context_bytes.view_of()) == "é"
+
+    // 2. Stale EV_SELECT revision is dropped AND atomically drops following guarded Commit/Preedit (even multi-chunk).
+    let before_sel = sh.core.text_context.sel_start
+    let .Some(stale_in) = select_ev(0, 2, rev1, 20u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, stale_in, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "X", guarded: true }, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "Y", guarded: true }, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Preedit { text: "Z", cursor_start: 1u32, cursor_end: 1u32, guarded: true }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert app.field.value == "é"
+    assert sh.core.text_context.sel_start == before_sel && sh.core.text_context.sel_end == before_sel
+
+    // 2b. Back-to-back "e" + EV_SELECT(0, 1, rev+1) + guarded Commit("é") in ONE tick without stepping yields "é".
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_base = app.field.rev
+    w.input_with(mut app, ui.Input.Commit { text: "e" }, tc_draw, tc_on)
+    let .Some(btb_sel) = select_ev(0, 1, rev_base + 1u64, 25u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, btb_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "é", guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "é"
+
+    // 2c. Combining mark & Thai/Lao UAX #29 outward grapheme expansion ("ae\u{0301}", "กำ", "ກຳ").
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "ae\u{0301}" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_comb = app.field.rev
+    let .Some(comb_sel) = select_ev(1, 2, rev_comb, 27u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, comb_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "o\u{0301}", guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "ao\u{0301}"
+
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "\u{0E01}\u{0E33}" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_thai = app.field.rev
+    let .Some(thai_sel) = select_ev(3, 6, rev_thai, 27u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, thai_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "\u{0E01}\u{0E32}", guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "\u{0E01}\u{0E32}"
+
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "\u{0E81}\u{0EB3}" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_lao = app.field.rev
+    let .Some(lao_sel) = select_ev(3, 6, rev_lao, 27u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, lao_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "\u{0E81}\u{0EB2}", guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "\u{0E81}\u{0EB2}"
+
+    // 2c-ii. Atomic [Preedit(""), Select(stale), Commit(composed, guarded)] order: Preedit("") clears
+    //        composition BEFORE Select(stale) sets select_dropped, so Commit is dropped cleanly!
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "keep" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let stale_rev = app.field.rev - 1u64
+    w.input_with(mut app, ui.Input.Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 }, tc_draw, tc_on)
+    let .Some(st_sel) = select_ev(0, 4, stale_rev, 28u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, st_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "DROP", composed: true, guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "keep"
+
+    // 2d. Guarded empty-string range deletion ("hello wrld" -> "hello "); control-only guarded commit is a no-op.
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "hello wrld" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_gdel = app.field.rev
+    let .Some(gdel_sel) = select_ev(6, 10, rev_gdel, 28u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, gdel_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "\u{0001}", guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "hello wrld"
+    w.input_with(mut app, ui.Input.Commit { text: "", guarded: true }, tc_draw, tc_on)
+    assert app.field.value == "hello "
+
+    // 2e. Cross-field rev collision: focus switches from Main to Simple BEFORE stepping -> stale Main EV_SELECT + guarded Commit dropped!
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context.id == main_id().bits
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusSimple, tc_draw, tc_on)
+    // Do NOT step yet: shown.text_context.id is still Main while focus is now Simple (rev == 0).
+    let .Some(cross_sel) = select_ev(0, 0, 0u64, 29u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, cross_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "LEAK", guarded: true }, tc_draw, tc_on)
+    assert app.simple == ""
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusMain, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+
+    // 3. Emoji replacement: "a😀b" with EV_SELECT(1, 5, rev) + Commit("🎉") -> "a🎉b".
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "a😀b" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_em = app.field.rev
+    let .Some(em_sel) = select_ev(1, 5, rev_em, 30u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, em_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "🎉" }, tc_draw, tc_on)
+    assert app.field.value == "a🎉b"
+
+    // 4. Dictation word correction with preedit: "hello wrld" -> EV_SELECT(6, 10) + Preedit("world") + Commit("world").
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: "hello wrld" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    let rev_d = app.field.rev
+    let .Some(d_sel) = select_ev(6, 10, rev_d, 40u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, d_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Preedit { text: "world", cursor_start: 5u32, cursor_end: 5u32 }, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "world", composed: true }, tc_draw, tc_on)
+    assert app.field.value == "hello world"
+
+    // 5. View.field (engine-held SimpleFieldBook): "e" -> EV_SELECT(0, 1, rev) + Commit("é") -> "é".
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusSimple, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    w.input_with(mut app, ui.Input.Commit { text: "e" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert app.simple == "e"
+    assert sh.core.text_context.id == simple_id().bits
+    let srev = sh.core.text_context.rev
+    let .Some(s_sel) = select_ev(0, 1, srev, 50u64).input(0.0, 0.0) else { assert false; return }
+    w.input_with(mut app, s_sel, tc_draw, tc_on)
+    w.input_with(mut app, ui.Input.Commit { text: "é" }, tc_draw, tc_on)
+    assert app.simple == "é"
+}
+
+test "TextContext syncs only on id, rev, text, selection, rect, or undo/redo flag changes and clears on blur" {
+    let app = TcApp {}
+    app.locked.set("readonly")
+    app.locked.select(0u64, 4u64)
+    let w = ui.Scene.open<TcMsg>(64, 320.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+
+    // 1. Initial unfocused frame leaves text_context inactive and clean (no redundant sync).
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context.id == 0u64
+    assert !sh.core.text_context_dirty
+    assert sh.core.text_context_bytes.len() == 0u64
+
+    // 2. Focusing main field marks text_context dirty with editable flag only.
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusMain, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.id == main_id().bits
+    assert sh.core.text_context.flags == ui.TEXT_CTX_EDITABLE
+    sh.core.text_context_dirty = false
+
+    // 3. Re-encoding an unchanged idle frame keeps text_context_dirty false (zero redundant copies).
+    let a0 = std.perf.heap_allocs()
+    sh.core.encode(w.slab.v.decl, w.slab.shown, ui.engine.FrameKind.Idle)
+    assert !sh.core.text_context_dirty
+    assert std.perf.heap_allocs() == a0
+
+    // 4. Typing flips can_undo, text, rev, and marks dirty.
+    w.input_with(mut app, ui.Input.Commit { text: "hi" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.flags == (ui.TEXT_CTX_EDITABLE | ui.TEXT_CTX_CAN_UNDO)
+    assert std.text.from_utf8_lossy(sh.core.text_context_bytes.view_of()) == "hi"
+    sh.core.text_context_dirty = false
+
+    // 5. Selection change marks dirty without changing text.
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.sel_start == 0u32 && sh.core.text_context.sel_end == 2u32
+    sh.core.text_context_dirty = false
+
+    // 6. Undo clears can_undo and sets can_redo.
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.flags == (ui.TEXT_CTX_EDITABLE | ui.TEXT_CTX_CAN_REDO)
+    sh.core.text_context_dirty = false
+
+    // 6b. Moving the focused field rect marks dirty.
+    let prev_y = sh.core.text_context.y
+    ui.dispatch_with(mut w, mut app, TcMsg.ShiftLayout, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.y > prev_y + 10.0
+    sh.core.text_context_dirty = false
+
+    // 6c. Filtered/rejected commit on a digits-only TextField STILL marks text_context_dirty
+    //     so the host's optimistic mutation reconciles back to Blood's true text and rev!
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusDigits, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    w.input_with(mut app, ui.Input.Commit { text: "12" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert app.digits.value == "12" && sh.core.text_context.id == digits_id().bits
+    sh.core.text_context_dirty = false
+    w.input_with(mut app, ui.Input.Commit { text: "a" }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert app.digits.value == "12"
+    assert sh.core.text_context_dirty
+    sh.core.text_context_dirty = false
+    // Next idle frame without Commit/Select/Preedit stays clean (zero redundant sync).
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert !sh.core.text_context_dirty
+
+    // 7. Focusing read-only Scene field emits TextContext with flags == 0 and empty selection (no read-only copy/selectAll).
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusReadOnly, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.id == ro_id().bits
+    assert sh.core.text_context.flags == 0u32
+    assert sh.core.text_context.sel_start == 0u32 && sh.core.text_context.sel_end == 0u32
+    assert std.text.from_utf8_lossy(sh.core.text_context_bytes.view_of()) == "readonly"
+    sh.core.text_context_dirty = false
+
+    // 7b. Large (>4096 B) field text shrinks cached text_context_bytes capacity to 0 on blur.
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusMain, tc_draw, tc_on)
+    let big: str = ""
+    std.text.reserve(mut big, 5000u64)
+    for _ in 0u64..5000u64 { big.push("a") }
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: move big }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_bytes.len() == 5000u64 && sh.core.text_context_bytes.cap() > 4096u64
+    sh.core.text_context_dirty = false
+
+    // 8. Blurring to a button clears TextContext, frees large buffer, and marks dirty so host clears with empty ctx slice.
+    ui.dispatch_with(mut w, mut app, TcMsg.BlurToBtn, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context_dirty
+    assert sh.core.text_context.id == 0u64
+    assert sh.core.text_context_bytes.len() == 0u64 && sh.core.text_context_bytes.cap() == 0u64
+    sh.core.text_context_dirty = false
+    sh.core.encode(w.slab.v.decl, w.slab.shown, ui.engine.FrameKind.Idle)
+    assert !sh.core.text_context_dirty
+
+    // 8b. Oversized (>1 MiB) field publishes inactive empty TextContext rather than wrong-offset clamped bytes.
+    ui.dispatch_with(mut w, mut app, TcMsg.FocusMain, tc_draw, tc_on)
+    let huge: str = ""
+    std.text.reserve(mut huge, ui.FIELD_HISTORY_BYTES + 16u64)
+    let block = "0123456789abcdef"
+    for _ in 0u64..65537u64 { huge.push(block) }
+    ui.dispatch_with(mut w, mut app, TcMsg.SetMain { text: move huge }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context.id == 0u64 && sh.core.text_context_bytes.len() == 0u64
+
+    // 9. Live headless Window flush clears text_context_dirty and delivers EV_SELECT via poll_inputs_with.
+    provide { ui.WindowHost } {
+        if std.os.macos() && !ui.host_capabilities().is_empty() {
+            let live_sh = ui.Window.open(260.0, 160.0, "tc-live", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+            defer live_sh.close()
+            assert live_sh.is_open()
+            let lapp = TcApp {}
+            lapp.field.set("e")
+            let lw = ui.Scene.open<TcMsg>(64, 260.0, 160.0)
+            lw.prefer(.Instant)
+            let _ = lw.step_host_with(lapp, mut live_sh, tc_draw)
+            ui.dispatch_with(mut lw, mut lapp, TcMsg.FocusMain, tc_draw, tc_on)
+            let fk = lw.step_host_with(lapp, mut live_sh, tc_draw)
+            assert live_sh.core.text_context_dirty
+            assert live_sh.core.text_context.id == main_id().bits
+            let _ = live_sh.flush_offscreen(lw.slab.v.decl.bytes.view_of(), fk, false)
+            assert !live_sh.core.text_context_dirty
+            assert live_sh.core.last_synced_text_ctx_id == main_id().bits
+
+            // Post EV_SELECT(0, 1, rev) through the live host inbox and verify selection updates.
+            let rev_lo = (lapp.field.rev & 0xFFFFFFFFu64).to_u32()
+            assert live_sh.post_event(ui.engine.EV_SELECT, rev_lo, 0, 1)
+            let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(8, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+            let open_ok = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 8u64)
+                live_sh.poll_inputs_with(0u64, mut into, mut lw, mut lapp, ui.OutlineText {}, tc_draw, tc_on)
+            }
+            assert open_ok
+            lw.input_with(mut lapp, ui.Input.Commit { text: "é", guarded: true }, tc_draw, tc_on)
+            assert lapp.field.value == "é"
+            let ek = lw.step_host_with(lapp, mut live_sh, tc_draw)
+            let _ = live_sh.flush_offscreen(lw.slab.v.decl.bytes.view_of(), ek, false)
+            assert live_sh.core.last_synced_text_ctx_id == main_id().bits
+
+            // Same-batch cross-field switch: Tab moves focus Main -> Digits -> Simple while last_synced_text_ctx_id
+            // is still Main; the paired EV_SELECT in the same poll batch must drop and latch select_dropped!
+            assert live_sh.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_TAB, 48)
+            assert live_sh.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_TAB, 48)
+            assert live_sh.post_event(ui.engine.EV_SELECT, 0u32, 0, 0)
+            let open_ok2 = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 8u64)
+                live_sh.poll_inputs_with(0u64, mut into, mut lw, mut lapp, ui.OutlineText {}, tc_draw, tc_on)
+            }
+            assert open_ok2
+            assert lw.focused() == simple_id()
+            assert live_sh.core.last_synced_text_ctx_id == main_id().bits
+            assert lw.eph.select_dropped
+            // Dispatching EV_SELECT also marks text_context_dirty so next flush reconciles the host.
+            assert live_sh.core.text_context_dirty
+            lw.input_with(mut lapp, ui.Input.Commit { text: "STALE", guarded: true }, tc_draw, tc_on)
+            assert lapp.simple == ""
+
+            // Filtered edit via live poll_inputs_with marks text_context_dirty even when digits-only rejects it.
+            ui.dispatch_with(mut lw, mut lapp, TcMsg.FocusDigits, tc_draw, tc_on)
+            let dk = lw.step_host_with(lapp, mut live_sh, tc_draw)
+            let _ = live_sh.flush_offscreen(lw.slab.v.decl.bytes.view_of(), dk, false)
+            assert !live_sh.core.text_context_dirty && live_sh.core.last_synced_text_ctx_id == digits_id().bits
+            assert live_sh.post_event(ui.engine.EV_COMMIT, 0u32, 0, 97)
+            let open_ok3 = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 8u64)
+                live_sh.poll_inputs_with(0u64, mut into, mut lw, mut lapp, ui.OutlineText {}, tc_draw, tc_on)
+            }
+            assert open_ok3 && lapp.digits.value == "" && live_sh.core.text_context_dirty
+
+            // Pre-poll field switch: stepping Simple makes text_context_dirty; poll_window flushes
+            // Simple's TextContext and host purges queued EV_SELECT before returning 0 events.
+            ui.dispatch_with(mut lw, mut lapp, TcMsg.FocusSimple, tc_draw, tc_on)
+            let _ = lw.step_host_with(lapp, mut live_sh, tc_draw)
+            assert live_sh.post_event(ui.engine.EV_SELECT, 0u32, 0, 0)
+            let purged_n = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 8u64)
+                live_sh.poll_window(0u64, mut into, mut lw, ui.OutlineText {})
+            }
+            assert purged_n == 0u64 && live_sh.core.last_synced_text_ctx_id == simple_id().bits
+
+            // Blur clears host TextContext with empty ctx slice.
+            ui.dispatch_with(mut lw, mut lapp, TcMsg.BlurToBtn, tc_draw, tc_on)
+            let bk = lw.step_host_with(lapp, mut live_sh, tc_draw)
+            assert live_sh.core.text_context_dirty && live_sh.core.text_context.id == 0u64
+            let _ = live_sh.flush_offscreen(lw.slab.v.decl.bytes.view_of(), bk, false)
+            assert !live_sh.core.text_context_dirty
+            assert live_sh.core.last_synced_text_ctx_id == 0u64
+        }
+    }
+}

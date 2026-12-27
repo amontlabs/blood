@@ -159,6 +159,12 @@ pub struct Ephemera {
     /// Bound at composition start; later frames can clip the pane out.
     preedit_document: Option<ui.authority.Owner> = .None
     cancel_ime: bool = false
+    /// Latched when `Input.Select` / `EV_SELECT` was dropped (stale rev, field mismatch, read-only,
+    /// or unfocused) so immediately following guarded `Preedit`/`Commit` events are discarded too.
+    select_dropped: bool = false
+    /// Set whenever `Preedit`, `Commit`, or `Select` was dispatched so the next frame forces a
+    /// host `TextContext` resync (reconciling optimistic host mutations even if the app filtered the edit).
+    text_context_resync: bool = false
     scroll: Vec<ui.engine.ScrollAt>
     scroll_cap: u64
     scroll_clock: u64

@@ -1,8 +1,8 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 59
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 60
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 59 blood_ui_* prototypes
-// come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiTextContext, UiLiveEventFn, and all 60 blood_ui_*
+// prototypes come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
 #include "ui_host_abi_gen.h"
@@ -67,10 +67,23 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
-// UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
-// UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
-// commit came from OS key auto-repeat; the two flags are never combined.
-#define UI_COMMIT_COMPOSED 1u
+// Host-requested selection update for the focused field: a..b = UTF-8 byte offsets,
+// mods = low 32 bits of field revision (rev). Matches ui.engine.EV_SELECT.
+#define UI_EV_SELECT      20u
+// UiTextContext.flags bits (pkg/ui/host/abi.blood's TEXT_CTX_*).
+#define UI_TEXT_CTX_EDITABLE 1u
+#define UI_TEXT_CTX_CAN_UNDO 2u
+#define UI_TEXT_CTX_CAN_REDO 4u
+// UI_EV_COMMIT mods bits: UI_COMMIT_COMPOSED is set when active marked/preedit text preceded the
+// commit; UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
+// commit came from OS key auto-repeat; UI_COMMIT_GUARDED (32u) is set when paired with a preceding
+// UI_EV_SELECT (including subsequent chunks of a chunked replacement or a 0-byte range deletion).
+#define UI_COMMIT_COMPOSED  1u
+#define UI_COMMIT_GUARDED   32u
+// UI_EV_PREEDIT mods bits: low 31 bits carry UTF-8 byte length (0 = clear); bit 31 is set when
+// paired with a preceding UI_EV_SELECT so a dropped revision discards the guarded preedit.
+#define UI_PREEDIT_GUARDED  0x80000000u
+#define UI_PREEDIT_LEN_MASK 0x7FFFFFFFu
 // EV_QUIT (kind == 10) mods bit set for app-level termination (Cmd+Q, Quit menu item, Dock Quit,
 // AppleEvent, or OS logout/shutdown); 0u means single-window close; a == 0. Matches ui.QUIT_APP
 // in pkg/ui/host/abi.blood.
@@ -218,7 +231,7 @@
 #define UI_CAP_IME               (1uLL << 14)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (60 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -238,6 +251,9 @@
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.
 // - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
 //   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
+// - blood_ui_set_text_context: syncs the focused field's UiTextContext and UTF-8 bytes to the host;
+//   an empty ctx slice (ctx_len == 0) clears the cached text context. Returns 1 on success, 0 on
+//   invalid host/arguments or when unsupported (Linux/Windows/iOS/Android).
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in

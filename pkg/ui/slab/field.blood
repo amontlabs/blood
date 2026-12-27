@@ -1033,14 +1033,45 @@ fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.FieldSelection
     .Some(ui.FieldSelection { anchor, caret })
 }
 
+@budget(max_heap_allocs: 0)
+priv fn field_click_selection(bytes: [u8], span: (u32, u32), off: u32, clicks: u32, snap_prev: bool) -> ui.FieldSelection {
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    if clicks == 3u32 {
+        return ui.FieldSelection { anchor: 0u64, caret: avail }
+    }
+    if clicks == 2u32 {
+        let base = span.0.to_u64()
+        let at = off.to_u64()
+        if snap_prev && at > 0u64 && at <= avail {
+            let prev = ui.prev_utf8_cluster(bytes, base, base + at)
+            at = prev - base
+        }
+        let (lo, hi) = ui.edit_run(bytes, base, avail, at)
+        return ui.FieldSelection { anchor: lo, caret: hi }
+    }
+    ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }
+}
+
 /// Hit-tests a pointer press against the confirmed `FieldRoute` and `DisplayedField`
 /// only when the displayed text revision matches the live field revision. When the
 /// displayed text revision is stale, rejects the stale coordinate hit and preserves
 /// the live selection rather than mixing confirmed geometry with unconfirmed glyphs.
+/// Honors `click_count > 0` (e.g. AppKit `[NSEvent clickCount]`) for double-click word
+/// and triple-click line selection, falling back to a 450 ms / 4 pt timer when `0`.
 @budget(max_heap_allocs: 0)
-fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui.FieldSelection>) -> bool {
-    let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui.FieldSelection>, click_count: u8 = 0u8, click_ns: u64 = 0u64) -> bool {
+    let .Some(f) = current_field(w, id) else {
+        w.eph.field_click_id = ui.Id.none()
+        w.eph.field_clicks = 0u32
+        w.eph.field_click_base = 0u32
+        return false
+    }
+    if !(f.kind is .SingleLine) || f.read_only {
+        w.eph.field_click_id = ui.Id.none()
+        w.eph.field_clicks = 0u32
+        w.eph.field_click_base = 0u32
+        return false
+    }
     let owner = field_owner(w, id)
     let acquiring = match w.eph.declared_selection {
         .Some(d) => d.owner != owner
@@ -1051,6 +1082,36 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     w.eph.deferred_selection = .None
     let canceled = if w.eph.preedit is .Some(p) && p.field == id { w.eph.cancel_preedit() } else { false }
     let fallback = keep ?? f.selection
+    let ns = if click_ns != 0u64 { click_ns } else { w.now_ns }
+    let same_field = !w.eph.field_click_id.is_none() && w.eph.field_click_id == id
+    let clicks: u32 = if click_count > 0u8 {
+        let hc = click_count.to_u32()
+        if hc <= 1u32 {
+            w.eph.field_click_base = 0u32
+            1u32
+        } else if !same_field || hc <= w.eph.field_click_base {
+            w.eph.field_click_base = hc - 1u32
+            1u32
+        } else {
+            let eff = hc - w.eph.field_click_base
+            ((eff - 1u32) % 3u32) + 1u32
+        }
+    } else {
+        w.eph.field_click_base = 0u32
+        if w.eph.field_clicks > 0u32
+            && same_field
+            && ns > w.eph.field_click_ns
+            && ns - w.eph.field_click_ns <= 450_000_000u64
+            && std.f32.abs(x - w.eph.field_click_x) <= 4.0 {
+            w.eph.field_clicks % 3u32 + 1u32
+        } else {
+            1u32
+        }
+    }
+    w.eph.field_click_id = id
+    w.eph.field_click_x = x
+    w.eph.field_click_ns = ns
+    w.eph.field_clicks = clicks
     let .Some(route) = w.pointer_field_route(id) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if !(route.kind is .SingleLine) { return canceled }
     let .Some(df) = w.pointer_displayed_field(route.target) else { return sync_field_eph(mut w, id, fallback) || canceled }
@@ -1064,6 +1125,14 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
         let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
         let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
         let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
+        if clicks > 1u32 && df.value_len > 0u32 {
+            if current_span(w, id) is .Some(span) && span.1 == df.value_len {
+                let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+                let snap_prev = clicks == 2u32 && off > 0u32 && field_stop_x(rstops, route.first_stop, route.stop_count, off, 0.0) > local
+                let sel = field_click_selection(bytes, span, off, clicks, snap_prev)
+                return sync_field_eph(mut w, id, sel) || canceled
+            }
+        }
         return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
     }
     let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
@@ -1072,7 +1141,9 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
     let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
     let off = field_hit_clusters(bytes, span, local, total)
-    sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    let snap_prev = clicks == 2u32 && off > 0u32 && field_cluster_x(bytes, span.0, span.1, off, total, 0.0) > local
+    let sel = field_click_selection(bytes, span, off, clicks, snap_prev)
+    sync_field_eph(mut w, id, sel) || canceled
 }
 
 @budget(max_heap_allocs: 0)

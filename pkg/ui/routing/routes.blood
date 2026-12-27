@@ -124,6 +124,13 @@ pub struct TabStop {
     kind: ui.TabStopKind = ui.TabStopKind.Control
 }
 
+/// One confirmed node-level `View.first_click` override captured alongside `FrameData`.
+@derive(Copy, Eq)
+pub struct FirstClickTarget {
+    key: u64
+    mode: ui.FirstClick
+}
+
 pub struct FrameData {
     block: Option<u64> = .None
     focus: Option<ui.authority.Target> = .None
@@ -139,6 +146,7 @@ pub struct FrameData {
     fields: Vec<DisplayedField>
     drags: Vec<DisplayedRect>
     inputs: Vec<DisplayedRect> = []
+    first_clicks: Vec<FirstClickTarget> = []
     keys: Vec<DisplayedKey>
     occluded: Vec<ui.Id>
 }
@@ -151,6 +159,7 @@ fn FrameData.new(cap: u64) -> FrameData {
         fields: Vec.with_capacity(cap)
         drags: Vec.with_capacity(cap)
         inputs: Vec.with_capacity(cap)
+        first_clicks: Vec.with_capacity(cap)
         keys: Vec.with_capacity(frame_keys_cap(cap))
         occluded: Vec.with_capacity(cap)
     }
@@ -229,6 +238,7 @@ pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     copy_vec(mut r.pointer_frame.fields, r.displayed.fields)
     copy_vec(mut r.pointer_frame.drags, r.displayed.drags)
     copy_vec(mut r.pointer_frame.inputs, r.displayed.inputs)
+    copy_vec(mut r.pointer_frame.first_clicks, r.displayed.first_clicks)
     r.pointer_frozen = true
 }
 
@@ -346,6 +356,11 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
     if h.kind is .Button {
         r.staged.tabs.push(TabStop { target, kind: tab_stop_kind_of(decl, h.node.to_u64(), target) })
+        if decl.has_first_click {
+            if node_first_click(decl, h.node.to_u64()) is .Some(mode) {
+                r.staged.first_clicks.push(FirstClickTarget { key: target.owner.key, mode })
+            }
+        }
     }
     if h.kind is .Scroll {
         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
@@ -501,6 +516,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.staged.fields.clear()
     r.staged.drags.clear()
     r.staged.inputs.clear()
+    r.staged.first_clicks.clear()
     r.staged.tabs.clear()
     r.overlays.clear()
     r.backdrops.clear()
@@ -848,7 +864,21 @@ fn rect_in_list(list: Vec<DisplayedRect>, key: u64) -> Option<ui.Rect> {
     .None
 }
 
+@budget(max_heap_allocs: 0)
+fn first_click_in_list(list: Vec<FirstClickTarget>, key: u64) -> Option<ui.FirstClick> {
+    for item in list {
+        if item.key == key { return .Some(item.mode) }
+    }
+    .None
+}
+
 namespace ui
+
+@budget(max_heap_allocs: 0)
+fn Scene.first_click_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.FirstClick> {
+    if w.routing.pointer_frozen { ui.engine.first_click_in_list(w.routing.pointer_frame.first_clicks, key) }
+    else { ui.engine.first_click_in_list(w.routing.displayed.first_clicks, key) }
+}
 
 @budget(max_heap_allocs: 0)
 fn Scene.scroll_range_for<Msg>(w: Scene<Msg>, key: u64) -> Option<ui.engine.ScrollRange> {

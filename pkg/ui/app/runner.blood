@@ -196,6 +196,7 @@ priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt
 
 priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
     lw.session.set_motion(lw.spec.motion)
+    lw.session.set_first_click(lw.spec.first_click)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
     if lw.spec.screen_share_private {
         let _ = lw.sh.set_screen_share_private(true)
@@ -251,6 +252,9 @@ priv fn diff_window_props<WinId, Msg>(
     }
     if !(lw.spec.motion == spec.motion) {
         lw.session.set_motion(spec.motion)
+    }
+    if lw.spec.first_click != spec.first_click {
+        lw.session.set_first_click(spec.first_click)
     }
     let old_sb = kind_sidebar_w(lw.spec.kind)
     let new_sb = kind_sidebar_w(spec.kind)

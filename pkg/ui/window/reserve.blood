@@ -826,6 +826,7 @@ pub fn reserve_frame_data(mut f: FrameData, cap: u64) {
     grow_vec(mut f.inputs, cap)
     grow_vec(mut f.keys, frame_keys_cap(cap))
     grow_vec(mut f.occluded, cap)
+    grow_vec(mut f.first_clicks, cap)
 }
 
 namespace ui

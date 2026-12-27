@@ -3065,3 +3065,25 @@ test "two idle live windows sleep the full idle wait where the host wakes for an
         assert compute_wait_ms(r) == 0u64
     }
 }
+
+test "WindowSpec.first_click defaults to Acts and applies to Scene on open and live spec diff" {
+    provide { ui.WindowHost } {
+        let def_spec = ui.app.WindowSpec.standard(200.0, 120.0)
+        assert def_spec.first_click is ui.FirstClick.Acts
+        let act_spec = ui.app.WindowSpec { first_click: ui.FirstClick.Activates, ..def_spec }
+        assert !(def_spec == act_spec)
+
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", act_spec, false)
+        apply_initial_props(mut r.live[0u64], r.fonts)
+        assert r.live[0u64].session.scene.first_click() is ui.FirstClick.Activates
+
+        let tb = std.bytes.of_str("M")
+        diff_window_props(mut r.live[0u64], tb.view_of(), def_spec, true, true)
+        assert r.live[0u64].session.scene.first_click() is ui.FirstClick.Acts
+        r.live[0u64].spec = def_spec
+        diff_window_props(mut r.live[0u64], tb.view_of(), act_spec, true, true)
+        assert r.live[0u64].session.scene.first_click() is ui.FirstClick.Activates
+    }
+}

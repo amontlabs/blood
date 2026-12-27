@@ -521,7 +521,8 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
     for i in a.marks..src.marks.len() {
         let m = src.marks[i]
         if m.draggable || m.input_handler { dst.has_routes = true }
-        let value_at = if m.is_switch || m.is_dialog || m.decorative || m.draggable || m.input_handler
+        if m.first_click != 0u8 { dst.has_first_click = true }
+        let value_at = if m.is_switch || m.is_dialog || m.decorative || m.draggable || m.input_handler || m.first_click != 0u8
             || (m.value_len == 0u32 && (m.a11y_id_len > 0u16 || m.a11y_label_len > 0u32 || m.value_at.to_u64() < a.bytes)) {
             0u32
         } else {

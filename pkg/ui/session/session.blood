@@ -65,6 +65,11 @@ pub fn Session.set_motion<Msg>(mut s: ui.Session<Msg>, pref: ui.MotionPref) {
     s.scene.prefer(pref)
 }
 
+/// Updates the session's inactive-window first-click policy.
+pub fn Session.set_first_click<Msg>(mut s: ui.Session<Msg>, mode: ui.FirstClick) {
+    s.scene.set_first_click(mode)
+}
+
 /// Returns `false` for backward `EV_TICK` events (`ev.t_ns < scene.now_ns`) so hosts never
 /// rewind the scene clock.
 @budget(max_heap_allocs: 0)

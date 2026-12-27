@@ -910,6 +910,8 @@ pub struct Decl {
     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
     /// Private-tail truncation never clears it; `Decl.clear` resets it to `false`.
     has_overlay: bool = false
+    /// Conservative latch: `true` once `View.first_click` marks any node in this declaration.
+    has_first_click: bool = false
     /// Nodes whose fixed axes participate in placement springs, in declaration order.
     sprung: Vec<u32>
     /// Owner generation paired with this declaration; zero for unowned decoration.
@@ -1083,6 +1085,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.keys.clear()
     d.has_routes = false
     d.has_overlay = false
+    d.has_first_click = false
     d.sprung.clear()
     d.owner_gen.clear()
     d.styles.push(ui.Style.plain())

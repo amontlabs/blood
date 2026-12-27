@@ -1,0 +1,555 @@
+/// Headless tests for inactive-window first-click policy (`FirstClick.Acts` / `.Activates`,
+/// `View.first_click`, `UI_MOD_INACTIVE`) and AppKit click count (`UI_MOD_CLICK_COUNT_*`) in
+/// `TextField`, declarative `View.field`, and `View.on_input`.
+namespace ui.first_click_tests
+
+@derive(Eq)
+priv enum Msg {
+    BtnClick
+    RowClick
+    NestedRowClick
+    DangerClick
+    MemoRowClick
+    DragEv { kind: u8 }
+    InputDown { src: u8, button: ui.Button, clicks: u32 }
+    SetField { value: str }
+    SetField2 { value: str }
+}
+
+priv fn set_field(move value: str) -> Msg { Msg.SetField { value: move value } }
+priv fn set_field2(move value: str) -> Msg { Msg.SetField2 { value: move value } }
+
+priv struct App {
+    btn_clicks: u64 = 0u64
+    row_clicks: u64 = 0u64
+    nested_row_clicks: u64 = 0u64
+    danger_clicks: u64 = 0u64
+    memo_row_clicks: u64 = 0u64
+    drag_events: u64 = 0u64
+    input_downs: u64 = 0u64
+    last_input_src: u8 = 0u8
+    last_input_button: ui.Button = ui.Button.Left
+    last_input_clicks: u32 = 0u32
+    field_text: str = "hello world again"
+    field2_text: str = "second field text"
+}
+
+priv fn app_draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        v.button("btn", "Save", Msg.BtnClick)
+
+        v.row("row", ui.Box { w: .Fixed(180.0), h: .Fixed(24.0) }) { mut v =>
+            v.text("lbl", "Opt-in Row", ui.StyleId.none())
+        }
+        v.on_click(Msg.RowClick)
+        v.first_click(ui.FirstClick.Acts)
+
+        v.col("group", ui.Box { gap: 2.0 }) { mut v =>
+            v.first_click(ui.FirstClick.Acts)
+            v.row("child_row", ui.Box { w: .Fixed(180.0), h: .Fixed(24.0) }) { mut v =>
+                v.text("lbl", "Inherited Row", ui.StyleId.none())
+            }
+            v.on_click(Msg.NestedRowClick)
+            v.button("danger", "Delete", Msg.DangerClick)
+            v.first_click(ui.FirstClick.Activates)
+        }
+
+        if v.begin_memo("memo_row", 1u64) is .Some(memo) {
+            v.row("mrow", ui.Box { w: .Fixed(180.0), h: .Fixed(24.0) }) { mut v =>
+                v.text("lbl", "Memoized Row", ui.StyleId.none())
+            }
+            v.on_click(Msg.MemoRowClick)
+            v.first_click(ui.FirstClick.Acts)
+            v.end_memo(move memo)
+        }
+
+        v.rect("dragger", ui.Box { w: .Fixed(180.0), h: .Fixed(24.0) })
+        v.on_drag(|ev| match ev.kind {
+            .Start => .Some(Msg.DragEv { kind: 1u8 })
+            .Move => .Some(Msg.DragEv { kind: 2u8 })
+            .End => .Some(Msg.DragEv { kind: 3u8 })
+            .Cancel => .Some(Msg.DragEv { kind: 4u8 })
+        })
+
+        v.rect("raw", ui.Box { w: .Fixed(180.0), h: .Fixed(24.0) })
+        v.on_input(|move e| match e.kind {
+            .Down { button, clicks } => .Send(Msg.InputDown { src: 1u8, button, clicks })
+            _ => .Pass
+        })
+
+        v.rect("raw2", ui.Box { w: .Fixed(180.0), h: .Fixed(24.0) })
+        v.on_input(|move e| match e.kind {
+            .Down { button, clicks } => .Send(Msg.InputDown { src: 2u8, button, clicks })
+            _ => .Pass
+        })
+
+        v.field("fld", "Input", s.field_text, ui.FieldSpec {}, set_field)
+        v.field("fld2", "Input 2", s.field2_text, ui.FieldSpec {}, set_field2)
+    }
+}
+
+priv fn app_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .BtnClick => { s.btn_clicks += 1u64 }
+        .RowClick => { s.row_clicks += 1u64 }
+        .NestedRowClick => { s.nested_row_clicks += 1u64 }
+        .DangerClick => { s.danger_clicks += 1u64 }
+        .MemoRowClick => { s.memo_row_clicks += 1u64 }
+        .DragEv { .. } => { s.drag_events += 1u64 }
+        .InputDown { src, button, clicks } => {
+            s.input_downs += 1u64
+            s.last_input_src = src
+            s.last_input_button = button
+            s.last_input_clicks = clicks
+        }
+        .SetField { value } => { s.field_text = move value }
+        .SetField2 { value } => { s.field2_text = move value }
+    }
+    cmds
+}
+
+priv fn rect_of(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let ix = (w.slab.v.decl.find(id) ?? 0u32).to_u64()
+    w.slab.shown.presented[ix]
+}
+
+priv fn host_pt(pt: f32) -> i32 { (pt * 16.0).to_i32() }
+
+priv fn send_host(mut w: ui.Scene<Msg>, mut app: App, ev: ui.engine.HostEvent) {
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, app_draw, app_on)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_down_mods_zero_alloc() -> bool {
+    let m = ui.Mods { shift: true, cmd: true }
+    let packed = ui.engine.pack_down_mods(m, ui.Button.Left, true, 3u8)
+    let stripped = ui.engine.mac_mods(packed)
+    let clamped = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 25u8)
+    stripped == m
+        && ui.engine.inactive_from_mods(packed)
+        && ui.engine.click_count_from_mods(packed) == 3u8
+        && ui.engine.button_from_mods(packed) is ui.Button.Left
+        && !ui.engine.inactive_from_mods(clamped)
+        && ui.engine.click_count_from_mods(clamped) == 15u8
+        && ui.engine.button_from_mods(clamped) is ui.Button.Right
+        && ui.engine.mac_mods(clamped) == ui.Mods {}
+}
+
+test "EV_DOWN inactive and click_count bit packing round-trips without polluting ui.Mods" {
+    assert ui.engine.MOD_INACTIVE == (1u32 << 18)
+    assert ui.engine.MOD_CLICK_COUNT_SHIFT == 19u32
+    assert ui.engine.MOD_CLICK_COUNT_MASK == (0xFu32 << 19)
+    assert check_down_mods_zero_alloc()
+
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods { opt: true }, ui.Button.Left, true, 2u8)
+        a: 160
+        b: 320
+        t_ns: 1000u64
+    }
+    let decoded = ev.input(0.0, 0.0)
+    match decoded {
+        .Some(ui.Input.Down { x, y, inactive, click_count }) => {
+            assert x == 10.0 && y == 20.0 && inactive && click_count == 2u8
+        }
+        _ => assert false
+    }
+    assert ui.engine.mac_mods(ev.mods) == ui.Mods { opt: true }
+}
+
+test "Activates window swallows inactive press, move, and up on buttons, drags, and on_input while allowing opt-in rows and active presses" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(64, 320.0, 320.0)
+    w.prefer(.Instant)
+    let app = App {}
+    let _ = w.step_with(app, mut sh, text, app_draw)
+
+    // Defaults to Acts for backwards compatibility.
+    assert w.first_click() is ui.FirstClick.Acts
+    w.set_first_click(ui.FirstClick.Activates)
+    assert w.first_click() is ui.FirstClick.Activates
+
+    let btn_r = rect_of(w, ui.key("root").child("btn"))
+    let row_r = rect_of(w, ui.key("root").child("row"))
+    let child_row_r = rect_of(w, ui.key("root").child("group").child("child_row"))
+    let danger_r = rect_of(w, ui.key("root").child("group").child("danger"))
+    let memo_r = rect_of(w, ui.key("root").child("mrow"))
+    let drag_r = rect_of(w, ui.key("root").child("dragger"))
+    let raw_r = rect_of(w, ui.key("root").child("raw"))
+
+    let inactive_down_mods = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, true, 1u8)
+    let active_down_mods = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+
+    // 1. Plain button on Activates window: inactive Down + Move + Up fires 0 clicks.
+    let bx = host_pt(btn_r.x + btn_r.w * 0.5)
+    let by = host_pt(btn_r.y + btn_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: bx, b: by, t_ns: 100u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: bx + 16, b: by, t_ns: 110u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bx, b: by, t_ns: 120u64 })
+    assert app.btn_clicks == 0u64
+
+    // 2. Subsequent active click on the same button fires normally.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_down_mods, a: bx, b: by, t_ns: 200u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bx, b: by, t_ns: 210u64 })
+    assert app.btn_clicks == 1u64
+
+    // 3. Draggable widget on Activates window: inactive Down + Move + Up emits 0 drag events.
+    let dx = host_pt(drag_r.x + drag_r.w * 0.5)
+    let dy = host_pt(drag_r.y + drag_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: dx, b: dy, t_ns: 300u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: dx + 64, b: dy, t_ns: 310u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: dx + 64, b: dy, t_ns: 320u64 })
+    assert app.drag_events == 0u64
+
+    // 4. on_input widget on Activates window: inactive Down + Move + Up emits 0 input events.
+    let rx = host_pt(raw_r.x + raw_r.w * 0.5)
+    let ry = host_pt(raw_r.y + raw_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: rx, b: ry, t_ns: 400u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: rx + 16, b: ry, t_ns: 410u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 420u64 })
+    assert app.input_downs == 0u64
+
+    // 5. Row with View.first_click(.Acts) DOES receive the inactive click.
+    let ox = host_pt(row_r.x + row_r.w * 0.5)
+    let oy = host_pt(row_r.y + row_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: ox, b: oy, t_ns: 500u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: ox, b: oy, t_ns: 510u64 })
+    assert app.row_clicks == 1u64
+
+    // 6. Ancestor container first_click(.Acts) inherits to child_row, while nested danger button overrides back to .Activates.
+    let cx = host_pt(child_row_r.x + child_row_r.w * 0.5)
+    let cy = host_pt(child_row_r.y + child_row_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: cx, b: cy, t_ns: 600u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: cx, b: cy, t_ns: 610u64 })
+    assert app.nested_row_clicks == 1u64
+
+    let dnx = host_pt(danger_r.x + danger_r.w * 0.5)
+    let dny = host_pt(danger_r.y + danger_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: dnx, b: dny, t_ns: 700u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: dnx, b: dny, t_ns: 710u64 })
+    assert app.danger_clicks == 0u64
+
+    // 7. Memoized row preserves View.first_click(.Acts) across replay frames.
+    let _ = w.step_with(app, mut sh, text, app_draw)
+    let mx = host_pt(memo_r.x + memo_r.w * 0.5)
+    let my = host_pt(memo_r.y + memo_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: mx, b: my, t_ns: 800u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: mx, b: my, t_ns: 810u64 })
+    assert app.memo_row_clicks == 1u64
+
+    // 8. Blur (EV_BLUR -> Cancel) clears a swallowed press cleanly before a subsequent active click.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: bx, b: by, t_ns: 900u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 910u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_down_mods, a: bx, b: by, t_ns: 920u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bx, b: by, t_ns: 930u64 })
+    assert app.btn_clicks == 2u64
+
+    // 9. On an Acts window, inactive click fires plain button normally, while explicit .Activates button still swallows.
+    w.set_first_click(ui.FirstClick.Acts)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: bx, b: by, t_ns: 1000u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bx, b: by, t_ns: 1010u64 })
+    assert app.btn_clicks == 3u64
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_down_mods, a: dnx, b: dny, t_ns: 1020u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: dnx, b: dny, t_ns: 1030u64 })
+    assert app.danger_clicks == 0u64
+}
+
+test "AppKit click_count > 0 drives TextField, declarative View.field, and on_input multi-click selection past 450 ms" {
+    // 1. Standalone TextField.pointer_event honors click_count = 2 (word) and 3 (line) even 2 seconds later.
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("alpha beta gamma")
+        let r = ui.Rect.new(10.0, 12.0, 200.0, 20.0)
+        f.layout(0, ui.FieldFont {}, r.w)
+        let mid_x = r.x + 16.0
+        let mid_y = r.y + 10.0
+
+        let c1 = ui.engine.HostEvent {
+            kind: ui.engine.EV_DOWN
+            mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+            a: host_pt(mid_x), b: host_pt(mid_y), t_ns: 1_000_000_000u64
+        }
+        assert f.pointer_event(r, c1) && f.selection.empty()
+        f.release()
+
+        // 2,000 ms later (> 450 ms!), AppKit reports click_count = 2 -> selects word "alpha".
+        let c2 = ui.engine.HostEvent {
+            kind: ui.engine.EV_DOWN
+            mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 2u8)
+            a: host_pt(mid_x), b: host_pt(mid_y), t_ns: 3_000_000_000u64
+        }
+        assert f.pointer_event(r, c2) && f.selected() == "alpha"
+        f.release()
+
+        // Another 2,000 ms later, AppKit reports click_count = 3 -> selects entire line.
+        let c3 = ui.engine.HostEvent {
+            kind: ui.engine.EV_DOWN
+            mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 3u8)
+            a: host_pt(mid_x), b: host_pt(mid_y), t_ns: 5_000_000_000u64
+        }
+        assert f.pointer_event(r, c3) && f.selected() == "alpha beta gamma"
+        f.release()
+
+        // Explicit click_count = 1 within 50 ms does NOT promote to double-click.
+        let fast_single = ui.engine.HostEvent {
+            kind: ui.engine.EV_DOWN
+            mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+            a: host_pt(mid_x), b: host_pt(mid_y), t_ns: 5_050_000_000u64
+        }
+        assert f.pointer_event(r, fast_single) && f.selection.empty()
+        f.release()
+
+        // Fallback when click_count == 0 still uses the 450 ms timer.
+        let fb1 = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: host_pt(mid_x), b: host_pt(mid_y), t_ns: 8_000_000_000u64 }
+        assert f.pointer_event(r, fb1) && f.selection.empty()
+        f.release()
+        let fb2 = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: host_pt(mid_x), b: host_pt(mid_y), t_ns: 8_200_000_000u64 }
+        assert f.pointer_event(r, fb2) && f.selected() == "alpha"
+    }
+
+    // 2. Declarative View.field and View.on_input in Scene honor click_count > 0 past 450 ms.
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(64, 320.0, 320.0)
+    w.prefer(.Instant)
+    let app = App {}
+    let _ = w.step_with(app, mut sh, text, app_draw)
+
+    let fld_id = ui.key("root").child("fld")
+    let fld_r = rect_of(w, fld_id)
+    let fx = host_pt(fld_r.x + 14.0)
+    let fy = host_pt(fld_r.y + fld_r.h * 0.5)
+
+    // Single click at t = 1s.
+    send_host(mut w, mut app, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+        a: fx, b: fy, t_ns: 1_000_000_000u64
+    })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 1_010_000_000u64 })
+    assert w.eph.selection is .None
+
+    // Double click (click_count = 2) at t = 3s (> 450 ms) selects "hello" (bytes 0..5).
+    send_host(mut w, mut app, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 2u8)
+        a: fx, b: fy, t_ns: 3_000_000_000u64
+    })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 3_010_000_000u64 })
+    assert w.eph.selection == .Some(ui.engine.Selection { field: fld_id, anchor: 0u32, head: 5u32 })
+
+    // Triple click (click_count = 3) at t = 5s (> 450 ms) selects entire line (0..17).
+    send_host(mut w, mut app, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 3u8)
+        a: fx, b: fy, t_ns: 5_000_000_000u64
+    })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 5_010_000_000u64 })
+    assert w.eph.selection == .Some(ui.engine.Selection { field: fld_id, anchor: 0u32, head: 17u32 })
+
+    // View.on_input receives host click_count = 2 even when > 400 ms elapsed.
+    let raw_r = rect_of(w, ui.key("root").child("raw"))
+    let rx = host_pt(raw_r.x + raw_r.w * 0.5)
+    let ry = host_pt(raw_r.y + raw_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+        a: rx, b: ry, t_ns: 6_000_000_000u64
+    })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 6_010_000_000u64 })
+    assert app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 2u8)
+        a: rx, b: ry, t_ns: 8_000_000_000u64
+    })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 8_010_000_000u64 })
+    assert app.last_input_clicks == 2u32
+}
+
+test "inactive right-click is not swallowed, EV_FOCUS clears swallowed latch, and cross-widget host click_count clamps to 1" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(64, 320.0, 420.0)
+    w.prefer(.Instant)
+    let app = App {}
+    let _ = w.step_with(app, mut sh, text, app_draw)
+    w.set_first_click(ui.FirstClick.Activates)
+
+    let btn_r = rect_of(w, ui.key("root").child("btn"))
+    let raw_r = rect_of(w, ui.key("root").child("raw"))
+    let raw2_r = rect_of(w, ui.key("root").child("raw2"))
+    let fld_id = ui.key("root").child("fld")
+    let fld2_id = ui.key("root").child("fld2")
+    let fld_r = rect_of(w, fld_id)
+    let fld2_r = rect_of(w, fld2_id)
+
+    // 1. Inactive right-click on Activates window is NOT swallowed (reaches on_input),
+    // and never latches swallowed_buttons even if Right Up arrives off-window or not at all.
+    let rx = host_pt(raw_r.x + raw_r.w * 0.5)
+    let ry = host_pt(raw_r.y + raw_r.h * 0.5)
+    let inactive_right = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, true, 1u8)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_right, a: rx, b: ry, t_ns: 100u64 })
+    assert app.input_downs == 1u64 && app.last_input_src == 1u8 && app.last_input_button is ui.Button.Right
+    // Release right-click (or even move without release): hover and active clicks still work.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 1u32 << ui.engine.BUTTON_SHIFT, a: rx, b: ry, t_ns: 110u64 })
+    let bx = host_pt(btn_r.x + btn_r.w * 0.5)
+    let by = host_pt(btn_r.y + btn_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: bx, b: by, t_ns: 120u64 })
+    assert w.eph.hover == ui.key("root").child("btn")
+
+    // 2. Swallowed inactive Left press whose Up was missed outside the window is cleared by EV_FOCUS
+    // (and by any subsequent non-swallowed Down), so Move/hover never stays stuck.
+    let inactive_left = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, true, 1u8)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_left, a: bx, b: by, t_ns: 200u64 })
+    assert w.eph.swallowed_buttons != 0u8
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: ui.engine.FOCUS_FULL_KEYBOARD_ACCESS, a: 0, b: 0, t_ns: 210u64 })
+    assert w.eph.swallowed_buttons == 0u8
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: rx, b: ry, t_ns: 220u64 })
+    assert w.eph.hover == ui.key("root").child("raw")
+
+    // 3. Cross-widget host click_count == 2 on on_input clamps to 1 when target changes.
+    let r2x = host_pt(raw2_r.x + raw2_r.w * 0.5)
+    let r2y = host_pt(raw2_r.y + raw2_r.h * 0.5)
+    let active_c1 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+    let active_c2 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 2u8)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: rx, b: ry, t_ns: 300u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 310u64 })
+    assert app.last_input_src == 1u8 && app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: r2x, b: r2y, t_ns: 320u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: r2x, b: r2y, t_ns: 330u64 })
+    assert app.last_input_src == 2u8 && app.last_input_clicks == 1u32
+
+    // 4. Cross-field host click_count == 2 clamps to 1 (single caret, no phantom word selection).
+    let fx = host_pt(fld_r.x + 14.0)
+    let fy = host_pt(fld_r.y + fld_r.h * 0.5)
+    let f2x = host_pt(fld2_r.x + 14.0)
+    let f2y = host_pt(fld2_r.y + fld2_r.h * 0.5)
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: fx, b: fy, t_ns: 400u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 410u64 })
+    assert w.eph.selection is .None
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: f2x, b: f2y, t_ns: 420u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: f2x, b: f2y, t_ns: 430u64 })
+    assert w.eph.selection is .None
+
+    // 5. Button click followed by rapid click_count == 2 on a field also clamps to 1.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: bx, b: by, t_ns: 500u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bx, b: by, t_ns: 510u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: fx, b: fy, t_ns: 520u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 530u64 })
+    assert w.eph.selection is .None
+}
+
+test "host click_count clamps and rebases across swallowed clicks, background, on_input, and fields" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<Msg>(64, 320.0, 460.0)
+    w.prefer(.Instant)
+    let app = App {}
+    let _ = w.step_with(app, mut sh, text, app_draw)
+    w.set_first_click(ui.FirstClick.Activates)
+
+    let raw_r = rect_of(w, ui.key("root").child("raw"))
+    let raw2_r = rect_of(w, ui.key("root").child("raw2"))
+    let fld_id = ui.key("root").child("fld")
+    let fld2_id = ui.key("root").child("fld2")
+    let fld_r = rect_of(w, fld_id)
+    let fld2_r = rect_of(w, fld2_id)
+    let rx = host_pt(raw_r.x + raw_r.w * 0.5)
+    let ry = host_pt(raw_r.y + raw_r.h * 0.5)
+    let r2x = host_pt(raw2_r.x + raw2_r.w * 0.5)
+    let r2y = host_pt(raw2_r.y + raw2_r.h * 0.5)
+    let fx = host_pt(fld_r.x + 14.0)
+    let fy = host_pt(fld_r.y + fld_r.h * 0.5)
+    let f2x = host_pt(fld2_r.x + 14.0)
+    let f2y = host_pt(fld2_r.y + fld2_r.h * 0.5)
+    let bgx = host_pt(300.0)
+    let bgy = host_pt(440.0)
+
+    let inactive_c1 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, true, 1u8)
+    let active_c1 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 1u8)
+    let active_c2 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 2u8)
+    let active_c3 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 3u8)
+    let active_c4 = ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Left, false, 4u8)
+
+    // (a) Swallowed inactive click -> active click_count = 2 on View.field clamps to 1 (no selection),
+    // and follow-up click_count = 3 rebases to 2 (word select "hello", NOT triple-click line select).
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_c1, a: fx, b: fy, t_ns: 100u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 110u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: fx, b: fy, t_ns: 120u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 130u64 })
+    assert w.eph.selection is .None
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c3, a: fx, b: fy, t_ns: 140u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 150u64 })
+    assert w.eph.selection == .Some(ui.engine.Selection { field: fld_id, anchor: 0u32, head: 5u32 })
+
+    // (a') Swallowed inactive click -> active click_count = 2 on View.on_input clamps to 1,
+    // and follow-up click_count = 3 rebases to 2 (NOT 3).
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: inactive_c1, a: rx, b: ry, t_ns: 200u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 210u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: rx, b: ry, t_ns: 220u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 230u64 })
+    assert app.last_input_src == 1u8 && app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c3, a: rx, b: ry, t_ns: 240u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 250u64 })
+    assert app.last_input_src == 1u8 && app.last_input_clicks == 2u32
+
+    // (b) on_input -> View.field with click_count = 2 clamps to 1 (no word select),
+    // and View.field -> on_input with click_count = 2 clamps to 1 (rebasing 3 -> 2).
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: fx, b: fy, t_ns: 300u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 310u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: rx, b: ry, t_ns: 320u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 330u64 })
+    assert app.last_input_src == 1u8 && app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: fx, b: fy, t_ns: 340u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 350u64 })
+    assert w.eph.selection is .None
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c3, a: fx, b: fy, t_ns: 360u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 370u64 })
+    assert w.eph.selection == .Some(ui.engine.Selection { field: fld_id, anchor: 0u32, head: 5u32 })
+
+    // (c) A(1) -> B(2) -> B(3) -> B(4) rebases cleanly to B: 1, 2, 3 on both on_input and View.field.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: rx, b: ry, t_ns: 400u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 410u64 })
+    assert app.last_input_src == 1u8 && app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: r2x, b: r2y, t_ns: 420u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: r2x, b: r2y, t_ns: 430u64 })
+    assert app.last_input_src == 2u8 && app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c3, a: r2x, b: r2y, t_ns: 440u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: r2x, b: r2y, t_ns: 450u64 })
+    assert app.last_input_src == 2u8 && app.last_input_clicks == 2u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c4, a: r2x, b: r2y, t_ns: 460u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: r2x, b: r2y, t_ns: 470u64 })
+    assert app.last_input_src == 2u8 && app.last_input_clicks == 3u32
+    // Fresh click_count = 1 resets base offset so the next click_count = 2 reports 2 directly.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: r2x, b: r2y, t_ns: 480u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: r2x, b: r2y, t_ns: 490u64 })
+    assert app.last_input_src == 2u8 && app.last_input_clicks == 1u32
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: r2x, b: r2y, t_ns: 500u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: r2x, b: r2y, t_ns: 510u64 })
+    assert app.last_input_src == 2u8 && app.last_input_clicks == 2u32
+
+    // Same A(1) -> B(2) -> B(3) rebasing across View.field targets ("second field text": word "second" is 0..6, full line is 0..17).
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: fx, b: fy, t_ns: 600u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 610u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: f2x, b: f2y, t_ns: 620u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: f2x, b: f2y, t_ns: 630u64 })
+    assert w.eph.selection is .None
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c3, a: f2x, b: f2y, t_ns: 640u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: f2x, b: f2y, t_ns: 650u64 })
+    assert w.eph.selection == .Some(ui.engine.Selection { field: fld2_id, anchor: 0u32, head: 6u32 })
+
+    // (d) Background click -> View.field(click_count = 2) clamps to 1, and background -> on_input(click_count = 2) clamps to 1.
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: bgx, b: bgy, t_ns: 700u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bgx, b: bgy, t_ns: 710u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: fx, b: fy, t_ns: 720u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: fx, b: fy, t_ns: 730u64 })
+    assert w.eph.selection is .None
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c1, a: bgx, b: bgy, t_ns: 740u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: bgx, b: bgy, t_ns: 750u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: active_c2, a: rx, b: ry, t_ns: 760u64 })
+    send_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: rx, b: ry, t_ns: 770u64 })
+    assert app.last_input_src == 1u8 && app.last_input_clicks == 1u32
+}

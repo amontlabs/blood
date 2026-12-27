@@ -135,6 +135,10 @@ typedef struct MacShell {
     // Left-button drag owner latched at LeftMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
     uint8_t            left_drag_owner;
     NSView            *left_drag_sibling;
+    // Pre-sendEvent inactive state latched for standard-window -[UiMetalView mouseDown:] so
+    // AppKit activating the window inside sendEvent: cannot hide an inactive first click.
+    bool               has_pending_mouse_down_inactive;
+    bool               pending_mouse_down_inactive;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -243,6 +247,10 @@ static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
+_Static_assert(((UI_BUTTON_MASK | UI_MOD_INACTIVE | UI_MOD_CLICK_COUNT_MASK)
+    & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "pointer-down/mod overlap");
+_Static_assert((UI_BUTTON_MASK & UI_MOD_INACTIVE) == 0u && (UI_BUTTON_MASK & UI_MOD_CLICK_COUNT_MASK) == 0u
+    && (UI_MOD_INACTIVE & UI_MOD_CLICK_COUNT_MASK) == 0u, "pointer-down bitfield overlap");
 
 static void finish_close_shell(MacShell *s);
 
@@ -2181,6 +2189,8 @@ static inline void shell_clear_pointer_latch(MacShell *s) {
     s->left_drag_owner = 0u;
     s->left_drag_sibling = nil;
     s->pointer_on_sibling = false;
+    s->has_pending_mouse_down_inactive = false;
+    s->pending_mouse_down_inactive = false;
 }
 
 // True when a visible overlay blocks keyboard/drag delivery to `view` (legacy callers without
@@ -2351,6 +2361,7 @@ static _Thread_local bool tl_test_ime_skip_interpret = false;
 static _Thread_local uint64_t tl_test_ime_skip_host = 0uLL;
 static _Thread_local int      tl_test_ime_skip_hits = 0;
 static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
+static _Thread_local bool     tl_test_panel_fire_become_key_on_mouse_down = false;
 #endif
 
 @interface UiContentView : NSView
@@ -2452,6 +2463,8 @@ static _Thread_local bool     tl_test_ime_skip_saw_repeat = false;
 @end
 
 static uint32_t translate_mods(NSEventModifierFlags flags);
+static uint32_t pack_down_mods(NSEventModifierFlags flags, uint32_t button, bool was_inactive, NSInteger click_count);
+static bool shell_window_inactive_for_click(const MacShell *s);
 
 static bool is_edit_responder_action(SEL action) {
     return action == @selector(copy:)
@@ -2519,18 +2532,39 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && !s->is_panel) {
+            bool was_inactive = s->has_pending_mouse_down_inactive
+                ? s->pending_mouse_down_inactive
+                : shell_window_inactive_for_click(s);
+            s->has_pending_mouse_down_inactive = false;
+            s->pending_mouse_down_inactive = false;
             s->pointer_on_sibling = false;
             double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
             NSPoint pt = [self convertPoint:e.locationInWindow fromView:nil];
             inbox_push(s, (HostEvent){
                 .kind = 4u,
-                .mods = translate_mods(e.modifierFlags),
+                .mods = pack_down_mods(e.modifierFlags, 0u, was_inactive, e.clickCount),
                 .a = (int32_t)lround(pt.x * inv_ui * 16.0),
                 .b = (int32_t)lround(pt.y * inv_ui * 16.0),
                 .t_ns = shell_now_ns(s),
             });
         }
     }
+#ifdef UI_METAL_TEST
+    if (tl_test_panel_fire_become_key_on_mouse_down) {
+        id<NSWindowDelegate> pdel = nil;
+        NSWindow *pwin = nil;
+        {
+            BORROW_SHELL(ps, self.shellHandle);
+            if (ps && ps->is_panel) {
+                pdel = (id<NSWindowDelegate>)ps->delegate;
+                pwin = ps->window;
+            }
+        }
+        if (pdel && pwin && [pdel respondsToSelector:@selector(windowDidBecomeKey:)]) {
+            [pdel windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:pwin]];
+        }
+    }
+#endif
     [super mouseDown:e];
 }
 
@@ -3926,9 +3960,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            s->left_drag_owner = 0u;
-            s->left_drag_sibling = nil;
-            s->pointer_on_sibling = false;
+            shell_clear_pointer_latch(s);
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
@@ -4050,8 +4082,7 @@ static void detach_appkit(MacShell *s) {
     s->window = nil;
     if (s->metal) ui_metal_set_overlay_layer(s->metal, NULL);
     s->overlay_metal_view = nil;
-    s->left_drag_sibling = nil;
-    s->pointer_on_sibling = false;
+    shell_clear_pointer_latch(s);
     s->metal_view = nil;
     s->vibrancy = nil;
     s->content_bg = nil;
@@ -4655,6 +4686,34 @@ uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level) {
     return 1;
 }
 
+#ifdef UI_METAL_TEST
+static _Thread_local bool     tl_test_capture_overlay_activate = false;
+static _Thread_local uint32_t tl_test_overlay_make_key_front = 0u;
+static _Thread_local uint32_t tl_test_overlay_activate_app = 0u;
+static _Thread_local uint32_t tl_test_overlay_make_key_win = 0u;
+#endif
+
+static void shell_activate_overlay_window(NSWindow *win, bool need_panel_key, bool need_win_key, bool need_activate) {
+    if (!win) return;
+#ifdef UI_METAL_TEST
+    if (tl_test_capture_overlay_activate) {
+        if (need_panel_key) {
+            tl_test_overlay_make_key_win++;
+        } else {
+            if (need_win_key) tl_test_overlay_make_key_front++;
+            if (need_activate) tl_test_overlay_activate_app++;
+        }
+        return;
+    }
+#endif
+    if (need_panel_key) {
+        [win makeKeyWindow];
+    } else {
+        if (need_win_key) [win makeKeyAndOrderFront:nil];
+        if (need_activate) [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
 static uint32_t translate_mods(NSEventModifierFlags flags) {
     uint32_t m = 0;
     if (flags & NSEventModifierFlagCommand) m |= 1u;
@@ -4662,6 +4721,21 @@ static uint32_t translate_mods(NSEventModifierFlags flags) {
     if (flags & NSEventModifierFlagOption)  m |= 4u;
     if (flags & NSEventModifierFlagControl) m |= 8u;
     return m;
+}
+
+static bool shell_window_inactive_for_click(const MacShell *s) {
+    if (!s || s->headless || !s->window || !NSApp) return false;
+    if (s->no_key) return false;
+    if (s->is_panel && !s->activating) return ![s->window isKeyWindow];
+    return ![NSApp isActive] || ![s->window isKeyWindow];
+}
+
+static uint32_t pack_down_mods(NSEventModifierFlags flags, uint32_t button, bool was_inactive, NSInteger click_count) {
+    uint32_t cc = (click_count <= 0) ? 0u : ((click_count > 15) ? 15u : (uint32_t)click_count);
+    return translate_mods(flags)
+        | ((button & 0x3u) << UI_BUTTON_SHIFT)
+        | (was_inactive ? UI_MOD_INACTIVE : 0u)
+        | ((cc << UI_MOD_CLICK_COUNT_SHIFT) & UI_MOD_CLICK_COUNT_MASK);
 }
 
 static uint32_t encode_scroll_phase(NSEventPhase phase) {
@@ -5060,31 +5134,48 @@ static uint64_t blood_ui_poll_impl(
                             }
                         }
                     } else if (t == NSEventTypeLeftMouseDown) {
+                        bool was_inactive = shell_window_inactive_for_click(dst);
                         NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
                         bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
                         if (over_overlay) {
-                            dst->left_drag_owner = 1u;
-                            dst->left_drag_sibling = nil;
-                            dst->pointer_on_sibling = false;
                             // Route clicks on an active Blood overlay straight to Blood without
                             // forwarding to AppKit so they never leak through to occluded sibling NSViews.
-                            if (dst->metal_view) {
+                            // Activate/take key before pushing EV_DOWN so EV_FOCUS precedes EV_DOWN
+                            // (matching standard windows and ensuring EV_FOCUS never clears a fresh
+                            // swallowed-press latch).
+                            bool have_pt = (dst->metal_view != nil);
+                            int32_t ev_a = 0, ev_b = 0;
+                            uint32_t down_mods = pack_down_mods(e.modifierFlags, 0u, was_inactive, e.clickCount);
+                            if (have_pt) {
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                ev_a = (int32_t)lround(pt.x * inv_ui * 16.0);
+                                ev_b = (int32_t)lround(pt.y * inv_ui * 16.0);
                             }
                             NSWindow *win = dst->window;
                             NSView *mv = dst->metal_view;
-                            bool need_key = !dst->is_panel && win && !win.isKeyWindow;
+                            bool is_nonact_panel = dst->is_panel && !dst->activating;
+                            bool need_panel_key = !dst->no_key && is_nonact_panel && win && !win.isKeyWindow;
+                            bool need_win_key = !dst->no_key && !is_nonact_panel && win && !win.isKeyWindow;
+                            bool need_activate = !dst->no_key && !is_nonact_panel && win && ![NSApp isActive];
                             bool need_resign = win && mv && win.firstResponder != mv
                                 && [win.firstResponder isKindOfClass:[NSView class]]
                                 && hosted_sibling_for_view(dst, (NSView *)win.firstResponder);
-                            if (need_key || need_resign) {
+                            if (need_panel_key || need_win_key || need_activate || need_resign) {
                                 end_shell_borrow(dst);
                                 dst = NULL;
                                 tl_live_poll.in_appkit_send = true;
-                                if (need_key) [win makeKeyAndOrderFront:nil];
+                                shell_activate_overlay_window(win, need_panel_key, need_win_key, need_activate);
                                 if (need_resign) [win makeFirstResponder:mv];
                                 tl_live_poll.in_appkit_send = false;
+                                dst = borrow_shell(dst_handle);
+                            }
+                            if (dst) {
+                                dst->left_drag_owner = 1u;
+                                dst->left_drag_sibling = nil;
+                                dst->pointer_on_sibling = false;
+                                if (have_pt) {
+                                    inbox_push(dst, (HostEvent){ .kind = 4u, .mods = down_mods, .a = ev_a, .b = ev_b, .t_ns = ts });
+                                }
                             }
                         } else {
                             NSView *sib_root = has_sibling ? hosted_sibling_root(dst, hit_v) : nil;
@@ -5093,17 +5184,48 @@ static uint64_t blood_ui_poll_impl(
                             dst->left_drag_sibling = sib_root;
                             // Standard windows push EV_DOWN inside -[UiMetalView mouseDown:] so resize-edge
                             // drags and traffic-light clicks (which AppKit tracks modally without calling
-                            // mouseDown:) never leave an unmatched phantom EV_DOWN in the inbox.
-                            if (dst->is_panel && !hit_sibling && dst->metal_view) {
+                            // mouseDown:) never leave an unmatched phantom EV_DOWN in the inbox. Panels
+                            // capture pre-sendEvent coords/mods here and push EV_DOWN after [NSApp sendEvent:e]
+                            // so any windowDidBecomeKey: EV_FOCUS arrives before EV_DOWN (matching standard
+                            // windows and over_overlay).
+                            bool panel_down = (dst->is_panel && !hit_sibling && dst->metal_view != nil);
+                            int32_t panel_a = 0, panel_b = 0;
+                            uint32_t panel_mods = 0u;
+                            if (panel_down) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                panel_a = (int32_t)lround(pt.x * inv_ui * 16.0);
+                                panel_b = (int32_t)lround(pt.y * inv_ui * 16.0);
+                                panel_mods = pack_down_mods(e.modifierFlags, 0u, was_inactive, e.clickCount);
+                            }
+                            // Capture pre-sendEvent inactive state before AppKit activates the window
+                            // inside [NSApp sendEvent:e] and invokes -[UiMetalView mouseDown:].
+                            bool latched_inactive = (!dst->is_panel && !hit_sibling);
+                            if (latched_inactive) {
+                                dst->has_pending_mouse_down_inactive = true;
+                                dst->pending_mouse_down_inactive = was_inactive;
                             }
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
+                            if (panel_down || latched_inactive) {
+                                MacShell *after_s = borrow_shell(dst_handle);
+                                if (after_s) {
+                                    if (latched_inactive) {
+                                        after_s->has_pending_mouse_down_inactive = false;
+                                        after_s->pending_mouse_down_inactive = false;
+                                    }
+                                    if (panel_down) {
+                                        inbox_push(after_s, (HostEvent){
+                                            .kind = 4u, .mods = panel_mods,
+                                            .a = panel_a, .b = panel_b, .t_ns = ts,
+                                        });
+                                    }
+                                    end_shell_borrow(after_s);
+                                }
+                            }
                         }
                     } else if (t == NSEventTypeLeftMouseUp) {
                         uint8_t drag_owner = dst->left_drag_owner;
@@ -7138,6 +7260,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->overlay_hits_explicit = false;
     s->left_drag_owner = 0u;
     s->pointer_on_sibling = false;
+    s->has_pending_mouse_down_inactive = false;
+    s->pending_mouse_down_inactive = false;
     s->ime_cursor = (UiImeCursor){ 0 };
     s->text_ctx = (UiTextContext){ 0 };
     s->text_ctx_valid = false;
@@ -9123,6 +9247,461 @@ bool ui_shell_test_full_keyboard_access(void) {
                 pthread_mutex_unlock(&ms->mu);
             }
         }
+
+        if (!async_wake_clear_inbox(h)) ok = false;
+        blood_ui_close(h);
+        return ok;
+    }
+}
+bool ui_shell_test_pointer_down_info(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "pointer_down_info failed: not on main thread\n");
+        return false;
+    }
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (!NSApp) return false;
+        bool ok = true;
+
+        // (a) Pure bit-packing checks: inactive bit 18, click count bits 19..22 (clamped 0..15),
+        // button bits 16..17, and modifier bits 0..3 stay disjoint and unpolluted.
+        uint32_t p0 = pack_down_mods(NSEventModifierFlagShift | NSEventModifierFlagCommand, 0u, true, 2);
+        if ((p0 & 0xFu) != (UI_MOD_SHIFT | UI_MOD_CMD)
+            || (p0 & UI_BUTTON_MASK) != 0u
+            || (p0 & UI_MOD_INACTIVE) != UI_MOD_INACTIVE
+            || ((p0 & UI_MOD_CLICK_COUNT_MASK) >> UI_MOD_CLICK_COUNT_SHIFT) != 2u) {
+            fprintf(stderr, "pointer_down_info failed: pack p0=0x%x\n", p0);
+            return false;
+        }
+        uint32_t p_clamp = pack_down_mods(NSEventModifierFlagOption, 1u, false, 27);
+        if ((p_clamp & 0xFu) != UI_MOD_OPT
+            || ((p_clamp & UI_BUTTON_MASK) >> UI_BUTTON_SHIFT) != 1u
+            || (p_clamp & UI_MOD_INACTIVE) != 0u
+            || ((p_clamp & UI_MOD_CLICK_COUNT_MASK) >> UI_MOD_CLICK_COUNT_SHIFT) != 15u) {
+            fprintf(stderr, "pointer_down_info failed: pack p_clamp=0x%x\n", p_clamp);
+            return false;
+        }
+        uint32_t p_zero = pack_down_mods(0, 0u, false, 0);
+        if (p_zero != 0u) {
+            fprintf(stderr, "pointer_down_info failed: pack p_zero=0x%x\n", p_zero);
+            return false;
+        }
+
+        // (b) Real NSWindow + UiMetalView inactive LeftMouseDown through blood_ui_poll:
+        // verifies pre-sendEvent inactive latch survives AppKit event dispatch and encodes
+        // UI_MOD_INACTIVE + AppKit clickCount without polluting modifier bits.
+        const char title[] = "ptr-down-info";
+        uint64_t h = blood_ui_open(200, 120, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+        NSWindow *win = nil;
+        UiMetalView *mv = nil;
+        {
+            BORROW_SHELL(ms, h);
+            if (ms) {
+                win = ms->window;
+                mv = [ms->metal_view isKindOfClass:[UiMetalView class]] ? (UiMetalView *)ms->metal_view : nil;
+            }
+        }
+        if (!win || !mv) {
+            blood_ui_close(h);
+            return false;
+        }
+        // Order offscreen and invisible so AppKit routes mouseDown: through -[NSWindow sendEvent:]
+        // without flashing a window or stealing focus in headless test runs.
+        win.alphaValue = 0.0;
+        [win setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+        [win orderBack:nil];
+        HostEvent drain[16];
+        for (int i = 0; i < 8; i++) {
+            if (blood_ui_poll(h, 0, drain, 16) == 0u) break;
+        }
+
+        NSEvent *e2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                         location:NSMakePoint(40.0, 40.0)
+                                    modifierFlags:NSEventModifierFlagShift
+                                        timestamp:0.0
+                                     windowNumber:win.windowNumber
+                                          context:nil
+                                      eventNumber:1
+                                       clickCount:2
+                                         pressure:1.0];
+        NSEvent *e3 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                         location:NSMakePoint(40.0, 40.0)
+                                    modifierFlags:NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                        timestamp:0.0
+                                     windowNumber:win.windowNumber
+                                          context:nil
+                                      eventNumber:2
+                                       clickCount:20
+                                         pressure:1.0];
+        if (!e2 || !e3) ok = false;
+        if (ok) {
+            [NSApp postEvent:e2 atStart:NO];
+            [NSApp postEvent:e3 atStart:NO];
+            HostEvent got[4] = { 0 };
+            size_t got_n = 0;
+            for (int pass = 0; pass < 4 && got_n < 2; pass++) {
+                uint64_t n = blood_ui_poll(h, 0, drain, 16);
+                for (uint64_t i = 0; i < n && got_n < 4; i++) {
+                    if (drain[i].kind == 4u) got[got_n++] = drain[i];
+                }
+                if (n == 0u) break;
+            }
+            if (got_n != 2u) {
+                fprintf(stderr, "pointer_down_info failed: expected 2 EV_DOWN, got %zu\n", got_n);
+                ok = false;
+            } else {
+                uint32_t m0 = got[0].mods;
+                uint32_t m1 = got[1].mods;
+                if ((m0 & UI_MOD_INACTIVE) == 0u
+                    || ((m0 & UI_MOD_CLICK_COUNT_MASK) >> UI_MOD_CLICK_COUNT_SHIFT) != 2u
+                    || (m0 & 0xFu) != UI_MOD_SHIFT
+                    || (m0 & UI_BUTTON_MASK) != 0u) {
+                    fprintf(stderr, "pointer_down_info failed: first EV_DOWN mods=0x%x\n", m0);
+                    ok = false;
+                }
+                if ((m1 & UI_MOD_INACTIVE) == 0u
+                    || ((m1 & UI_MOD_CLICK_COUNT_MASK) >> UI_MOD_CLICK_COUNT_SHIFT) != 15u
+                    || (m1 & 0xFu) != (UI_MOD_CMD | UI_MOD_OPT)
+                    || (m1 & UI_BUTTON_MASK) != 0u) {
+                    fprintf(stderr, "pointer_down_info failed: second EV_DOWN mods=0x%x\n", m1);
+                    ok = false;
+                }
+            }
+        }
+        // Verify pending latch was cleared after poll, and that an active pre-sendEvent latch
+        // clears UI_MOD_INACTIVE while still encoding clickCount in -[UiMetalView mouseDown:].
+        if (ok) {
+            BORROW_SHELL(ms, h);
+            if (!ms || ms->has_pending_mouse_down_inactive) {
+                fprintf(stderr, "pointer_down_info failed: stale pending inactive latch\n");
+                ok = false;
+            } else {
+                ms->has_pending_mouse_down_inactive = true;
+                ms->pending_mouse_down_inactive = false;
+            }
+        }
+        if (ok) {
+            [mv mouseDown:e2];
+            uint64_t n = blood_ui_poll(h, 0, drain, 16);
+            bool saw_active = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (drain[i].kind == 4u) {
+                    uint32_t m = drain[i].mods;
+                    saw_active = ((m & UI_MOD_INACTIVE) == 0u)
+                        && (((m & UI_MOD_CLICK_COUNT_MASK) >> UI_MOD_CLICK_COUNT_SHIFT) == 2u)
+                        && ((m & 0xFu) == UI_MOD_SHIFT);
+                }
+            }
+            if (!saw_active) {
+                fprintf(stderr, "pointer_down_info failed: active latch EV_DOWN mismatch\n");
+                ok = false;
+            }
+        }
+
+        // (c) windowDidResignKey: and blood_ui_adopt clear pending inactive mouseDown latches.
+        if (ok) {
+            UiWinDelegate *del = nil;
+            {
+                BORROW_SHELL(ms, h);
+                if (ms) {
+                    del = ms->delegate;
+                    ms->has_pending_mouse_down_inactive = true;
+                    ms->pending_mouse_down_inactive = true;
+                }
+            }
+            if (del) {
+                [del windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:win]];
+            }
+            {
+                BORROW_SHELL(ms, h);
+                if (!ms || ms->has_pending_mouse_down_inactive || ms->pending_mouse_down_inactive) {
+                    fprintf(stderr, "pointer_down_info failed: windowDidResignKey did not clear pending latch\n");
+                    ok = false;
+                } else {
+                    ms->has_pending_mouse_down_inactive = true;
+                    ms->pending_mouse_down_inactive = true;
+                }
+            }
+            if (ok && blood_ui_adopt(h) != h) {
+                fprintf(stderr, "pointer_down_info failed: blood_ui_adopt failed\n");
+                ok = false;
+            }
+            if (ok) {
+                BORROW_SHELL(ms, h);
+                if (!ms || ms->has_pending_mouse_down_inactive || ms->pending_mouse_down_inactive) {
+                    fprintf(stderr, "pointer_down_info failed: blood_ui_adopt did not clear pending latch\n");
+                    ok = false;
+                }
+            }
+        }
+
+        // (d) Inactive over_overlay left-click activates standard window + NSApp, makes
+        // non-activating panel key without activating NSApp, and leaves no_key HUD alone.
+        if (ok) {
+            tl_test_overlay_make_key_front = 0u;
+            tl_test_overlay_activate_app = 0u;
+            tl_test_overlay_make_key_win = 0u;
+            tl_test_capture_overlay_activate = true;
+
+            // Standard window with active overlay covering (0,0,200,120).
+            UiOverlayMetalView *ov = nil;
+            {
+                BORROW_SHELL(ms, h);
+                if (ms) {
+                    ov = [[UiOverlayMetalView alloc] initWithFrame:ms->metal_view.frame];
+                    ov.shellHandle = h;
+                    ov.wantsLayer = YES;
+                    ov.hidden = NO;
+                    [ms->window.contentView addSubview:ov positioned:NSWindowAbove relativeTo:ms->metal_view];
+                    ms->overlay_metal_view = ov;
+                }
+            }
+            ClipRect ov_rc = { .rect = { 0.0f, 0.0f, 200.0f, 120.0f } };
+            (void)blood_ui_set_overlay_hits(h, &ov_rc, 1u, 1u);
+            NSEvent *e_ov = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:NSMakePoint(40.0, 40.0)
+                                          modifierFlags:0
+                                              timestamp:0.0
+                                           windowNumber:win.windowNumber
+                                                context:nil
+                                            eventNumber:3
+                                             clickCount:1
+                                               pressure:1.0];
+            [NSApp postEvent:e_ov atStart:NO];
+            uint64_t n_ov = blood_ui_poll(h, 0, drain, 16);
+            bool saw_ov_down = false;
+            for (uint64_t i = 0; i < n_ov; i++) {
+                if (drain[i].kind == 4u && (drain[i].mods & UI_MOD_INACTIVE) != 0u) saw_ov_down = true;
+            }
+            if (!saw_ov_down || tl_test_overlay_make_key_front != 1u
+                || tl_test_overlay_activate_app != 1u || tl_test_overlay_make_key_win != 0u) {
+                fprintf(stderr, "pointer_down_info failed: std overlay down=%d mkf=%u act=%u mkw=%u\n",
+                        saw_ov_down ? 1 : 0, tl_test_overlay_make_key_front,
+                        tl_test_overlay_activate_app, tl_test_overlay_make_key_win);
+                ok = false;
+            }
+            if (ov) [ov removeFromSuperview];
+            {
+                BORROW_SHELL(ms, h);
+                if (ms) ms->overlay_metal_view = nil;
+            }
+
+            // Non-activating key-capable FloatingPanel with active overlay: calls makeKeyWindow only.
+            const char ptitle[] = "ptr-panel";
+            uint64_t ph = blood_ui_open(160, 80, (const uint8_t *)ptitle, sizeof(ptitle) - 1,
+                UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+            if (!ph) {
+                ok = false;
+            } else {
+                NSWindow *pwin = nil;
+                UiOverlayMetalView *pov = nil;
+                {
+                    BORROW_SHELL(pms, ph);
+                    if (pms) {
+                        pwin = pms->window;
+                        pwin.alphaValue = 0.0;
+                        [pwin setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+                        [pwin orderBack:nil];
+                        pov = [[UiOverlayMetalView alloc] initWithFrame:pms->metal_view.frame];
+                        pov.shellHandle = ph;
+                        pov.wantsLayer = YES;
+                        pov.hidden = NO;
+                        [pms->window.contentView addSubview:pov positioned:NSWindowAbove relativeTo:pms->metal_view];
+                        pms->overlay_metal_view = pov;
+                    }
+                }
+                ClipRect pov_rc = { .rect = { 0.0f, 0.0f, 160.0f, 80.0f } };
+                (void)blood_ui_set_overlay_hits(ph, &pov_rc, 1u, 1u);
+                for (int i = 0; i < 4; i++) { if (blood_ui_poll(ph, 0, drain, 16) == 0u) break; }
+                tl_test_overlay_make_key_front = 0u;
+                tl_test_overlay_activate_app = 0u;
+                tl_test_overlay_make_key_win = 0u;
+                NSEvent *ep = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                 location:NSMakePoint(30.0, 30.0)
+                                            modifierFlags:0
+                                                timestamp:0.0
+                                             windowNumber:pwin.windowNumber
+                                                  context:nil
+                                              eventNumber:4
+                                               clickCount:1
+                                                 pressure:1.0];
+                [NSApp postEvent:ep atStart:NO];
+                uint64_t np = blood_ui_poll(ph, 0, drain, 16);
+                bool saw_p_down = false;
+                for (uint64_t i = 0; i < np; i++) {
+                    if (drain[i].kind == 4u && (drain[i].mods & UI_MOD_INACTIVE) != 0u) saw_p_down = true;
+                }
+                if (!saw_p_down || tl_test_overlay_make_key_win != 1u
+                    || tl_test_overlay_make_key_front != 0u || tl_test_overlay_activate_app != 0u) {
+                    fprintf(stderr, "pointer_down_info failed: panel overlay down=%d mkf=%u act=%u mkw=%u\n",
+                            saw_p_down ? 1 : 0, tl_test_overlay_make_key_front,
+                            tl_test_overlay_activate_app, tl_test_overlay_make_key_win);
+                    ok = false;
+                }
+                // Non-overlay click on the same inactive FloatingPanel: EV_DOWN carries UI_MOD_INACTIVE
+                // + clickCount, and any EV_FOCUS from windowDidBecomeKey: arrives BEFORE EV_DOWN.
+                if (ok) {
+                    if (pov) [pov removeFromSuperview];
+                    {
+                        BORROW_SHELL(pms, ph);
+                        if (pms) pms->overlay_metal_view = nil;
+                    }
+                    (void)blood_ui_set_overlay_hits(ph, NULL, 0u, 0u);
+                    for (int i = 0; i < 4; i++) { if (blood_ui_poll(ph, 0, drain, 16) == 0u) break; }
+                    NSEvent *ep_base = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                          location:NSMakePoint(30.0, 30.0)
+                                                     modifierFlags:NSEventModifierFlagShift
+                                                         timestamp:0.0
+                                                      windowNumber:pwin.windowNumber
+                                                           context:nil
+                                                       eventNumber:6
+                                                        clickCount:2
+                                                          pressure:1.0];
+                    tl_test_panel_fire_become_key_on_mouse_down = true;
+                    [NSApp postEvent:ep_base atStart:NO];
+                    uint64_t npb = blood_ui_poll(ph, 0, drain, 16);
+                    tl_test_panel_fire_become_key_on_mouse_down = false;
+                    int focus_ix = -1, down_ix = -1;
+                    for (uint64_t i = 0; i < npb; i++) {
+                        if (drain[i].kind == UI_EV_FOCUS && focus_ix < 0) focus_ix = (int)i;
+                        if (drain[i].kind == 4u && down_ix < 0) {
+                            uint32_t m = drain[i].mods;
+                            if ((m & UI_MOD_INACTIVE) != 0u
+                                && ((m & UI_MOD_CLICK_COUNT_MASK) >> UI_MOD_CLICK_COUNT_SHIFT) == 2u
+                                && (m & 0xFu) == UI_MOD_SHIFT) {
+                                down_ix = (int)i;
+                            }
+                        }
+                    }
+                    if (focus_ix < 0 || down_ix < 0 || focus_ix >= down_ix) {
+                        fprintf(stderr, "pointer_down_info failed: non-overlay panel focus_ix=%d down_ix=%d\n",
+                                focus_ix, down_ix);
+                        ok = false;
+                    }
+                }
+                [pwin orderOut:nil];
+                (void)async_wake_clear_inbox(ph);
+                blood_ui_close(ph);
+            }
+
+            // Activating FloatingPanel (UI_WINDOW_FLOATING_PANEL | UI_WINDOW_ACTIVATING) with
+            // active overlay: activates app + makeKeyAndOrderFront (same as standard window).
+            const char aptitle[] = "ptr-act-panel";
+            uint64_t aph = blood_ui_open(160, 80, (const uint8_t *)aptitle, sizeof(aptitle) - 1,
+                UI_WINDOW_FLOATING_PANEL | UI_WINDOW_ACTIVATING | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+            if (!aph) {
+                ok = false;
+            } else {
+                NSWindow *apwin = nil;
+                {
+                    BORROW_SHELL(apms, aph);
+                    if (apms) {
+                        apwin = apms->window;
+                        apwin.alphaValue = 0.0;
+                        [apwin setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+                        [apwin orderBack:nil];
+                        UiOverlayMetalView *apov = [[UiOverlayMetalView alloc] initWithFrame:apms->metal_view.frame];
+                        apov.shellHandle = aph;
+                        apov.wantsLayer = YES;
+                        apov.hidden = NO;
+                        [apms->window.contentView addSubview:apov positioned:NSWindowAbove relativeTo:apms->metal_view];
+                        apms->overlay_metal_view = apov;
+                    }
+                }
+                ClipRect apov_rc = { .rect = { 0.0f, 0.0f, 160.0f, 80.0f } };
+                (void)blood_ui_set_overlay_hits(aph, &apov_rc, 1u, 1u);
+                for (int i = 0; i < 4; i++) { if (blood_ui_poll(aph, 0, drain, 16) == 0u) break; }
+                tl_test_overlay_make_key_front = 0u;
+                tl_test_overlay_activate_app = 0u;
+                tl_test_overlay_make_key_win = 0u;
+                NSEvent *eap = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                  location:NSMakePoint(30.0, 30.0)
+                                             modifierFlags:0
+                                                 timestamp:0.0
+                                              windowNumber:apwin.windowNumber
+                                                   context:nil
+                                               eventNumber:7
+                                                clickCount:1
+                                                  pressure:1.0];
+                [NSApp postEvent:eap atStart:NO];
+                uint64_t nap = blood_ui_poll(aph, 0, drain, 16);
+                bool saw_ap_down = false;
+                for (uint64_t i = 0; i < nap; i++) {
+                    if (drain[i].kind == 4u && (drain[i].mods & UI_MOD_INACTIVE) != 0u) saw_ap_down = true;
+                }
+                if (!saw_ap_down || tl_test_overlay_make_key_front != 1u
+                    || tl_test_overlay_activate_app != 1u || tl_test_overlay_make_key_win != 0u) {
+                    fprintf(stderr, "pointer_down_info failed: activating panel overlay down=%d mkf=%u act=%u mkw=%u\n",
+                            saw_ap_down ? 1 : 0, tl_test_overlay_make_key_front,
+                            tl_test_overlay_activate_app, tl_test_overlay_make_key_win);
+                    ok = false;
+                }
+                [apwin orderOut:nil];
+                (void)async_wake_clear_inbox(aph);
+                blood_ui_close(aph);
+            }
+
+            // UI_WINDOW_NO_KEY OverlayHud: neither activates nor sets UI_MOD_INACTIVE.
+            const char htitle[] = "ptr-hud";
+            uint64_t hh = blood_ui_open(160, 80, (const uint8_t *)htitle, sizeof(htitle) - 1,
+                UI_WINDOW_OVERLAY_HUD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+            if (!hh) {
+                ok = false;
+            } else {
+                NSWindow *hwin = nil;
+                {
+                    BORROW_SHELL(hms, hh);
+                    if (hms) {
+                        hwin = hms->window;
+                        hwin.alphaValue = 0.0;
+                        [hwin setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+                        [hwin orderBack:nil];
+                        UiOverlayMetalView *hov = [[UiOverlayMetalView alloc] initWithFrame:hms->metal_view.frame];
+                        hov.shellHandle = hh;
+                        hov.wantsLayer = YES;
+                        hov.hidden = NO;
+                        [hms->window.contentView addSubview:hov positioned:NSWindowAbove relativeTo:hms->metal_view];
+                        hms->overlay_metal_view = hov;
+                    }
+                }
+                ClipRect hov_rc = { .rect = { 0.0f, 0.0f, 160.0f, 80.0f } };
+                (void)blood_ui_set_overlay_hits(hh, &hov_rc, 1u, 1u);
+                for (int i = 0; i < 4; i++) { if (blood_ui_poll(hh, 0, drain, 16) == 0u) break; }
+                tl_test_overlay_make_key_front = 0u;
+                tl_test_overlay_activate_app = 0u;
+                tl_test_overlay_make_key_win = 0u;
+                NSEvent *eh = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                 location:NSMakePoint(30.0, 30.0)
+                                            modifierFlags:0
+                                                timestamp:0.0
+                                             windowNumber:hwin.windowNumber
+                                                  context:nil
+                                              eventNumber:5
+                                               clickCount:1
+                                                 pressure:1.0];
+                [NSApp postEvent:eh atStart:NO];
+                uint64_t nh = blood_ui_poll(hh, 0, drain, 16);
+                bool saw_h_down = false;
+                for (uint64_t i = 0; i < nh; i++) {
+                    if (drain[i].kind == 4u && (drain[i].mods & UI_MOD_INACTIVE) == 0u) saw_h_down = true;
+                }
+                if (!saw_h_down || tl_test_overlay_make_key_win != 0u
+                    || tl_test_overlay_make_key_front != 0u || tl_test_overlay_activate_app != 0u) {
+                    fprintf(stderr, "pointer_down_info failed: hud overlay down=%d mkf=%u act=%u mkw=%u\n",
+                            saw_h_down ? 1 : 0, tl_test_overlay_make_key_front,
+                            tl_test_overlay_activate_app, tl_test_overlay_make_key_win);
+                    ok = false;
+                }
+                [hwin orderOut:nil];
+                (void)async_wake_clear_inbox(hh);
+                blood_ui_close(hh);
+            }
+
+            tl_test_capture_overlay_activate = false;
+        }
+        [win orderOut:nil];
 
         if (!async_wake_clear_inbox(h)) ok = false;
         blood_ui_close(h);

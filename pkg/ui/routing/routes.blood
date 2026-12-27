@@ -355,7 +355,9 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
     if h.kind is .Button {
-        r.staged.tabs.push(TabStop { target, kind: tab_stop_kind_of(decl, h.node.to_u64(), target) })
+        if !is_decorative_input_node(decl, h.node.to_u64()) {
+            r.staged.tabs.push(TabStop { target, kind: tab_stop_kind_of(decl, h.node.to_u64(), target) })
+        }
         if decl.has_first_click {
             if node_first_click(decl, h.node.to_u64()) is .Some(mode) {
                 r.staged.first_clicks.push(FirstClickTarget { key: target.owner.key, mode })

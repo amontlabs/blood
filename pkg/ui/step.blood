@@ -1605,15 +1605,19 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
             w.later.push(ui.engine.Later<Msg> { due_ns, msg: move msg })
         }
         ui.Effect.Focus { key } => {
-            clear_pending_focus(mut w)
             if key.is_none() {
+                clear_pending_focus(mut w)
                 if focus_button(mut w.eph, ui.Id.none()) { w.pending = w.pending.join(.Paint) }
+            } else if ui.engine.is_decorative_input_id(w, key) {
+                ()
             } else if w.control(key) is .Some(pick) {
+                clear_pending_focus(mut w)
                 let moved = focus_button(mut w.eph, key)
                 w.eph.focus_owner = .Some(pick.target.owner)
                 let field_moved = ui.engine.place_field_focus(mut w, key)
                 if moved || field_moved { w.pending = w.pending.join(.Paint) }
             } else {
+                clear_pending_focus(mut w)
                 let moved = focus_button(mut w.eph, ui.Id.none())
                 if w.authority.right(key.bits) is .Some(r) && r.enabled
                     && r.target.window == w.routing.window
@@ -2629,6 +2633,19 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
     }
 }
 
+@budget(max_heap_allocs: 0)
+fn is_decorative_input_id<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if w.staged {
+        if w.draft.decl.find(id) is .Some(ix) {
+            return ui.engine.is_decorative_input_node(w.draft.decl, ix.to_u64())
+        }
+    }
+    if w.slab.v.decl.find(id) is .Some(ix) {
+        return ui.engine.is_decorative_input_node(w.slab.v.decl, ix.to_u64())
+    }
+    false
+}
+
 priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: InputGrip, x: f32, y: f32, move reply: Option<Msg>) -> Pump<Msg> {
     w.input_stashed = .None
     w.eph.field_click_id = ui.Id.none()
@@ -2650,14 +2667,18 @@ priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: I
     let prev_drag = w.eph.drag
     w.eph.drag = .None
     let rel = w.eph.press_to(ui.Id.none())
-    ui.clear_pending_focus(mut w)
     let gid = ui.Id { bits: grip.owner.key }
-    let foc = ui.focus_button(mut w.eph, gid)
-    w.eph.focus_owner = .Some(grip.owner)
-    let was_ptr = w.eph.pointer_focus
-    w.eph.pointer_focus = true
-    let fm = ui.engine.place_field_focus(mut w, gid)
-    d.need = d.need.join(ui.paint_if(rel || foc || !was_ptr || fm))
+    if !is_decorative_input_id(w, gid) {
+        ui.clear_pending_focus(mut w)
+        let foc = ui.focus_button(mut w.eph, gid)
+        w.eph.focus_owner = .Some(grip.owner)
+        let was_ptr = w.eph.pointer_focus
+        w.eph.pointer_focus = true
+        let fm = ui.engine.place_field_focus(mut w, gid)
+        d.need = d.need.join(ui.paint_if(rel || foc || !was_ptr || fm))
+    } else {
+        d.need = d.need.join(ui.paint_if(rel))
+    }
     let prev_x = w.eph.pointer_x
     let prev_y = w.eph.pointer_y
     w.eph.pointer_x = x
@@ -4235,7 +4256,6 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
         }
         ui.Input.Down { x, y, click_count, .. } => {
             w.eph.select_dropped = false
-            clear_pending_focus(mut w)
             let prev_drag = w.eph.drag
             let prev_x = w.eph.pointer_x
             let prev_y = w.eph.pointer_y
@@ -4243,16 +4263,20 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
             w.eph.pointer_y = y
             let picked = w.pick(.Control, x, y)
             let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
-            let keep = ui.engine.prior_field_sel(w, id)
+            let decorative = !id.is_none() && ui.engine.is_decorative_input_id(w, id)
+            if !decorative { clear_pending_focus(mut w) }
+            let keep = if decorative { Option<ui.FieldSelection>.None } else { ui.engine.prior_field_sel(w, id) }
             w.eph.grip = picked
             w.eph.grip_serial = serial
             let pressed = w.eph.press_to(id)
             let was_ptr = w.eph.pointer_focus
-            let focused = focus_button(mut w.eph, id)
-            w.eph.pointer_focus = !id.is_none()
+            let focused = if decorative { false } else { focus_button(mut w.eph, id) }
+            if !decorative { w.eph.pointer_focus = !id.is_none() }
             let modality = w.eph.pointer_focus != was_ptr
             let eff_cc = if click_count > 0u8 { click_count } else { down_click_count }
-            let placed = if id.is_none() {
+            let placed = if decorative {
+                false
+            } else if id.is_none() {
                 w.eph.field_click_id = ui.Id.none()
                 w.eph.field_clicks = 0u32
                 w.eph.field_click_base = 0u32
@@ -4378,6 +4402,8 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
             if id.is_none() {
                 clear_pending_focus(mut w)
                 (paint_if(focus_button(mut w.eph, ui.Id.none())), .Done)
+            } else if ui.engine.is_decorative_input_id(w, id) {
+                (ui.engine.FrameKind.Idle, .Done)
             } else if w.control(id) is .Some(pick) {
                 clear_pending_focus(mut w)
                 let moved = focus_button(mut w.eph, id)

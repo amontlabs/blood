@@ -1,0 +1,685 @@
+/// macOS-style overlay vertical scrollbar widget, fade lifecycle state, and overscroll rubber band.
+namespace ui.kit
+
+/// Idle hold duration before an overlay scroller begins fading out (800 ms).
+pub const SCROLLER_IDLE_HOLD_NS: u64 = 800_000_000u64
+/// Fade-out animation duration after the idle hold expires (250 ms).
+pub const SCROLLER_FADE_OUT_NS: u64 = 250_000_000u64
+/// Default resting overlay thumb pill width in logical points.
+pub const SCROLLER_THUMB_REST_W: f32 = 6.0
+/// Default expanded overlay thumb pill width when hovered or dragging, in logical points.
+pub const SCROLLER_THUMB_ACTIVE_W: f32 = 8.0
+/// Default interactive track gutter width along the trailing edge, in logical points.
+pub const SCROLLER_TRACK_W: f32 = 14.0
+/// Default minimum thumb pill height in logical points.
+pub const SCROLLER_MIN_THUMB_H: f32 = 28.0
+/// Default top and bottom track margin in logical points.
+pub const SCROLLER_TRACK_INSET: f32 = 3.0
+/// Default trailing edge inset in logical points.
+pub const SCROLLER_EDGE_INSET: f32 = 2.0
+/// Default fraction of `viewport_height` scrolled per track page click (90%).
+pub const SCROLLER_PAGE_RATIO: f32 = 0.9
+
+priv const SCROLLER_RUBBER_C: f64 = 0.55
+
+/// Applies Apple UIScrollView-style asymptotic overscroll resistance (`c = 0.55`) to an
+/// overscroll displacement `offset` (centered at `0.0`: negative past the leading edge, positive
+/// past the trailing edge) when pulled further by `delta` across a `viewport`-pt extent.
+///
+/// Composes frame-rate independently via `f(f^-1(offset) + delta)` where
+/// `f(d) = (d * 0.55 * viewport) / (viewport + 0.55 * |d|)`:
+/// - At `offset == 0.0`, equals `(delta * 0.55 * viewport) / (viewport + 0.55 * |delta|)`.
+/// - Strictly monotonic and strictly bounded (`|result| < viewport`) across all finite `f32`
+///   inputs with positive finite `viewport`.
+/// - When pulling back from overscroll crosses `0.0`, clamps cleanly at `0.0` so the caller can
+///   scroll the remainder without jumping into opposite-edge overscroll.
+/// - When `|offset| >= viewport` (for example after the viewport shrinks mid-overscroll), pulling
+///   back moves 1:1 toward zero (clamping to `0.0` on cross) while pushing further or `delta == 0`
+///   clamps to the largest `f32` strictly below `viewport`.
+/// - Odd-symmetric for top and bottom overscroll (`rubber_band(-o, -d, v) == -rubber_band(o, d, v)`).
+/// - Returns `offset` safely (or `0.0` if `offset` is non-finite) when `viewport <= 0`,
+///   `viewport` is non-finite, or `delta` is non-finite.
+pub fn rubber_band(offset: f32, delta: f32, viewport: f32) -> f32 {
+    if !std.f32.is_finite(offset) { return 0.0 }
+    let safe_off = if offset == 0.0 { 0.0 } else { offset }
+    if !std.f32.is_finite(delta) || !std.f32.is_finite(viewport) || !(viewport > 0.0) {
+        return safe_off
+    }
+    let max_lt = std.f32.from_bits(std.f32.to_bits(viewport) - 1u32)
+    let abs_o32 = std.f32.abs(safe_off)
+    if abs_o32 >= viewport {
+        let pulling_back = (safe_off > 0.0 && delta < 0.0) || (safe_off < 0.0 && delta > 0.0)
+        if pulling_back {
+            let stepped = safe_off.to_f64() + delta.to_f64()
+            if (safe_off > 0.0 && stepped <= 0.0) || (safe_off < 0.0 && stepped >= 0.0) {
+                return 0.0
+            }
+            let mag = std.f64.abs(stepped).to_f32()
+            let bounded = if !std.f32.is_finite(mag) || mag >= viewport { max_lt } else { mag }
+            return if bounded == 0.0 { 0.0 } else if safe_off < 0.0 { 0.0 - bounded } else { bounded }
+        }
+        return if max_lt == 0.0 { 0.0 } else if safe_off < 0.0 { 0.0 - max_lt } else { max_lt }
+    }
+    if delta == 0.0 { return safe_off }
+    let v = viewport.to_f64()
+    let abs_o = abs_o32.to_f64()
+    // For finite f32 abs_o < viewport, v - abs_o >= 2^-24 * v > 0 strictly in f64 (no div-by-zero
+    // and strictly monotonic up to max_lt).
+    let raw_prev: f64 = if abs_o == 0.0 {
+        0.0
+    } else {
+        let mag = (abs_o * v) / (SCROLLER_RUBBER_C * (v - abs_o))
+        if safe_off < 0.0 { 0.0 - mag } else { mag }
+    }
+    let raw = raw_prev + delta.to_f64()
+    if (safe_off > 0.0 && raw <= 0.0) || (safe_off < 0.0 && raw >= 0.0) {
+        return 0.0
+    }
+    if !std.f64.is_finite(raw) {
+        return if max_lt == 0.0 { 0.0 } else if raw < 0.0 { 0.0 - max_lt } else { max_lt }
+    }
+    if raw == 0.0 { return 0.0 }
+    let abs_raw = std.f64.abs(raw)
+    let mag64 = (abs_raw * SCROLLER_RUBBER_C * v) / (v + SCROLLER_RUBBER_C * abs_raw)
+    let mag32 = mag64.to_f32()
+    let bounded = if !std.f32.is_finite(mag32) || mag32 >= viewport { max_lt } else { mag32 }
+    if bounded == 0.0 { 0.0 } else if raw < 0.0 { 0.0 - bounded } else { bounded }
+}
+
+/// Geometry, scroll range, and motion configuration for [[scroller_with]] and its pure helpers.
+@derive(Copy, Eq, Show)
+pub struct ScrollerSpec {
+    /// Current vertical scroll offset in logical points (`0.0..=max_scroll`).
+    pub offset: f32 = 0.0
+    /// Visible viewport height in logical points.
+    pub viewport_height: f32 = 0.0
+    /// Total scrollable content height in logical points.
+    pub content_height: f32 = 0.0
+    /// Interactive track gutter width in logical points.
+    pub track_w: f32 = SCROLLER_TRACK_W
+    /// Resting overlay thumb pill width in logical points.
+    pub thumb_rest_w: f32 = SCROLLER_THUMB_REST_W
+    /// Expanded overlay thumb pill width when hovered or dragging, in logical points.
+    pub thumb_active_w: f32 = SCROLLER_THUMB_ACTIVE_W
+    /// Minimum thumb height in logical points.
+    pub min_thumb_h: f32 = SCROLLER_MIN_THUMB_H
+    /// Top and bottom track margin in logical points.
+    pub track_inset: f32 = SCROLLER_TRACK_INSET
+    /// Trailing edge inset in logical points.
+    pub edge_inset: f32 = SCROLLER_EDGE_INSET
+    /// Fraction of `viewport_height` jumped on a track click (`(0, 1]`, default `0.9`).
+    pub page_ratio: f32 = SCROLLER_PAGE_RATIO
+    /// When `true`, hides immediately after the idle hold with zero fade-out frames.
+    pub reduce_motion: bool = false
+    /// When `true`, right-aligns the track inside a transparent pass-through row for `View.stack`.
+    pub align_trailing: bool = true
+}
+
+/// Computed vertical scrollbar geometry in track-local logical points.
+@derive(Copy, Eq, Show)
+pub struct ScrollerGeometry {
+    /// Whether content exceeds viewport (`max_scroll > 0.0`).
+    pub scrollable: bool = false
+    /// Maximum valid vertical scroll offset (`content_height - viewport_height`, or `0.0`).
+    pub max_scroll: f32 = 0.0
+    /// Clamped vertical scroll offset in `[0.0, max_scroll]`.
+    pub offset: f32 = 0.0
+    /// Usable track top coordinate in track-local points (`track_inset`).
+    pub track_top: f32 = 0.0
+    /// Usable track span height in logical points (`track_height - 2 * track_inset`).
+    pub track_h: f32 = 0.0
+    /// Thumb pill top coordinate in track-local points.
+    pub thumb_y: f32 = 0.0
+    /// Thumb pill height in logical points (clamped to `[min_thumb_h, track_h]`).
+    pub thumb_h: f32 = 0.0
+}
+
+/// Interaction event emitted by [[scroller_with]] when the user hovers, drags, pages, or cancels.
+@derive(Copy, Eq, Show)
+pub enum ScrollerEvent {
+    /// Pointer entered or left the interactive track gutter.
+    Hover { hovered: bool, time_ns: u64 }
+    /// Pointer pressed on the thumb and started a 1:1 drag, snapshotting `content_height`.
+    DragStart { grab_y: f32, content_height: f32, time_ns: u64 }
+    /// Active thumb drag moved to a new clamped scroll `offset` in logical points.
+    ScrollTo { offset: f32, time_ns: u64 }
+    /// Active thumb drag finished normally on pointer up.
+    DragEnd { time_ns: u64 }
+    /// Track click above or below the thumb paged to a new clamped scroll `offset` in logical points.
+    PageTo { offset: f32, time_ns: u64 }
+    /// Active capture or hover was cancelled (for example window blur); clears both drag and hover.
+    Cancel { time_ns: u64 }
+}
+
+/// Headless visibility, hover, wheel-gesture, and thumb-drag state for an overlay vertical scroller.
+///
+/// Call [[ScrollerState.reset]] when unmounting the owning scrollable pane so hover or drag flags
+/// do not persist across remounts.
+@derive(Copy, Eq, Show)
+pub struct ScrollerState {
+    /// Timestamp (monotonic ns) of the most recent scroll, hover, or drag activity.
+    pub last_active_ns: u64 = 0u64
+    /// Whether the pointer is currently hovering over the track gutter.
+    pub hovered: bool = false
+    /// Whether the user is actively dragging the thumb.
+    pub dragging: bool = false
+    /// Pointer Y offset from the thumb's top edge captured at drag start, in logical points.
+    pub drag_grab_y: f32 = 0.0
+    /// Snapshotted `content_height` captured on drag start so live rows do not jump mid-drag.
+    pub drag_content_height: f32 = 0.0
+    /// Whether a direct-touch trackpad scroll gesture is currently active.
+    pub wheel_active: bool = false
+    /// Whether the scroller has been activated since creation or reset.
+    pub activated: bool = false
+    /// Idle hold duration before fade-out begins, in nanoseconds (default 800 ms).
+    pub idle_hold_ns: u64 = SCROLLER_IDLE_HOLD_NS
+    /// Fade-out duration after the idle hold expires, in nanoseconds (default 250 ms).
+    pub fade_out_ns: u64 = SCROLLER_FADE_OUT_NS
+}
+
+impl std.Default for ui.kit.ScrollerState {
+    fn default() -> ui.kit.ScrollerState { ui.kit.ScrollerState {} }
+}
+
+/// Returns a new hidden [[ScrollerState]] with default macOS overlay timing (800 ms hold, 250 ms fade).
+pub fn ScrollerState.new() -> ScrollerState {
+    ScrollerState {}
+}
+
+/// Returns `true` when hover, drag, or an active direct-touch scroll pins the scroller visible.
+pub fn ScrollerState.is_active(s: ScrollerState) -> bool {
+    s.hovered || s.dragging || s.wheel_active
+}
+
+/// Returns `true` when the thumb should render in its widened hover/drag state.
+pub fn ScrollerState.is_expanded(s: ScrollerState) -> bool {
+    s.hovered || s.dragging
+}
+
+/// Records scroll or interaction activity at `now_ns`, showing the scroller immediately.
+pub fn ScrollerState.on_scroll(mut s: ScrollerState, now_ns: u64) {
+    if !s.activated || now_ns >= s.last_active_ns {
+        s.last_active_ns = now_ns
+    }
+    s.activated = true
+}
+
+/// Updates direct-touch gesture state and refreshes visibility from an `InputKind.Wheel` or
+/// `Input.Wheel` event at `now_ns`.
+///
+/// Derives `wheel_active` directly from `phase` (`MayBegin`/`Began`/`Changed`/`Stationary` =>
+/// `true`; `None`/`Ended`/`Cancelled` => `false`). Momentum ticks refresh `last_active_ns` so the
+/// 800 ms idle hold keeps the bar visible throughout momentum and still fades out cleanly if the
+/// pointer leaves the pane before momentum `Ended` arrives.
+pub fn ScrollerState.on_wheel(
+    mut s: ScrollerState,
+    phase: ui.ScrollPhase,
+    momentum_phase: ui.ScrollPhase,
+    now_ns: u64,
+) {
+    let _ = momentum_phase
+    s.wheel_active = match phase {
+        ui.ScrollPhase.MayBegin | ui.ScrollPhase.Began | ui.ScrollPhase.Changed | ui.ScrollPhase.Stationary => true
+        ui.ScrollPhase.None | ui.ScrollPhase.Ended | ui.ScrollPhase.Cancelled => false
+    }
+    s.on_scroll(now_ns)
+}
+
+/// Updates pointer hover state over the track gutter at `now_ns`.
+///
+/// Calling `on_hover(false, now_ns)` when already unhovered is a no-op and never reveals a hidden bar.
+pub fn ScrollerState.on_hover(mut s: ScrollerState, hovered: bool, now_ns: u64) {
+    let was = s.hovered
+    s.hovered = hovered
+    if hovered || was {
+        s.on_scroll(now_ns)
+    }
+}
+
+/// Marks the start of a 1:1 thumb drag at `now_ns`, recording the grab offset `grab_y` from the
+/// thumb's top edge and snapshotting `content_height` so live rows do not jump mid-drag.
+pub fn ScrollerState.on_drag_start(mut s: ScrollerState, grab_y: f32, content_height: f32, now_ns: u64) {
+    s.dragging = true
+    s.drag_grab_y = if std.f32.is_finite(grab_y) && grab_y >= 0.0 { grab_y } else { 0.0 }
+    s.drag_content_height = if std.f32.is_finite(content_height) && content_height > 0.0 {
+        content_height
+    } else {
+        0.0
+    }
+    s.on_scroll(now_ns)
+}
+
+/// Ends an active thumb drag at `now_ns` and starts the idle hold window.
+///
+/// Calling `on_drag_end` when not dragging is a no-op and never reveals a hidden bar.
+pub fn ScrollerState.on_drag_end(mut s: ScrollerState, now_ns: u64) {
+    let was = s.dragging
+    s.dragging = false
+    s.drag_grab_y = 0.0
+    s.drag_content_height = 0.0
+    if was {
+        s.on_scroll(now_ns)
+    }
+}
+
+/// Cancels active drag, hover, and direct-wheel gesture state together (for example on window blur)
+/// at `now_ns`.
+///
+/// Starts the idle hold window only when drag, hover, or direct wheel was previously active.
+pub fn ScrollerState.on_cancel(mut s: ScrollerState, now_ns: u64) {
+    let was = s.dragging || s.hovered || s.wheel_active
+    s.dragging = false
+    s.hovered = false
+    s.wheel_active = false
+    s.drag_grab_y = 0.0
+    s.drag_content_height = 0.0
+    if was {
+        s.on_scroll(now_ns)
+    }
+}
+
+/// Clears active visibility, hover, drag, and wheel flags when content no longer exceeds the
+/// viewport (`!scrollable`).
+pub fn ScrollerState.sync_scrollable(mut s: ScrollerState, scrollable: bool, now_ns: u64) {
+    if scrollable { return }
+    let _ = now_ns
+    s.hovered = false
+    s.dragging = false
+    s.wheel_active = false
+    s.drag_grab_y = 0.0
+    s.drag_content_height = 0.0
+    s.activated = false
+}
+
+/// Resets `s` to its hidden, inactive initial state while preserving custom timing durations.
+pub fn ScrollerState.reset(mut s: ScrollerState) {
+    s = ScrollerState { idle_hold_ns: s.idle_hold_ns, fade_out_ns: s.fade_out_ns }
+}
+
+/// Applies a [[ScrollerEvent]] emitted by [[scroller_with]] to `s`, returning `Some(offset)` when
+/// the scroll offset changed (`ScrollTo` or `PageTo`) and `None` otherwise.
+pub fn ScrollerState.apply(mut s: ScrollerState, ev: ScrollerEvent) -> Option<f32> {
+    match ev {
+        ScrollerEvent.Hover { hovered, time_ns } => {
+            s.on_hover(hovered, time_ns)
+            .None
+        }
+        ScrollerEvent.DragStart { grab_y, content_height, time_ns } => {
+            s.on_drag_start(grab_y, content_height, time_ns)
+            .None
+        }
+        ScrollerEvent.ScrollTo { offset, time_ns } => {
+            s.on_scroll(time_ns)
+            .Some(offset)
+        }
+        ScrollerEvent.DragEnd { time_ns } => {
+            s.on_drag_end(time_ns)
+            .None
+        }
+        ScrollerEvent.PageTo { offset, time_ns } => {
+            s.on_scroll(time_ns)
+            .Some(offset)
+        }
+        ScrollerEvent.Cancel { time_ns } => {
+            s.on_cancel(time_ns)
+            .None
+        }
+    }
+}
+
+/// Computes the overlay scroller's opacity in `[0.0, 1.0]` at `now_ns`.
+///
+/// Stays at `1.0` while active or within `idle_hold_ns`, then fades linearly to `0.0` over
+/// `fade_out_ns` (or snaps immediately to `0.0` at `idle_hold_ns` when `reduce_motion` is `true`).
+pub fn ScrollerState.opacity(s: ScrollerState, now_ns: u64, reduce_motion: bool) -> f32 {
+    if s.is_active() { return 1.0 }
+    if !s.activated { return 0.0 }
+    let elapsed = if now_ns >= s.last_active_ns { now_ns - s.last_active_ns } else { 0u64 }
+    if elapsed < s.idle_hold_ns { return 1.0 }
+    if reduce_motion || s.fade_out_ns == 0u64 { return 0.0 }
+    let fade_elapsed = elapsed - s.idle_hold_ns
+    if fade_elapsed >= s.fade_out_ns { return 0.0 }
+    let frac = fade_elapsed.to_f64() / s.fade_out_ns.to_f64()
+    ui.clamp01((1.0 - frac).to_f32())
+}
+
+/// Returns `true` when the scroller is currently animating its fade-out and needs continuous frames.
+///
+/// Always returns `false` while pinned active, during the static idle hold plateau, under
+/// `reduce_motion == true`, or once fully faded out.
+pub fn ScrollerState.needs_tick(s: ScrollerState, now_ns: u64, reduce_motion: bool) -> bool {
+    if reduce_motion || s.is_active() || !s.activated || s.fade_out_ns == 0u64 {
+        return false
+    }
+    let elapsed = if now_ns >= s.last_active_ns { now_ns - s.last_active_ns } else { 0u64 }
+    elapsed >= s.idle_hold_ns && (elapsed - s.idle_hold_ns) < s.fade_out_ns
+}
+
+/// Returns the next monotonic timestamp at which the scroller needs a redraw, or `None` when
+/// settled (hidden or pinned active with no timer running) so idle apps incur zero wakeups.
+pub fn ScrollerState.next_wake_ns(s: ScrollerState, now_ns: u64, reduce_motion: bool) -> Option<u64> {
+    if s.is_active() || !s.activated { return .None }
+    let elapsed = if now_ns >= s.last_active_ns { now_ns - s.last_active_ns } else { 0u64 }
+    if elapsed < s.idle_hold_ns {
+        return .Some(std.u64.saturating_add(s.last_active_ns, s.idle_hold_ns))
+    }
+    if reduce_motion || s.fade_out_ns == 0u64 { return .None }
+    if (elapsed - s.idle_hold_ns) < s.fade_out_ns {
+        .Some(now_ns)
+    } else {
+        .None
+    }
+}
+
+priv fn scroller_max_scroll(spec: ScrollerSpec) -> f32 {
+    if !std.f32.is_finite(spec.viewport_height) || !(spec.viewport_height > 0.0)
+        || !std.f32.is_finite(spec.content_height) || !(spec.content_height > spec.viewport_height) {
+        return 0.0
+    }
+    let ms = spec.content_height - spec.viewport_height
+    if std.f32.is_finite(ms) && ms > 0.0 { ms } else { 0.0 }
+}
+
+priv fn scroller_drag_geometry(spec: ScrollerSpec, state: ScrollerState) -> ScrollerGeometry {
+    if state.dragging && std.f32.is_finite(state.drag_content_height)
+        && state.drag_content_height > spec.viewport_height {
+        scroller_geometry(ScrollerSpec { content_height: state.drag_content_height, ..spec }, 0.0)
+    } else {
+        scroller_geometry(spec, 0.0)
+    }
+}
+
+/// Computes thumb size and vertical position in track-local logical points for `spec`.
+///
+/// When `track_height` is non-positive or non-finite, falls back to `spec.viewport_height`.
+/// Returns `scrollable: false` whenever `viewport_height <= 0`, `content_height <= viewport_height`,
+/// or either dimension is non-finite.
+pub fn scroller_geometry(spec: ScrollerSpec, track_height: f32) -> ScrollerGeometry {
+    let vp = spec.viewport_height
+    let content = spec.content_height
+    if !std.f32.is_finite(vp) || !(vp > 0.0) || !std.f32.is_finite(content) || !(content > vp) {
+        return ScrollerGeometry {}
+    }
+    let max_scroll = content - vp
+    if !std.f32.is_finite(max_scroll) || !(max_scroll > 0.0) {
+        return ScrollerGeometry {}
+    }
+    let offset = if !std.f32.is_finite(spec.offset) || !(spec.offset > 0.0) {
+        0.0
+    } else if spec.offset >= max_scroll {
+        max_scroll
+    } else {
+        spec.offset
+    }
+    let total_h = if std.f32.is_finite(track_height) && track_height > 0.0 { track_height } else { vp }
+    let raw_inset = ui.nonneg_f32(spec.track_inset)
+    let eff_inset = if raw_inset * 2.0 < total_h { raw_inset } else { 0.0 }
+    let track_h = total_h - eff_inset * 2.0
+    if !std.f32.is_finite(track_h) || !(track_h > 0.0) {
+        return ScrollerGeometry {}
+    }
+    let min_h = if std.f32.is_finite(spec.min_thumb_h) && spec.min_thumb_h > 0.0 {
+        spec.min_thumb_h
+    } else {
+        SCROLLER_MIN_THUMB_H
+    }
+    let raw_thumb = track_h * (vp / content)
+    let thumb_h = std.num.min<f32>(track_h, std.num.max<f32>(raw_thumb, min_h))
+    let travel = track_h - thumb_h
+    let ratio = ui.clamp01(offset / max_scroll)
+    let thumb_y = eff_inset + travel * ratio
+    ScrollerGeometry {
+        scrollable: true
+        max_scroll
+        offset
+        track_top: eff_inset
+        track_h
+        thumb_y
+        thumb_h
+    }
+}
+
+/// Maps a track-local pointer coordinate `local_y` during a thumb drag (with initial grab anchor
+/// `grab_y`, clamped to `[0.0, geom.thumb_h]`) 1:1 into a clamped scroll offset in
+/// `[0.0, geom.max_scroll]`.
+pub fn scroller_drag_offset(geom: ScrollerGeometry, local_y: f32, grab_y: f32) -> f32 {
+    if !geom.scrollable { return 0.0 }
+    let travel = geom.track_h - geom.thumb_h
+    if !(travel > 0.0) || !std.f32.is_finite(local_y) || !std.f32.is_finite(grab_y) {
+        return geom.offset
+    }
+    let clamped_grab = if grab_y < 0.0 {
+        0.0
+    } else if grab_y > geom.thumb_h {
+        geom.thumb_h
+    } else {
+        grab_y
+    }
+    let top = local_y - clamped_grab - geom.track_top
+    let ratio = ui.clamp01(top / travel)
+    let raw = ratio * geom.max_scroll
+    if !std.f32.is_finite(raw) || !(raw > 0.0) {
+        0.0
+    } else if raw >= geom.max_scroll {
+        geom.max_scroll
+    } else {
+        raw
+    }
+}
+
+/// Computes the next clamped scroll offset in `[0.0, geom.max_scroll]` when clicking the track
+/// above or below the thumb at track-local coordinate `local_y`.
+pub fn scroller_page_offset(geom: ScrollerGeometry, spec: ScrollerSpec, local_y: f32) -> f32 {
+    if !geom.scrollable || !std.f32.is_finite(local_y) { return geom.offset }
+    let ratio = if std.f32.is_finite(spec.page_ratio) && spec.page_ratio > 0.0 && spec.page_ratio <= 1.0 {
+        spec.page_ratio
+    } else {
+        SCROLLER_PAGE_RATIO
+    }
+    let step = spec.viewport_height * ratio
+    if !std.f32.is_finite(step) || !(step > 0.0) { return geom.offset }
+    if local_y < geom.thumb_y {
+        let target = geom.offset - step
+        if target > 0.0 { target } else { 0.0 }
+    } else if local_y > geom.thumb_y + geom.thumb_h {
+        let target = geom.offset + step
+        if target < geom.max_scroll { target } else { geom.max_scroll }
+    } else {
+        geom.offset
+    }
+}
+
+priv fn scroller_track<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    state: ScrollerState,
+    spec: ScrollerSpec,
+    live_scrollable: bool,
+    draw_geom: ScrollerGeometry,
+    theme: ui.tokens.Theme,
+    alpha: f32,
+    on_event: |ScrollerEvent| -> Msg,
+) {
+    let t = kit_theme(theme)
+    let expanded = state.is_expanded()
+    let track_w = if std.f32.is_finite(spec.track_w) && spec.track_w > 0.0 {
+        spec.track_w
+    } else {
+        SCROLLER_TRACK_W
+    }
+    let edge_inset = std.num.min<f32>(ui.nonneg_f32(spec.edge_inset), track_w * 0.5)
+    let rest_w = if std.f32.is_finite(spec.thumb_rest_w) && spec.thumb_rest_w > 0.0 {
+        spec.thumb_rest_w
+    } else {
+        SCROLLER_THUMB_REST_W
+    }
+    let active_w = if std.f32.is_finite(spec.thumb_active_w) && spec.thumb_active_w > 0.0 {
+        spec.thumb_active_w
+    } else {
+        SCROLLER_THUMB_ACTIVE_W
+    }
+    let max_thumb_w = ui.nonneg_f32(track_w - edge_inset)
+    let thumb_w = std.num.min<f32>(max_thumb_w, if expanded { active_w } else { rest_w })
+
+    let thumb_alpha: f32 = match theme {
+        ui.tokens.Theme.Dark => if state.dragging { 0.72 } else if state.hovered { 0.58 } else { 0.42 }
+        ui.tokens.Theme.Light => if state.dragging { 0.76 } else if state.hovered { 0.62 } else { 0.48 }
+    }
+    let track_hover_alpha: f32 = match theme {
+        ui.tokens.Theme.Dark => 0.06
+        ui.tokens.Theme.Light => 0.05
+    }
+    let border_alpha: f32 = match theme {
+        ui.tokens.Theme.Dark => 0.28
+        ui.tokens.Theme.Light => 0.35
+    }
+    let show_thumb = live_scrollable && draw_geom.scrollable
+    let track_bg: Option<ui.Color> = if show_thumb && expanded && alpha > 0.0 {
+        .Some(t.text.with_alpha(track_hover_alpha * alpha))
+    } else {
+        .None
+    }
+    let track_h_sizing: ui.Sizing = if std.f32.is_finite(spec.viewport_height) && spec.viewport_height > 0.0 {
+        .Fixed { pt: spec.viewport_height }
+    } else {
+        .Fill
+    }
+    let top_pad = if show_thumb { draw_geom.thumb_y } else { 0.0 }
+    v.col(key, ui.Box {
+        w: .Fixed { pt: track_w }
+        h: track_h_sizing
+        align: .End
+        style: v.style(ui.Style {
+            bg: track_bg
+            pad: ui.Insets { left: 0.0, top: top_pad, right: edge_inset, bottom: 0.0 }
+        })
+    }, |mut v| {
+        if show_thumb {
+            v.col("thumb", ui.Box {
+                w: .Fixed { pt: thumb_w }
+                h: .Fixed { pt: draw_geom.thumb_h }
+                style: v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(t.text.with_alpha(thumb_alpha))
+                    border_w: if expanded { 0.5 } else { 0.0 }
+                    border: if expanded { .Some(t.bg.with_alpha(border_alpha)) } else { .None }
+                    opacity: alpha
+                })
+            }, |mut _v| {})
+        }
+    })
+    v.decorative()
+    v.on_input(|move e| match e.kind {
+        .Move => {
+            if state.dragging {
+                let live_max = scroller_max_scroll(spec)
+                if !(live_max > 0.0) { return .Take }
+                let g = scroller_drag_geometry(spec, state)
+                if !g.scrollable { return .Take }
+                let raw_next = scroller_drag_offset(g, e.y, state.drag_grab_y)
+                let next = if raw_next > live_max { live_max } else { raw_next }
+                let cur_live = if !std.f32.is_finite(spec.offset) || !(spec.offset > 0.0) {
+                    0.0
+                } else if spec.offset >= live_max {
+                    live_max
+                } else {
+                    spec.offset
+                }
+                if next != cur_live {
+                    .Send(on_event(ScrollerEvent.ScrollTo { offset: next, time_ns: e.time_ns }))
+                } else {
+                    .Take
+                }
+            } else if !state.hovered
+                && e.x >= 0.0 && e.x <= e.rect.w
+                && e.y >= 0.0 && e.y <= e.rect.h {
+                .Send(on_event(ScrollerEvent.Hover { hovered: true, time_ns: e.time_ns }))
+            } else {
+                .Pass
+            }
+        }
+        .Leave => {
+            if state.hovered && !state.dragging {
+                .Send(on_event(ScrollerEvent.Hover { hovered: false, time_ns: e.time_ns }))
+            } else {
+                .Pass
+            }
+        }
+        .Down { button, .. } => {
+            if !(button is ui.Button.Left) { return .Pass }
+            let g = scroller_geometry(spec, 0.0)
+            if !g.scrollable { return .Pass }
+            if e.y >= g.thumb_y && e.y <= g.thumb_y + g.thumb_h {
+                let grab_y = e.y - g.thumb_y
+                .Send(on_event(ScrollerEvent.DragStart {
+                    grab_y
+                    content_height: spec.content_height
+                    time_ns: e.time_ns
+                }))
+            } else {
+                let next = scroller_page_offset(g, spec, e.y)
+                .Send(on_event(ScrollerEvent.PageTo { offset: next, time_ns: e.time_ns }))
+            }
+        }
+        .Up { button } => {
+            if !(button is ui.Button.Left) { return .Pass }
+            if state.dragging {
+                .Send(on_event(ScrollerEvent.DragEnd { time_ns: e.time_ns }))
+            } else {
+                .Take
+            }
+        }
+        .Cancel => {
+            if state.dragging || state.hovered || state.wheel_active {
+                .Send(on_event(ScrollerEvent.Cancel { time_ns: e.time_ns }))
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass
+    })
+}
+
+/// Renders a macOS-style overlay vertical scrollbar over scrollable content.
+///
+/// Matches native macOS `NSScrollerStyleOverlay`:
+/// - Unmounts its track completely when hidden (`alpha == 0`) and inactive, or when content fits
+///   (`content_height <= viewport_height`) and not actively dragging, leaving right-edge buttons
+///   unobstructed.
+/// - While `state.dragging`, keeps the track mounted even if content shrinks to fit (without
+///   drawing a thumb) so `Up`/`Cancel` clears dragging cleanly. Call
+///   [[ScrollerState.sync_scrollable]] (`sync_scrollable(false, now_ns)`) when content shrinks to
+///   fit (and [[ScrollerState.reset]] when unmounting the scrollable pane itself) so hover and
+///   active flags also reset immediately.
+/// - Widens on hover/drag (`6 -> 8 pt` inside a `14 pt` gutter), fades after `idle_hold_ns` over
+///   `fade_out_ns` (or hides immediately under `spec.reduce_motion`), maps thumb drags 1:1 against
+///   the snapshotted `drag_content_height`, pages by `page_ratio * viewport_height` on track click,
+///   bubbles wheel events through to lower `on_input` / `Scroll` handlers, stays decorative to
+///   VoiceOver, never registers as a Tab stop, and never steals keyboard focus.
+pub fn scroller_with<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    state: ScrollerState,
+    spec: ScrollerSpec,
+    theme: ui.tokens.Theme,
+    now_ns: u64,
+    on_event: |ScrollerEvent| -> Msg,
+) {
+    let live_geom = scroller_geometry(spec, 0.0)
+    if !live_geom.scrollable && !state.dragging { return }
+    let alpha = state.opacity(now_ns, spec.reduce_motion)
+    if !(alpha > 0.0) && !state.hovered && !state.dragging { return }
+    let draw_geom = if live_geom.scrollable {
+        if state.dragging { scroller_drag_geometry(spec, state) } else { live_geom }
+    } else {
+        ScrollerGeometry {}
+    }
+    if spec.align_trailing {
+        v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End }, |mut v| {
+            v.decorative()
+            scroller_track(mut v, "track", state, spec, live_geom.scrollable, draw_geom, theme, alpha, on_event)
+        })
+    } else {
+        scroller_track(mut v, key, state, spec, live_geom.scrollable, draw_geom, theme, alpha, on_event)
+    }
+}

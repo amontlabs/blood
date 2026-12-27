@@ -1,0 +1,659 @@
+/// Tests for `ui.kit.rubber_band`, `ui.kit.ScrollerState`, `ui.kit.ScrollerSpec`,
+/// and the macOS-style overlay `ui.kit.scroller_with` widget.
+namespace ui.kit.scroller_tests
+
+@derive(Eq, Show)
+priv enum Msg {
+    Scroll { ev: ui.kit.ScrollerEvent }
+    EdgeClick
+    EdgeRightClick
+    FieldEdit { value: str }
+    PaneWheel { dy: f32, phase: ui.ScrollPhase }
+    TryFocusTrack
+    TryFocusDec
+}
+
+priv fn field_edit(move value: str) -> Msg { Msg.FieldEdit { value: move value } }
+
+priv struct ScrollerApp {
+    theme: ui.tokens.Theme = .Dark
+    scroller: ui.kit.ScrollerState = ui.kit.ScrollerState {}
+    offset: f32 = 0.0
+    viewport_h: f32 = 200.0
+    stack_h: f32 = 200.0
+    content_h: f32 = 1000.0
+    reduce_motion: bool = false
+    now_ns: u64 = 0u64
+    edge_clicks: u64 = 0u64
+    edge_right_clicks: u64 = 0u64
+    pane_wheel_count: u64 = 0u64
+    last_pane_dy: f32 = 0.0
+    last_pane_phase: ui.ScrollPhase = ui.ScrollPhase.None
+    field_text: str = "abc"
+    use_pane_on_input: bool = false
+    show_pass_dec: bool = false
+}
+
+priv fn scroller_app_spec(s: ScrollerApp) -> ui.kit.ScrollerSpec {
+    ui.kit.ScrollerSpec {
+        offset: s.offset
+        viewport_height: s.viewport_h
+        content_height: s.content_h
+        reduce_motion: s.reduce_motion
+    }
+}
+
+priv fn scroller_app_draw(s: ScrollerApp, mut v: ui.View<Msg>) {
+    let spec = scroller_app_spec(s)
+    let use_pane = s.use_pane_on_input
+    v.col("top", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }, |mut v| {
+        v.field("search", "Search", s.field_text, ui.FieldSpec {}, field_edit)
+        v.stack("root", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: s.stack_h } }, |mut v| {
+            if use_pane {
+                v.col("pane_raw", ui.Box.fill(), |mut v| {
+                    v.spacer("body", .Fill, .Fill)
+                })
+                v.on_input(|move e| match e.kind {
+                    .Wheel { dy, phase, .. } => .Send(Msg.PaneWheel { dy, phase })
+                    _ => .Pass
+                })
+            } else {
+                v.scroll("pane", ui.Box.fill(), |mut v| {
+                    v.row("row0", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, justify: .End }, |mut v| {
+                        v.button_box("edge_btn", "X", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, ui.StyleId.none(), Msg.EdgeClick)
+                        v.on_input(|move e| match e.kind {
+                            .Down { button: ui.Button.Right, .. } => .Send(Msg.EdgeRightClick)
+                            _ => .Pass
+                        })
+                    })
+                    let rem = if s.content_h > 28.0 { s.content_h - 28.0 } else { 0.0 }
+                    if rem > 0.0 {
+                        v.spacer("body", .Fill, .Fixed { pt: rem })
+                    }
+                })
+            }
+            ui.kit.scroller_with(mut v, "sb", s.scroller, spec, s.theme, s.now_ns, |ev| Msg.Scroll { ev })
+        })
+        if s.show_pass_dec {
+            v.row("dec_row", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0 }, |mut v| {
+                let dec_id = v.scope_id().child("pass_dec")
+                let dec_st = v.style(ui.Style { focus_for: dec_id })
+                v.col("pass_dec", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 24.0 }, style: dec_st }, |mut v| {
+                    v.decorative()
+                    v.spacer("s", .Fill, .Fill)
+                })
+                v.on_input(|move _e| .Pass)
+                let plain_id = v.scope_id().child("plain_in")
+                let plain_st = v.style(ui.Style { focus_for: plain_id })
+                v.col("plain_in", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 24.0 }, style: plain_st }, |mut v| {
+                    v.spacer("s", .Fill, .Fill)
+                })
+                v.on_input(|move _e| .Pass)
+            })
+        }
+        v.button("after", "After", Msg.EdgeClick)
+    })
+}
+
+priv fn scroller_app_on(mut s: ScrollerApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.Scroll { ev } => {
+            if s.scroller.apply(ev) is .Some(next) {
+                s.offset = next
+            }
+        }
+        Msg.EdgeClick => s.edge_clicks += 1u64
+        Msg.EdgeRightClick => s.edge_right_clicks += 1u64
+        Msg.FieldEdit { value } => s.field_text = move value
+        Msg.PaneWheel { dy, phase } => {
+            s.pane_wheel_count += 1u64
+            s.last_pane_dy = dy
+            s.last_pane_phase = phase
+        }
+        Msg.TryFocusTrack => cmds.focus(ui.key("top").child("root").child("sb").child("track"))
+        Msg.TryFocusDec => cmds.focus(ui.key("top").child("dec_row").child("pass_dec"))
+    }
+    cmds
+}
+
+@derive(Copy)
+priv struct WarmApp {
+    scroller: ui.kit.ScrollerState = ui.kit.ScrollerState {}
+    offset: f32 = 120.0
+    now_ns: u64 = 0u64
+}
+
+priv fn warm_draw(s: WarmApp, mut v: ui.View<ui.kit.ScrollerEvent>) {
+    v.stack("root", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+        v.scroll("pane", ui.Box.fill(), |mut v| {
+            v.spacer("body", .Fill, .Fixed { pt: 1000.0 })
+        })
+        ui.kit.scroller_with(mut v, "sb", s.scroller, ui.kit.ScrollerSpec {
+            offset: s.offset
+            viewport_height: 200.0
+            content_height: 1000.0
+        }, .Dark, s.now_ns, |ev| ev)
+    })
+}
+
+priv fn narrow_draw(st: ui.kit.ScrollerState, mut v: ui.View<ui.kit.ScrollerEvent>) {
+    v.stack("root", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+        ui.kit.scroller_with(mut v, "sb", st, ui.kit.ScrollerSpec {
+            viewport_height: 200.0
+            content_height: 1000.0
+            track_w: 1.0
+            edge_inset: 0.5
+            align_trailing: false
+        }, .Dark, 100u64, |ev| ev)
+    })
+}
+
+priv fn narrow_default_inset_draw(st: ui.kit.ScrollerState, mut v: ui.View<ui.kit.ScrollerEvent>) {
+    v.stack("root", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 200.0 } }, |mut v| {
+        ui.kit.scroller_with(mut v, "sb", st, ui.kit.ScrollerSpec {
+            viewport_height: 200.0
+            content_height: 1000.0
+            track_w: 1.0
+            align_trailing: false
+        }, .Dark, 100u64, |ev| ev)
+    })
+}
+
+priv fn near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_scroller_math_and_state_zero_alloc() -> bool {
+    let r1 = ui.kit.rubber_band(0.0, 100.0, 400.0)
+    let r2 = ui.kit.rubber_band(r1, 100.0, 400.0)
+    let st = ui.kit.ScrollerState.new()
+    st.on_wheel(.Began, .None, 100u64)
+    st.on_wheel(.Ended, .None, 200u64)
+    let op_hold = st.opacity(500_000_000u64, false)
+    let op_fade = st.opacity(925_000_200u64, false)
+    let op_done = st.opacity(1_200_000_000u64, false)
+    let spec = ui.kit.ScrollerSpec { offset: 200.0, viewport_height: 200.0, content_height: 1000.0 }
+    let geom = ui.kit.scroller_geometry(spec, 200.0)
+    let drag_off = ui.kit.scroller_drag_offset(geom, 100.0, 10.0)
+    let page_off = ui.kit.scroller_page_offset(geom, spec, 180.0)
+    r1 > 0.0 && r2 > r1 && r2 < 400.0
+        && op_hold == 1.0 && op_fade > 0.0 && op_fade < 1.0 && op_done == 0.0
+        && geom.scrollable && drag_off >= 0.0 && drag_off <= geom.max_scroll
+        && page_off > 200.0 && page_off <= geom.max_scroll
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_warm_scroller_frames(
+    mut w: ui.Scene<ui.kit.ScrollerEvent>,
+    mut app: WarmApp,
+    mut sh: ui.Window,
+    text: ui.OutlineText,
+) {
+    let base = 3_300_000_000u64
+    for i in 0u64..8u64 {
+        app.now_ns = base + i * 32_000_000u64
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, warm_draw)
+    }
+}
+
+test "scroller Copy types stay within 64 bytes and pure helpers allocate zero heap" {
+    assert std.mem.size_of<ui.kit.ScrollerState>() <= 64u64
+    assert std.mem.size_of<ui.kit.ScrollerSpec>() <= 64u64
+    assert std.mem.size_of<ui.kit.ScrollerGeometry>() <= 64u64
+    assert std.mem.size_of<ui.kit.ScrollerEvent>() <= 64u64
+    assert check_scroller_math_and_state_zero_alloc()
+}
+
+test "rubber_band enforces strict monotonicity, zero-crossing clamp, |offset|>=viewport recovery, symmetry, and non-finite safety" {
+    let vp: f32 = 400.0
+    let expected_100: f32 = (100.0 * 0.55 * 400.0) / (400.0 + 0.55 * 100.0)
+    let r100 = ui.kit.rubber_band(0.0, 100.0, vp)
+    assert near_f32(r100, expected_100, 0.0005)
+    assert r100 > 0.0 && r100 < 100.0
+
+    // Monotonic increase and diminishing returns as pull grows.
+    let r10 = ui.kit.rubber_band(0.0, 10.0, vp)
+    let r50 = ui.kit.rubber_band(0.0, 50.0, vp)
+    let r200 = ui.kit.rubber_band(0.0, 200.0, vp)
+    let r1000 = ui.kit.rubber_band(0.0, 1000.0, vp)
+    let r_huge = ui.kit.rubber_band(0.0, 1.0e20, vp)
+    let r_max = ui.kit.rubber_band(0.0, 3.0e38, vp)
+    assert 0.0 < r10 && r10 < r50 && r50 < r100 && r100 < r200 && r200 < r1000
+    assert r1000 < r_huge && r_huge < vp && r_max < vp
+    assert (r200 - r100) < r100
+
+    // Strict monotonicity near the viewport asymptote (no artificial MIN_DENOM plateau).
+    let near_a: f32 = 399.999
+    let near_b: f32 = 399.9995
+    let near_c: f32 = 399.9999
+    let pa = ui.kit.rubber_band(near_a, 10.0, vp)
+    let pb = ui.kit.rubber_band(near_b, 10.0, vp)
+    let pc = ui.kit.rubber_band(near_c, 10.0, vp)
+    assert pa >= near_a && pb >= near_b && pc >= near_c
+    assert pa < pb && pb < pc && pc < vp
+    assert ui.kit.rubber_band(near_a, -100_000_000.0, vp) < near_a
+    assert ui.kit.rubber_band(near_c, -100_000_000.0, vp) > ui.kit.rubber_band(near_b, -100_000_000.0, vp)
+
+    // Incremental composition matches one-shot pull; pulling back across 0 clamps cleanly at 0.0.
+    let step1 = ui.kit.rubber_band(0.0, 40.0, vp)
+    let step2 = ui.kit.rubber_band(step1, 60.0, vp)
+    assert near_f32(step2, r100, 0.001)
+    assert near_f32(ui.kit.rubber_band(step1, -40.0, vp), 0.0, 0.0005)
+    assert ui.kit.rubber_band(step1, -100.0, vp) == 0.0
+    assert ui.kit.rubber_band(0.0 - step1, 100.0, vp) == 0.0
+    assert ui.kit.rubber_band(step1, 0.0, vp) == step1
+
+    // |offset| >= viewport (e.g. viewport shrank mid-overscroll): pulling back moves 1:1 toward 0,
+    // crossing 0 clamps at 0.0, and pushing further or delta == 0 clamps strictly < viewport.
+    let max_lt = std.f32.from_bits(std.f32.to_bits(vp) - 1u32)
+    assert ui.kit.rubber_band(500.0, 0.0, vp) == max_lt
+    assert ui.kit.rubber_band(500.0, 20.0, vp) == max_lt
+    assert near_f32(ui.kit.rubber_band(500.0, -150.0, vp), 350.0, 0.001)
+    assert ui.kit.rubber_band(500.0, -50.0, vp) == max_lt
+    assert ui.kit.rubber_band(500.0, -600.0, vp) == 0.0
+    assert ui.kit.rubber_band(-500.0, 0.0, vp) == 0.0 - max_lt
+    assert near_f32(ui.kit.rubber_band(-500.0, 150.0, vp), -350.0, 0.001)
+    assert ui.kit.rubber_band(-500.0, 600.0, vp) == 0.0
+
+    // Exact top/bottom odd symmetry across negative and positive overscroll.
+    let neg100 = ui.kit.rubber_band(0.0, -100.0, vp)
+    assert neg100 == 0.0 - r100
+    let neg_step = ui.kit.rubber_band(0.0 - step1, -60.0, vp)
+    assert neg_step == 0.0 - step2
+    assert ui.kit.rubber_band(0.0, -3.0e38, vp) > 0.0 - vp
+
+    // Non-positive viewport and NaN/Inf inputs fail safely without crashing or returning NaN/Inf.
+    assert ui.kit.rubber_band(12.5, 20.0, 0.0) == 12.5
+    assert ui.kit.rubber_band(12.5, 20.0, -50.0) == 12.5
+    assert ui.kit.rubber_band(12.5, 20.0, std.f32.NAN) == 12.5
+    assert ui.kit.rubber_band(12.5, 20.0, std.f32.INFINITY) == 12.5
+    assert ui.kit.rubber_band(12.5, std.f32.NAN, vp) == 12.5
+    assert ui.kit.rubber_band(12.5, std.f32.INFINITY, vp) == 12.5
+    assert ui.kit.rubber_band(std.f32.NAN, 20.0, vp) == 0.0
+    assert ui.kit.rubber_band(std.f32.INFINITY, 20.0, vp) == 0.0
+    let z = ui.kit.rubber_band(-0.0, 0.0, vp)
+    assert z == 0.0 && z.to_bits() == 0u32
+}
+
+test "ScrollerState lifecycle prevents stuck visibility on missed Ended, spurious leave/drag_end, Cancel, and backwards clock" {
+    let st = ui.kit.ScrollerState.new()
+    assert st.opacity(0u64, false) == 0.0
+    assert !st.needs_tick(0u64, false)
+    assert st.next_wake_ns(0u64, false) is .None
+
+    // No spurious reveal when calling on_hover(false) or on_drag_end on an already hidden state.
+    st.on_hover(false, 500_000_000u64)
+    st.on_drag_end(600_000_000u64)
+    st.on_cancel(700_000_000u64)
+    assert !st.activated && st.opacity(700_000_000u64, false) == 0.0
+    assert st.next_wake_ns(700_000_000u64, false) is .None
+
+    // Scroll activity shows immediately, holds 800 ms, fades over 250 ms, then settles to None.
+    let t0 = 1_000_000_000u64
+    st.on_scroll(t0)
+    assert st.opacity(t0, false) == 1.0
+    assert !st.needs_tick(t0, false)
+    assert st.next_wake_ns(t0, false) == .Some(t0 + ui.kit.SCROLLER_IDLE_HOLD_NS)
+
+    // Backwards now_ns (< last_active_ns) never underflows and stays opaque in hold plateau.
+    assert st.opacity(t0 - 500_000_000u64, false) == 1.0
+    assert !st.needs_tick(t0 - 500_000_000u64, false)
+    assert st.next_wake_ns(t0 - 500_000_000u64, false) == .Some(t0 + ui.kit.SCROLLER_IDLE_HOLD_NS)
+
+    // At fade start (800 ms): normal motion fades; reduce_motion hides immediately with zero ticks.
+    let t_fade0 = t0 + ui.kit.SCROLLER_IDLE_HOLD_NS
+    assert st.opacity(t_fade0, false) == 1.0 && st.needs_tick(t_fade0, false)
+    assert st.opacity(t_fade0, true) == 0.0 && !st.needs_tick(t_fade0, true) && st.next_wake_ns(t_fade0, true) is .None
+
+    let t_mid = t_fade0 + ui.kit.SCROLLER_FADE_OUT_NS / 2u64
+    assert near_f32(st.opacity(t_mid, false), 0.5, 0.001) && st.needs_tick(t_mid, false)
+    let t_done = t_fade0 + ui.kit.SCROLLER_FADE_OUT_NS
+    assert st.opacity(t_done, false) == 0.0 && !st.needs_tick(t_done, false) && st.next_wake_ns(t_done, false) is .None
+
+    // Direct-touch wheel stays pinned while finger held, then momentum ticks refresh idle hold
+    // and fade cleanly EVEN IF momentum Ended never arrives (for example pointer exited pane).
+    st.on_wheel(.Began, .None, t_done)
+    assert st.opacity(t_done + 10_000_000_000u64, false) == 1.0
+    assert st.next_wake_ns(t_done + 10_000_000_000u64, false) is .None
+
+    let t_mom = t_done + 100_000_000u64
+    // phase == .None clears wheel_active even if direct Ended was missed, and momentum ticks refresh hold.
+    st.on_wheel(.None, .Began, t_mom)
+    st.on_wheel(.None, .Changed, t_mom + 16_000_000u64)
+    assert !st.wheel_active && st.opacity(t_mom + 16_000_000u64, false) == 1.0
+    // No momentum Ended arrives -> fades cleanly after 800 ms + 250 ms instead of sticking forever!
+    let t_mom_settled = t_mom + 16_000_000u64 + ui.kit.SCROLLER_IDLE_HOLD_NS + ui.kit.SCROLLER_FADE_OUT_NS
+    assert st.opacity(t_mom_settled, false) == 0.0
+    assert st.next_wake_ns(t_mom_settled, false) is .None
+
+    // Cancel clears BOTH dragging AND hovered together (e.g. window blur mid-drag).
+    let t_hov = t_mom_settled + 100_000_000u64
+    st.on_hover(true, t_hov)
+    st.on_drag_start(12.0, 1000.0, t_hov + 10_000_000u64)
+    assert st.hovered && st.dragging && st.is_expanded()
+    let t_can = t_hov + 20_000_000u64
+    let _ = st.apply(.Cancel { time_ns: t_can })
+    assert !st.dragging && !st.hovered && !st.is_expanded()
+    assert st.next_wake_ns(t_can, false) == .Some(t_can + ui.kit.SCROLLER_IDLE_HOLD_NS)
+    assert st.opacity(t_can + ui.kit.SCROLLER_IDLE_HOLD_NS + ui.kit.SCROLLER_FADE_OUT_NS, false) == 0.0
+
+    // on_cancel also clears wheel_active (e.g. window blur mid-trackpad hold) so bar fades cleanly.
+    let t_wh = t_can + 40_000_000u64
+    st.on_wheel(.Began, .None, t_wh)
+    assert st.wheel_active && st.opacity(t_wh + 5_000_000_000u64, false) == 1.0
+    let t_wh_can = t_wh + 5_000_000_000u64
+    st.on_cancel(t_wh_can)
+    assert !st.wheel_active && !st.dragging && !st.hovered
+    assert st.next_wake_ns(t_wh_can, false) == .Some(t_wh_can + ui.kit.SCROLLER_IDLE_HOLD_NS)
+    assert st.opacity(t_wh_can + ui.kit.SCROLLER_IDLE_HOLD_NS + ui.kit.SCROLLER_FADE_OUT_NS, false) == 0.0
+
+    // sync_scrollable(false) clears active state cleanly.
+    st.on_hover(true, t_wh_can + 50_000_000u64)
+    st.sync_scrollable(false, t_wh_can + 60_000_000u64)
+    assert !st.hovered && !st.dragging && !st.wheel_active && !st.activated
+    assert st.opacity(t_wh_can + 60_000_000u64, false) == 0.0
+}
+
+test "scroller geometry, grab_y clamp, track paging, and track_w < 2 safety" {
+    assert !ui.kit.scroller_geometry(ui.kit.ScrollerSpec { viewport_height: 200.0, content_height: 200.0 }, 200.0).scrollable
+    assert !ui.kit.scroller_geometry(ui.kit.ScrollerSpec { viewport_height: 0.0, content_height: 400.0 }, 200.0).scrollable
+    assert !ui.kit.scroller_geometry(ui.kit.ScrollerSpec { viewport_height: std.f32.NAN, content_height: 400.0 }, 200.0).scrollable
+
+    let spec0 = ui.kit.ScrollerSpec { offset: 0.0, viewport_height: 200.0, content_height: 1000.0 }
+    let g0 = ui.kit.scroller_geometry(spec0, 200.0)
+    assert g0.scrollable && g0.max_scroll == 800.0 && near_f32(g0.thumb_h, 38.8, 0.01) && near_f32(g0.thumb_y, 3.0, 0.01)
+
+    // scroller_drag_offset clamps out-of-range grab_y into [0, thumb_h].
+    let travel = g0.track_h - g0.thumb_h
+    assert near_f32(ui.kit.scroller_drag_offset(g0, 3.0 + 10.0 + travel * 0.5, 10.0), 400.0, 0.01)
+    assert ui.kit.scroller_drag_offset(g0, 3.0, -50.0) == 0.0
+    assert near_f32(ui.kit.scroller_drag_offset(g0, 3.0 + g0.thumb_h + travel, 999.0), 800.0, 0.01)
+
+    // Track paging clamps to [0, max_scroll].
+    assert near_f32(ui.kit.scroller_page_offset(g0, spec0, 150.0), 180.0, 0.01)
+    let g_mid = ui.kit.scroller_geometry(ui.kit.ScrollerSpec { offset: 400.0, ..spec0 }, 200.0)
+    assert near_f32(ui.kit.scroller_page_offset(g_mid, ui.kit.ScrollerSpec { offset: 400.0, ..spec0 }, 10.0), 220.0, 0.01)
+    assert near_f32(ui.kit.scroller_page_offset(g_mid, ui.kit.ScrollerSpec { offset: 400.0, ..spec0 }, 190.0), 580.0, 0.01)
+}
+
+test "hidden scroller unmounts track so right-edge buttons receive clicks/right-clicks; visible scroller preserves text-field focus, skips Tab, survives mid-drag shrink and live rows, and matches drawn vs hit geometry" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let app = ScrollerApp { now_ns: 1_000_000_000u64 }
+    let w = ui.Scene.open<Msg>(128u64, 240.0, 320.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+
+    let sb_root = ui.key("top").child("root").child("sb")
+    let track_id = sb_root.child("track")
+    let thumb_id = track_id.child("thumb")
+    let edge_btn_id = ui.key("top").child("root").child("pane").child("row0").child("edge_btn")
+    let search_id = ui.key("top").child("search")
+    let after_id = ui.key("top").child("after")
+
+    // 1. When alpha == 0 and inactive, scroller unmounts track completely -> right-edge button works unobstructed!
+    assert w.slab.shown.find(sb_root) is .None
+    assert w.slab.shown.find(track_id) is .None
+    let .Some(eb_ix) = w.slab.shown.find(edge_btn_id) else { assert false; return }
+    let eb_r = w.slab.shown.presented[eb_ix]
+    // Click inside the trailing 14 pt strip of the right-edge button (left click + right click).
+    let rx = eb_r.right() - 4.0
+    let ry = eb_r.y + eb_r.h * 0.5
+    w.input_with(mut app, .Down { x: rx, y: ry }, scroller_app_draw, scroller_app_on)
+    w.input_with(mut app, .Up { x: rx, y: ry }, scroller_app_draw, scroller_app_on)
+    assert app.edge_clicks == 1u64
+    let rdown = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 1u8)
+        a: (rx * 16.0).to_i32()
+        b: (ry * 16.0).to_i32()
+        t_ns: 1_005_000_000u64
+    }
+    let _ = ui.engine.dispatch_host_event_with(rdown, mut w, mut app, scroller_app_draw, scroller_app_on)
+    let rup = ui.engine.HostEvent {
+        kind: ui.engine.EV_UP
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 0u8)
+        a: (rx * 16.0).to_i32()
+        b: (ry * 16.0).to_i32()
+        t_ns: 1_006_000_000u64
+    }
+    let _ = ui.engine.dispatch_host_event_with(rup, mut w, mut app, scroller_app_draw, scroller_app_on)
+    assert app.edge_right_clicks == 1u64
+
+    // 2. Reveal scrollbar via scroll activity -> mounts decorative track; Tab skips scrollbar,
+    // and dragging or paging NEVER steals keyboard focus from the focused text field!
+    app.scroller.on_scroll(1_010_000_000u64)
+    app.now_ns = 1_010_000_000u64
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert w.slab.shown.find(track_id) is .Some(_)
+    assert w.a11y.node(sb_root) is .None && w.a11y.node(track_id) is .None && w.a11y.node(thumb_id) is .None
+    assert ui.lint_layout(w, ui.LayoutLintConfig.strict()).len() == 0u64
+
+    // Focus search field, then Tab across all controls -> scrollbar track is NEVER visited!
+    w.input_with(mut app, .Focus { id: search_id }, scroller_app_draw, scroller_app_on)
+    assert w.focused() == search_id
+    for _ in 0u64..6u64 {
+        w.input_with(mut app, .Key { key: .Tab }, scroller_app_draw, scroller_app_on)
+        assert w.focused() != track_id && w.focused() != sb_root
+    }
+
+    // Re-focus search field, hover + drag thumb + track click -> focus MUST stay on search_id!
+    w.input_with(mut app, .Focus { id: search_id }, scroller_app_draw, scroller_app_on)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    let .Some(tr_ix) = w.slab.shown.find(track_id) else { assert false; return }
+    let tr_r = w.slab.shown.presented[tr_ix]
+    let tx = tr_r.x + tr_r.w * 0.5
+    w.input_with(mut app, .Tick { now_ns: 1_020_000_000u64 }, scroller_app_draw, scroller_app_on)
+    app.now_ns = 1_020_000_000u64
+    w.input_with(mut app, .Move { x: tx, y: tr_r.y + 13.0 }, scroller_app_draw, scroller_app_on)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert app.scroller.hovered
+    let .Some(th_hov_ix) = w.slab.shown.find(thumb_id) else { assert false; return }
+    assert near_f32(w.slab.shown.presented[th_hov_ix].w, ui.kit.SCROLLER_THUMB_ACTIVE_W, 0.01)
+
+    // Grab thumb and drag 1:1 while live rows double content_h (1000 -> 2000) mid-drag!
+    let travel = 194.0 - 38.8
+    w.input_with(mut app, .Down { x: tx, y: tr_r.y + 13.0 }, scroller_app_draw, scroller_app_on)
+    assert app.scroller.dragging && w.focused() == search_id
+    app.content_h = 2000.0
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    w.input_with(mut app, .Move { x: 40.0, y: tr_r.y + 13.0 + travel * 0.5 }, scroller_app_draw, scroller_app_on)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    // Snapshot drag_content_height (1000) keeps offset at 400.0 instead of jumping to 900.0!
+    assert near_f32(app.offset, 400.0, 0.5) && w.focused() == search_id
+
+    // Mid-drag content shrink (content_h <= viewport_h): track stays mounted without thumb so
+    // Up/Cancel clears dragging cleanly instead of leaving state stuck.
+    app.content_h = 150.0
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert w.slab.shown.find(track_id) is .Some(_) && w.slab.shown.find(thumb_id) is .None
+    w.input_with(mut app, .Cancel, scroller_app_draw, scroller_app_on)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert !app.scroller.dragging && !app.scroller.hovered
+    assert w.slab.shown.find(track_id) is .None && w.focused() == search_id
+
+    // Restore scrollable content; test track page click also keeps focus on search_id.
+    app.content_h = 1000.0
+    app.offset = 0.0
+    app.scroller.on_scroll(1_050_000_000u64)
+    app.now_ns = 1_050_000_000u64
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    w.input_with(mut app, .Down { x: tx, y: tr_r.y + 160.0 }, scroller_app_draw, scroller_app_on)
+    w.input_with(mut app, .Up { x: tx, y: tr_r.y + 160.0 }, scroller_app_draw, scroller_app_on)
+    assert near_f32(app.offset, 180.0, 0.5) && w.focused() == search_id
+
+    // Programmatic Focus targeting the decorative track is refused.
+    w.input_with(mut app, .Focus { id: track_id }, scroller_app_draw, scroller_app_on)
+    assert w.focused() == search_id && after_id != search_id
+
+    // 3. Drawn-vs-clickable geometry parity when stack_h (260) != viewport_height (200).
+    let tall_app = ScrollerApp { stack_h: 260.0, viewport_h: 200.0, content_h: 1000.0, offset: 0.0, now_ns: 1_000_000_000u64 }
+    tall_app.scroller.on_scroll(1_000_000_000u64)
+    let wt = ui.Scene.open<Msg>(128u64, 240.0, 360.0)
+    wt.prefer(.Instant)
+    let _ = wt.step_with(tall_app, mut sh, text, scroller_app_draw)
+    let .Some(ttr_ix) = wt.slab.shown.find(track_id) else { assert false; return }
+    let .Some(tth_ix) = wt.slab.shown.find(thumb_id) else { assert false; return }
+    let ttr = wt.slab.shown.presented[ttr_ix]
+    let tth = wt.slab.shown.presented[tth_ix]
+    assert near_f32(ttr.h, 200.0, 0.01) && near_f32(tth.h, 38.8, 0.01)
+    // Clicking just below the drawn thumb (y = tth.bottom() + 4.0) MUST page down, not start a drag!
+    wt.input_with(mut tall_app, .Down { x: ttr.x + ttr.w * 0.5, y: tth.bottom() + 4.0 }, scroller_app_draw, scroller_app_on)
+    assert !tall_app.scroller.dragging && near_f32(tall_app.offset, 180.0, 0.5)
+
+    // 4. Stacked on_input pane underneath visible scrollbar gutter receives wheel events via .Pass bubbling!
+    let pane_app = ScrollerApp { use_pane_on_input: true, now_ns: 1_000_000_000u64 }
+    pane_app.scroller.on_scroll(1_000_000_000u64)
+    let wp = ui.Scene.open<Msg>(128u64, 240.0, 320.0)
+    wp.prefer(.Instant)
+    let _ = wp.step_with(pane_app, mut sh, text, scroller_app_draw)
+    let .Some(ptr_ix) = wp.slab.shown.find(track_id) else { assert false; return }
+    let ptr_r = wp.slab.shown.presented[ptr_ix]
+    wp.input_with(mut pane_app, .Wheel {
+        x: ptr_r.x + ptr_r.w * 0.5
+        y: ptr_r.y + 50.0
+        dy: 36.0
+        phase: ui.ScrollPhase.Changed
+        precise: true
+    }, scroller_app_draw, scroller_app_on)
+    assert pane_app.pane_wheel_count == 1u64 && near_f32(pane_app.last_pane_dy, 36.0, 0.01)
+    assert pane_app.last_pane_phase == ui.ScrollPhase.Changed
+
+    // 5. Light theme contrast (>= 0.48 alpha) + track_w < 2 clamp + lint_layout clean.
+    let light_app = ScrollerApp { theme: .Light, offset: 250.0, now_ns: 1_000_000_000u64 }
+    light_app.scroller.on_scroll(1_000_000_000u64)
+    let w_light = ui.Scene.open<Msg>(128u64, 240.0, 320.0)
+    w_light.prefer(.Instant)
+    let sh_light = ui.Window.headless(.Light)
+    let _ = w_light.step_with(light_app, mut sh_light, text, scroller_app_draw)
+    let .Some(lth_ix) = w_light.slab.shown.find(thumb_id) else { assert false; return }
+    let .Some(lbg) = w_light.slab.shown.style[lth_ix].bg else { assert false; return }
+    assert lbg.a >= 0.48
+    assert ui.lint_layout(w_light, ui.LayoutLintConfig.strict()).len() == 0u64
+
+    // Narrow track_w < 2 never overflows track width (edge_inset + thumb_w <= track_w).
+    let w_narrow = ui.Scene.open<ui.kit.ScrollerEvent>(64u64, 100.0, 200.0)
+    w_narrow.prefer(.Instant)
+    let n_st = ui.kit.ScrollerState.new()
+    n_st.on_scroll(100u64)
+    let _ = w_narrow.step_with(n_st, mut sh, text, narrow_draw)
+    let .Some(nt_ix) = w_narrow.slab.shown.find(ui.key("root").child("sb").child("thumb")) else { assert false; return }
+    assert w_narrow.slab.shown.presented[nt_ix].w <= 0.501
+
+    // 6. Warm frame zero-allocation verification during active fade.
+    let w_warm = ui.Scene.open<ui.kit.ScrollerEvent>(64u64, 240.0, 200.0)
+    w_warm.prefer(.Instant)
+    let warm = WarmApp { now_ns: 2_500_000_000u64 }
+    warm.scroller.on_scroll(2_500_000_000u64)
+    let _ = w_warm.step_with(warm, mut sh, text, warm_draw)
+    run_warm_scroller_frames(mut w_warm, mut warm, mut sh, text)
+}
+
+test "decorative on_input .Pass clicks, Effect.Focus, hover-shrink unmount, out-of-bounds Move, focus-ring exclusion, and narrow default inset" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let app = ScrollerApp { show_pass_dec: true, now_ns: 1_000_000_000u64 }
+    app.scroller.on_scroll(1_000_000_000u64)
+    let w = ui.Scene.open<Msg>(128u64, 240.0, 360.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+
+    let search_id = ui.key("top").child("search")
+    let track_id = ui.key("top").child("root").child("sb").child("track")
+    let dec_id = ui.key("top").child("dec_row").child("pass_dec")
+    let plain_id = ui.key("top").child("dec_row").child("plain_in")
+    let edge_btn_id = ui.key("top").child("root").child("pane").child("row0").child("edge_btn")
+
+    // 1. Focus search field -> clicking a decorative on_input returning .Pass MUST NOT steal focus!
+    w.input_with(mut app, .Focus { id: search_id }, scroller_app_draw, scroller_app_on)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert w.focused() == search_id
+
+    let .Some(dec_ix) = w.slab.shown.find(dec_id) else { assert false; return }
+    let dec_r = w.slab.shown.presented[dec_ix]
+    w.input_with(mut app, .Down { x: dec_r.x + dec_r.w * 0.5, y: dec_r.y + dec_r.h * 0.5 }, scroller_app_draw, scroller_app_on)
+    w.input_with(mut app, .Up { x: dec_r.x + dec_r.w * 0.5, y: dec_r.y + dec_r.h * 0.5 }, scroller_app_draw, scroller_app_on)
+    assert w.focused() == search_id
+
+    // Also right-clicking the visible scrollbar track below row0 (returns .Pass -> input_begin_meta)
+    // MUST preserve keyboard focus on search_id.
+    let .Some(tr_ix) = w.slab.shown.find(track_id) else { assert false; return }
+    let tr_r = w.slab.shown.presented[tr_ix]
+    let rdown = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 1u8)
+        a: ((tr_r.x + tr_r.w * 0.5) * 16.0).to_i32()
+        b: ((tr_r.y + 80.0) * 16.0).to_i32()
+        t_ns: 1_010_000_000u64
+    }
+    let _ = ui.engine.dispatch_host_event_with(rdown, mut w, mut app, scroller_app_draw, scroller_app_on)
+    let rup = ui.engine.HostEvent {
+        kind: ui.engine.EV_UP
+        mods: ui.engine.pack_down_mods(ui.Mods {}, ui.Button.Right, false, 0u8)
+        a: ((tr_r.x + tr_r.w * 0.5) * 16.0).to_i32()
+        b: ((tr_r.y + 80.0) * 16.0).to_i32()
+        t_ns: 1_011_000_000u64
+    }
+    let _ = ui.engine.dispatch_host_event_with(rup, mut w, mut app, scroller_app_draw, scroller_app_on)
+    assert w.focused() == search_id
+
+    // 2. Effect.Focus targeting decorative on_input nodes keeps prior focus, preserves
+    // pending_focus, and never paints a ring.
+    if w.control(search_id) is .Some(sp) {
+        w.pending_focus = .Some(sp.target)
+    }
+    ui.dispatch_with(mut w, mut app, .TryFocusTrack, scroller_app_draw, scroller_app_on)
+    assert w.focused() == search_id && w.pending_focus is .Some(_)
+    ui.dispatch_with(mut w, mut app, .TryFocusDec, scroller_app_draw, scroller_app_on)
+    assert w.focused() == search_id && w.pending_focus is .Some(_)
+    w.pending_focus = .None
+    assert !ui.engine.ring_visible(w.slab.v.decl, w.slab.shown, track_id)
+    assert !ui.engine.ring_visible(w.slab.v.decl, w.slab.shown, dec_id)
+    assert ui.engine.ring_visible(w.slab.v.decl, w.slab.shown, plain_id)
+
+    // 3. Direct drag without prior hover + Move outside track bounds MUST NOT set hovered = true.
+    assert !app.scroller.hovered && !app.scroller.dragging
+    w.input_with(mut app, .Down { x: tr_r.x + tr_r.w * 0.5, y: tr_r.y + 13.0 }, scroller_app_draw, scroller_app_on)
+    assert app.scroller.dragging && !app.scroller.hovered
+    w.input_with(mut app, .Move { x: tr_r.x - 40.0, y: tr_r.y + 30.0 }, scroller_app_draw, scroller_app_on)
+    assert app.scroller.dragging && !app.scroller.hovered
+    w.input_with(mut app, .Up { x: tr_r.x - 40.0, y: tr_r.y + 30.0 }, scroller_app_draw, scroller_app_on)
+    assert !app.scroller.dragging && !app.scroller.hovered
+
+    // 4. Shrink list while hovered == true (not dragging) -> track unmounts immediately so
+    // right-edge row button receives clicks without requiring sync_scrollable first!
+    w.input_with(mut app, .Move { x: tr_r.x + tr_r.w * 0.5, y: tr_r.y + 13.0 }, scroller_app_draw, scroller_app_on)
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert app.scroller.hovered && !app.scroller.dragging
+    app.content_h = 150.0
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, scroller_app_draw)
+    assert w.slab.shown.find(track_id) is .None
+    let .Some(eb_ix) = w.slab.shown.find(edge_btn_id) else { assert false; return }
+    let eb_r = w.slab.shown.presented[eb_ix]
+    let rx = eb_r.right() - 4.0
+    let ry = eb_r.y + eb_r.h * 0.5
+    w.input_with(mut app, .Down { x: rx, y: ry }, scroller_app_draw, scroller_app_on)
+    w.input_with(mut app, .Up { x: rx, y: ry }, scroller_app_draw, scroller_app_on)
+    assert app.edge_clicks == 1u64
+
+    // 5. track_w: 1.0 with default edge_inset: 2.0 clamps inset to track_w * 0.5 (0.5 pt) and keeps
+    // thumb cleanly inside the 1.0 pt track without overflowing or failing layout lint.
+    let w_ndef = ui.Scene.open<ui.kit.ScrollerEvent>(64u64, 100.0, 200.0)
+    w_ndef.prefer(.Instant)
+    let nd_st = ui.kit.ScrollerState.new()
+    nd_st.on_scroll(100u64)
+    let _ = w_ndef.step_with(nd_st, mut sh, text, narrow_default_inset_draw)
+    let .Some(ndtr_ix) = w_ndef.slab.shown.find(ui.key("root").child("sb")) else { assert false; return }
+    let .Some(ndt_ix) = w_ndef.slab.shown.find(ui.key("root").child("sb").child("thumb")) else { assert false; return }
+    let ndtr = w_ndef.slab.shown.presented[ndtr_ix]
+    let ndt = w_ndef.slab.shown.presented[ndt_ix]
+    assert near_f32(ndt.w, 0.5, 0.01) && ndt.x >= ndtr.x && ndt.right() <= ndtr.right()
+    assert ui.lint_layout(w_ndef, ui.LayoutLintConfig.strict()).len() == 0u64
+}

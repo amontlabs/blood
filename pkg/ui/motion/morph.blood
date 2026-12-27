@@ -2,8 +2,12 @@
 /// resume_morph. Until then the old window can keep accepting input.
 namespace ui.engine
 
+priv const COLD_DUP_BIT: u32 = 0x8000_0000u32
+priv const COLD_IDX_MASK: u32 = 0x7fff_ffffu32
+
 pub struct Morph {
     pending: bool = false
+    priv cold_adopt: bool = false
     priv samples: Vec<ui.handoff.MorphSnapshot>
     priv rows: Vec<u32>
 }
@@ -16,12 +20,106 @@ pub fn Morph.new(cap: u64) -> Morph {
 priv fn Morph.begin_resume(mut m: Morph) {
     m.samples.clear()
     m.rows.clear()
+    m.cold_adopt = false
     m.pending = true
+}
+
+/// Clears pending morph state and releases matched rows/samples after frame 1 commits.
+@budget(max_heap_allocs: 0)
+fn Morph.finish(mut m: Morph) {
+    m.pending = false
+    m.cold_adopt = false
+    m.samples.clear()
+    m.rows.clear()
 }
 
 @budget(max_heap_allocs: 0)
 priv fn Morph.push_sample(mut m: Morph, sample: ui.handoff.MorphSnapshot) {
     m.samples.push(sample)
+}
+
+/// O(1) finiteness check over every scalar in a `MorphSnapshot` (signed zeros stay legal).
+@budget(max_heap_allocs: 0)
+priv fn morph_sample_finite(sample: ui.handoff.MorphSnapshot) -> bool {
+    let at: u64 = 0u64
+    while at < 4u64 {
+        if !std.f32.is_finite(sample.bounds[at]) { return false }
+        if !std.f32.is_finite(sample.bounds_velocity[at]) { return false }
+        if !std.f32.is_finite(sample.style.fill_rgba[at]) { return false }
+        if !std.f32.is_finite(sample.style_velocity.fill_rgba[at]) { return false }
+        at += 1u64
+    }
+    std.f32.is_finite(sample.style.radius)
+        && std.f32.is_finite(sample.style.border_w)
+        && std.f32.is_finite(sample.style.alpha)
+        && std.f32.is_finite(sample.style_velocity.radius)
+        && std.f32.is_finite(sample.style_velocity.border_w)
+        && std.f32.is_finite(sample.style_velocity.alpha)
+}
+
+/// Seeds a freshly opened scene (`frames == 0` and no mounted members yet) from a detached
+/// window's snapshots, keeping only unique-id, finite, non-zero-gen entries with `key.id != 0`
+/// bounded by `cap` without allocating. Uses `t.now` for O(N) deduplication whenever the
+/// table covers `samples.len()` at <= 50% load.
+@budget(max_heap_allocs: 0)
+priv fn Tracks.resume_cold_morph(mut t: Tracks, samples: [ui.handoff.MorphSnapshot]) {
+    let n = samples.len()
+    let cap = t.morph.samples.cap()
+    if n == 0u64 || cap == 0u64 {
+        t.morph.finish()
+        return
+    }
+    t.morph.cold_adopt = true
+    let slots_len = t.now.slots.len()
+    let max_entries = slots_len / 2u64
+    if n <= max_entries && n < COLD_DUP_BIT.to_u64() && slots_len > 0u64 {
+        let mask = t.now.mask
+        for k in 0..slots_len { t.now.slots[k] = NO_SLOT }
+        for i in 0..n {
+            let id = samples[i].key.id
+            if id == 0u64 { continue }
+            let k = loop (k: u64 = id & mask) {
+                let at = t.now.slots[k]
+                if at == NO_SLOT { break k }
+                let prev = (at & COLD_IDX_MASK).to_u64()
+                if samples[prev].key.id == id { break k }
+                continue((k + 1u64) & mask)
+            }
+            let at = t.now.slots[k]
+            if at == NO_SLOT { t.now.slots[k] = i.to_u32() }
+            else { t.now.slots[k] = at | COLD_DUP_BIT }
+        }
+        for i in 0..n {
+            if t.morph.samples.len() >= cap { break }
+            let sample = samples[i]
+            let id = sample.key.id
+            if id == 0u64 || sample.key.owner_gen == 0u64 || !morph_sample_finite(sample) { continue }
+            let at = loop (k: u64 = id & mask) {
+                let cur = t.now.slots[k]
+                if cur == NO_SLOT { break NO_SLOT }
+                let prev = (cur & COLD_IDX_MASK).to_u64()
+                if samples[prev].key.id == id { break cur }
+                continue((k + 1u64) & mask)
+            }
+            if at != NO_SLOT && (at & COLD_DUP_BIT) == 0u32 && at.to_u64() == i {
+                t.morph.samples.push(sample)
+            }
+        }
+    } else {
+        for i in 0..n {
+            if t.morph.samples.len() >= cap { break }
+            let sample = samples[i]
+            let id = sample.key.id
+            if id == 0u64 || sample.key.owner_gen == 0u64 || !morph_sample_finite(sample) { continue }
+            let dup = for j in 0..n {
+                if j != i && samples[j].key.id == id { break true }
+            } else { false }
+            if !dup { t.morph.samples.push(sample) }
+        }
+    }
+    if t.morph.samples.is_empty() {
+        t.morph.finish()
+    }
 }
 
 /// Match again against the incoming declaration. An id retired during the
@@ -30,9 +128,15 @@ priv fn Morph.push_sample(mut m: Morph, sample: ui.handoff.MorphSnapshot) {
 fn Morph.match_rows(mut m: Morph, d: Decl) {
     m.rows.clear()
     for i in 0..d.owner_gen.len() {
+        if d.owner_gen[i] == 0 {
+            m.rows.push(NO_SLOT)
+            continue
+        }
         let found = for j in 0..m.samples.len() {
             let key = m.samples[j].key
-            if key.id == d.id[i].bits && key.owner_gen == d.owner_gen[i] { break j.to_u32() }
+            if key.id == d.id[i].bits && (m.cold_adopt || key.owner_gen == d.owner_gen[i]) {
+                break j.to_u32()
+            }
         } else { NO_SLOT }
         m.rows.push(found)
     }
@@ -133,9 +237,7 @@ pub fn Tracks.clear(mut t: Tracks) {
     t.sizing = false
     t.styling = false
     t.stretching = false
-    t.morph.pending = false
-    t.morph.samples.clear()
-    t.morph.rows.clear()
+    t.morph.finish()
 }
 
 namespace ui
@@ -150,19 +252,27 @@ pub fn Scene.reset_motion<Msg>(mut w: Scene<Msg>) {
 
 /// Commit the code generation, synchronously invalidating even a released
 /// pick in the still-displayed image. No old message, timer or scratch reply
-/// survives dlclose; owners, the confirmed geometry and editing seats do.
+/// survives dlclose; on a resident scene, owners, the confirmed geometry and
+/// editing seats survive and samples match `(w.routing.window, owner.key, owner.gen)`.
+/// On a freshly opened unstepped scene (`frames == 0` and no mounted members yet),
+/// unique finite non-zero-gen samples with `key.id != 0` seed frame 1 by stable `key.id`
+/// (ignoring `key.window` and `owner_gen`), while scroll offsets and focus are not carried.
 @budget(max_heap_allocs: 0)
 pub fn Scene.resume_morph<Msg>(mut w: Scene<Msg>, samples: [ui.handoff.MorphSnapshot]) {
     w.motion.sweep(std.u64.MAX)
     w.motion.morph.begin_resume()
     w.image_boundary = w.routing.revision
-    for member in w.members.live {
-        let owner = member.owner
-        if member.parent is .None { let _ = w.authority.revoke(owner) }
-        if owner.key == w.eph.focus.bits { w.eph.focus_owner = .Some(owner) }
-        let key = ui.handoff.StyleKey { window: w.routing.window, id: owner.key, owner_gen: owner.gen }
-        if ui.handoff.resume(samples, key) is .Some(sample) {
-            w.motion.morph.push_sample(sample)
+    if w.frames == 0 && w.members.live.is_empty() {
+        w.motion.resume_cold_morph(samples)
+    } else {
+        for member in w.members.live {
+            let owner = member.owner
+            if member.parent is .None { let _ = w.authority.revoke(owner) }
+            if owner.key == w.eph.focus.bits { w.eph.focus_owner = .Some(owner) }
+            let key = ui.handoff.StyleKey { window: w.routing.window, id: owner.key, owner_gen: owner.gen }
+            if ui.handoff.resume(samples, key) is .Some(sample) {
+                w.motion.morph.push_sample(sample)
+            }
         }
     }
     for owner in w.members.shortcuts { let _ = w.authority.revoke(owner) }

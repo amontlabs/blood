@@ -522,7 +522,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     for s in decl.shares { shown.tags.push(s) }
     ui.engine.hand_off(decl, motion, t_ns, mut shown)
     ui.engine.keep_ghosts(decl, prev, mut motion, animate, t_ns, mut shown)
-    motion.morph.pending = false
+    motion.morph.finish()
     paint_live(decl, t_ns, mut shown)
     collect_surfaces(decl, mut shown)
     resolve_tris(decl, mut shown)

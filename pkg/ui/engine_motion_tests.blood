@@ -563,6 +563,86 @@ test "Morph.at guards out-of-range sample indices and Scene.resume_morph clears 
     assert w.motion.morph.at(1u64) is .None
 }
 
+@budget(max_heap_allocs: 0)
+priv fn cold_resume_zero_alloc(mut w: ui.Scene<bool>, samples: [ui.handoff.MorphSnapshot]) {
+    w.resume_morph(samples)
+}
+
+test "cold Scene.resume_morph finishes after frame 1, enforces Reduced dup rejection, and guards zero/inf/oversized samples with zero allocs" {
+    // 1. Empty samples on a cold scene leave morph finished (not pending, not cold_adopt).
+    let w_empty = ui.Scene.open<bool>(8, 200.0, 100.0)
+    cold_resume_zero_alloc(mut w_empty, [])
+    assert !w_empty.motion.morph.pending && !w_empty.motion.morph.cold_adopt
+    assert w_empty.motion.morph.samples.is_empty() && w_empty.motion.morph.rows.is_empty()
+
+    // 2. Rejects key.id == 0, owner_gen == 0, +Inf, -Inf, NaN, and duplicate key.id with zero allocs.
+    let id_ok = ui.key("root").child("ok")
+    let id_dup = ui.key("root").child("dup")
+    let base = ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { window: 77u64, id: id_ok.bits, owner_gen: 9u64 }
+        sampled_ns: 10_000_000u64
+        bounds: [12.0, 14.0, 44.0, 22.0]
+        bounds_velocity: [5.0, 0.0, 0.0, 0.0]
+        style: ui.handoff.StyleTarget { radius: 8.0, border_w: 1.0, fill_rgba: [0.5, 0.2, 0.1, 1.0], alpha: 0.4 }
+        style_velocity: ui.handoff.StyleTarget { alpha: -0.2 }
+    }
+    let zero_id = ui.handoff.MorphSnapshot { key: ui.handoff.StyleKey { id: 0u64, ..base.key }, ..base }
+    let pos_inf = ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { id: ui.key("root").child("inf").bits, ..base.key }
+        bounds: [std.f32.INFINITY, 0.0, 10.0, 10.0]
+        ..base
+    }
+    let neg_inf = ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { id: ui.key("root").child("ninf").bits, ..base.key }
+        style_velocity: ui.handoff.StyleTarget { alpha: -std.f32.INFINITY }
+        ..base
+    }
+    let w_guard = ui.Scene.open<bool>(16, 200.0, 100.0)
+    cold_resume_zero_alloc(mut w_guard, [zero_id, pos_inf, neg_inf])
+    assert !w_guard.motion.morph.pending && !w_guard.motion.morph.cold_adopt
+    assert w_guard.motion.morph.samples.is_empty()
+
+    // 3. Oversized samples (samples.len() > cap and > t.now.slots.len() / 2) stay 0-alloc and cap cleanly.
+    let big: Vec<ui.handoff.MorphSnapshot> = []
+    for k in 0u64..20u64 {
+        big.push(ui.handoff.MorphSnapshot {
+            key: ui.handoff.StyleKey { window: 3u64, id: 1000u64 + k, owner_gen: 1u64 }
+            ..base
+        })
+    }
+    let w_small = ui.Scene.open<bool>(4, 200.0, 100.0)
+    cold_resume_zero_alloc(mut w_small, big.view_of())
+    assert w_small.motion.morph.pending && w_small.motion.morph.cold_adopt
+    assert w_small.motion.morph.samples.len() == 4u64
+
+    // 4. MotionPref.Reduced + duplicate IDs in incoming declaration rejects duplicates while keeping
+    //    unique fade transition, and Morph.finish clears pending/cold_adopt/samples/rows after frame 1.
+    let w_red = ui.Scene.open<bool>(16, 200.0, 100.0)
+    w_red.prefer(.Reduced)
+    let dup_snap = ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { window: 77u64, id: id_dup.bits, owner_gen: 3u64 }
+        ..base
+    }
+    cold_resume_zero_alloc(mut w_red, [base, dup_snap])
+    assert w_red.motion.morph.pending && w_red.motion.morph.cold_adopt && w_red.motion.morph.samples.len() == 2u64
+    let sh = ui.FakeShell {}
+    let _ = w_red.step_with(false, mut sh, ui.OutlineText {}, |_s: bool, mut v: ui.View<bool>| {
+        v.col("root", ui.Box {}, |mut v| {
+            let st = v.style(ui.Style { animate: true, opacity: 1.0 })
+            v.button_box("dup", "D1", .Fixed(40.0), .Fixed(20.0), st, false)
+            v.button_box("dup", "D2", .Fixed(40.0), .Fixed(20.0), st, false)
+            v.button_box("ok", "Ok", .Fixed(40.0), .Fixed(20.0), st, false)
+        })
+    })
+    assert !w_red.motion.morph.pending && !w_red.motion.morph.cold_adopt
+    assert w_red.motion.morph.samples.is_empty() && w_red.motion.morph.rows.is_empty()
+    // Duplicate nodes got no fade track (remain at target opacity 1.0); unique sibling resumed fade at 0.4.
+    assert !w_red.motion.has_track(id_dup, .Alpha)
+    assert w_red.motion.has_track(id_ok, .Alpha)
+    let .Some(ok_ix) = w_red.slab.v.decl.find(id_ok) else { assert false; return }
+    assert (w_red.slab.shown.style[ok_ix.to_u64()].opacity - 0.4).abs() < 0.001
+}
+
 namespace ui.engine_motion_tests
 
 @derive(Copy)

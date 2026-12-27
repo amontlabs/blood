@@ -35,6 +35,22 @@ pub struct WindowSlot<WinId, Msg> {
     priv applied_origin: Option<ui.app.Point> = .None
 }
 
+/// Detached live window state returned by `Runner.detach_all` and staged on a replacement
+/// `Runner` via `Runner.stage_adopt` so the OS window survives across code generations without
+/// closing or reopening. When `dismissed` is `true`:
+/// - with `handle == 0`, the entry records a `ClosePolicy.Close` window the user already closed;
+/// - with `handle != 0`, the entry records a `ClosePolicy.Hide` window the user already hid.
+pub struct DetachedWindow<WinId> {
+    pub id: WinId
+    pub handle: u64
+    pub visible: bool
+    pub width: f32
+    pub height: f32
+    pub focused: bool
+    pub dismissed: bool = false
+    pub morph: Vec<ui.handoff.MorphSnapshot>
+}
+
 priv struct LiveFd {
     fd: i32
     host_seq: u64 = 0u64
@@ -194,7 +210,11 @@ priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt
     lw.applied_origin = if lw.sh.set_panel_origin(pt.x, pt.y) { .Some(pt) } else { .None }
 }
 
-priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
+priv fn apply_initial_props<WinId, Msg>(
+    mut lw: ui.app.WindowSlot<WinId, Msg>,
+    fonts: ui.app.FontSet,
+    apply_standard_origin: bool = true,
+) needs { ui.WindowHost } {
     lw.session.set_motion(lw.spec.motion)
     lw.session.set_first_click(lw.spec.first_click)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
@@ -204,7 +224,7 @@ priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, f
     if kind_level(lw.spec.kind) is .Some(lvl) {
         let _ = lw.sh.set_window_level(lvl)
     }
-    if kind_origin(lw.spec.kind) is .Some(pt) {
+    if (apply_standard_origin || !(lw.spec.kind is .Standard)) && kind_origin(lw.spec.kind) is .Some(pt) {
         apply_panel_origin(mut lw, pt)
     }
     let i: u64 = 0u64
@@ -409,6 +429,7 @@ pub struct Runner<WinId, Msg> {
     priv live_pool: ui.LiveRelayoutPool = ui.LiveRelayoutPool.empty()
     priv live_handles: Vec<u64> = []
     priv live_parked: Vec<u64> = []
+    priv pending_adopts: Vec<ui.app.DetachedWindow<WinId>> = []
 }
 
 priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app.Runner<WinId, Msg> {
@@ -531,6 +552,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     clear_carried_on_quit(mut r)
     r.route_ev_kind = 0u32
     r.closed_by_user.clear()
+    r.clear_staged_adopts()
     r.shell_cmd_buf = ui.Cmds.new<Msg>()
     r.shell_input = ui.engine.InputDriver.idle()
     r.shell_dirty = false
@@ -547,6 +569,186 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     r.live_parked.clear()
     r.phase = .Idle
     r.quit_flag = true
+}
+
+priv fn close_detached_handle(handle: u64) -> bool needs { ui.WindowHost } {
+    handle == 0u64 || ui.WindowHost.close(handle) == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn handle_is_live<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if r.live[i].sh.host_handle() == handle { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Stages a detached window for adoption when `win.id` is next declared in
+/// `Runner.reconcile_windows`. Staging the same `id` twice closes any replaced non-zero host
+/// handle (when different) and keeps the latest entry. Entries with `handle == 0 && dismissed`
+/// preserve a user-closed `ClosePolicy.Close` window so it is not reopened while still declared;
+/// entries with `handle != 0 && dismissed` keep a user-hidden `ClosePolicy.Hide` window hidden.
+/// Adoption keeps the existing OS window's open-time `WindowKind`/toolbar style and `Standard`
+/// position; cold morph handoff matches unique finite samples by stable `key.id` (ignoring
+/// `key.window` and `owner_gen`), and scroll offsets or keyboard focus are not carried across
+/// runners. Any unadopted staged handles are closed at the end of `Runner.reconcile_windows`,
+/// `Runner.clear_staged_adopts`, or `Runner.close`.
+pub fn Runner.stage_adopt<WinId: std.Copy + std.Eq, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    move win: ui.app.DetachedWindow<WinId>,
+) needs { ui.WindowHost } {
+    if win.handle == 0u64 && win.dismissed {
+        if find_live(r, win.id) is .None {
+            mark_closed_by_user(mut r, win.id)
+        }
+        let i: u64 = 0u64
+        while i < r.pending_adopts.len() {
+            if r.pending_adopts[i].id == win.id {
+                let replaced = vec_swap_remove_opt(mut r.pending_adopts, i)
+                if move replaced is .Some(old) {
+                    if !handle_is_live(r, old.handle) {
+                        let _ = close_detached_handle(old.handle)
+                    }
+                }
+                return
+            }
+            i += 1u64
+        }
+        return
+    }
+    clear_closed_by_user(mut r, win.id)
+    let i: u64 = 0u64
+    while i < r.pending_adopts.len() {
+        if r.pending_adopts[i].id == win.id {
+            let old_h = r.pending_adopts[i].handle
+            if old_h != 0u64 && old_h != win.handle && !handle_is_live(r, old_h) {
+                let _ = close_detached_handle(old_h)
+            }
+            r.pending_adopts[i] = move win
+            return
+        }
+        i += 1u64
+    }
+    r.pending_adopts.push(move win)
+}
+
+/// Closes every non-zero host handle still waiting in `pending_adopts` (unless already owned by a
+/// live slot) and removes closed entries from the staged-adopt queue. Any entry whose host
+/// rejects `WindowHost.close` (for example `ui.engine.CLOSE_WRONG_THREAD`) stays in
+/// `pending_adopts` so the caller can retry on the owning thread.
+pub fn Runner.clear_staged_adopts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let staged = move r.pending_adopts
+    r.pending_adopts = []
+    for win in move staged {
+        if !handle_is_live(r, win.handle) && !close_detached_handle(win.handle) {
+            r.pending_adopts.push(move win)
+        }
+    }
+}
+
+/// Detaches every live window without closing its OS handle, returning each window's live
+/// handle, visibility, logical size, focus/dismissal state, and captured `MorphSnapshot`s in
+/// slot order, followed by any unadopted staged entries and user-closed tombstones (`handle: 0,
+/// dismissed: true`). Closes all active `FdWake` watches and the live-relayout pool, and resets
+/// shell declarations, timers, carried events, quit flag, and staged adopts so the runner is
+/// clean after handoff.
+pub fn Runner.detach_all<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Vec<ui.app.DetachedWindow<WinId>> needs { ui.WindowHost } {
+    while !r.fds.is_empty() {
+        let popped = vec_pop_opt(mut r.fds)
+        if move popped is .Some(lf) {
+            close_watch(move lf.watch)
+        } else {
+            break
+        }
+    }
+    r.live_pool.close()
+    r.live_handles.clear()
+    r.live_parked.clear()
+    let out = Vec.with_capacity<ui.app.DetachedWindow<WinId>>(
+        r.live.len() + r.pending_adopts.len() + r.closed_by_user.len()
+    )
+    let live = move r.live
+    r.live = []
+    for lw in move live {
+        let sn = lw.session.now_ns()
+        if sn > r.last_now_ns { r.last_now_ns = sn }
+        let morph_cap = lw.session.scene.slab.v.decl.owner_gen.len()
+        let morph = Vec.with_capacity<ui.handoff.MorphSnapshot>(morph_cap)
+        if lw.session.scene.slab.shown.presented.len() >= morph_cap {
+            lw.session.scene.capture_morph(mut morph)
+        }
+        let vp = lw.session.scene.vp()
+        let id = lw.id
+        let visible = lw.host_vis is .Visible
+        let focused = lw.focused
+        let dismissed = lw.hidden_by_user
+        let handle = ui.Window.detach(move lw.sh)
+        out.push(ui.app.DetachedWindow<WinId> {
+            id
+            handle
+            visible
+            width: vp.w
+            height: vp.h
+            focused
+            dismissed
+            morph: move morph
+        })
+    }
+    let staged = move r.pending_adopts
+    r.pending_adopts = []
+    for sw in move staged {
+        out.push(move sw)
+    }
+    let closed = move r.closed_by_user
+    r.closed_by_user = []
+    for cid in move closed {
+        out.push(ui.app.DetachedWindow<WinId> {
+            id: move cid
+            handle: 0u64
+            visible: false
+            width: 0.0
+            height: 0.0
+            focused: false
+            dismissed: true
+            morph: []
+        })
+    }
+    r.sh.clear()
+    r.carried_wakes.clear()
+    r.fired_fds.clear()
+    r.everies.clear()
+    r.ats.clear()
+    r.pending_shell.clear()
+    r.shell_eff_q.clear()
+    r.shell_commit = .None
+    r.shell_on_window = false
+    r.quit_queued = false
+    clear_carried_on_quit(mut r)
+    r.route_ev_kind = 0u32
+    r.open_errs.clear()
+    r.shell_cmd_buf = ui.Cmds.new<Msg>()
+    r.shell_cmd_floor = 0u64
+    r.shell_input = ui.engine.InputDriver.idle()
+    r.shell_dirty = false
+    r.shell_then_step = false
+    r.post_route = false
+    r.quit_fired = false
+    r.degraded_fd = false
+    r.quit_flag = false
+    r.quit_req = false
+    r.wake_now_flag = false
+    r.had_any_window = false
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = 0u64
+    r.route = ui.engine.RouteDriver.idle()
+    r.cur_slot = 0u64
+    r.measure_passes = 0u8
+    r.phase = .Idle
+    out
 }
 
 pub fn Runner.set_quit_policy<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, policy: ui.app.QuitPolicy) {
@@ -858,7 +1060,72 @@ priv fn clear_closed_by_user<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg
     }
 }
 
-/// Internal turn-machine step 2: diffs `r.sh` against `r.live`, opening, updating, and closing windows.
+priv fn take_staged_adopt<WinId: std.Eq, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    id: WinId,
+) -> Option<ui.app.DetachedWindow<WinId>> {
+    let i: u64 = 0u64
+    while i < r.pending_adopts.len() {
+        if r.pending_adopts[i].id == id {
+            return vec_swap_remove_opt(mut r.pending_adopts, i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn max_morph_sampled_ns(samples: [ui.handoff.MorphSnapshot]) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < samples.len() {
+        if samples[i].sampled_ns > best { best = samples[i].sampled_ns }
+        i += 1u64
+    }
+    best
+}
+
+priv fn apply_adopted_geometry<WinId, Msg>(
+    mut lw: ui.app.WindowSlot<WinId, Msg>,
+    spec: ui.app.WindowSpec,
+    adopt_w: f32,
+    adopt_h: f32,
+) needs { ui.WindowHost } {
+    let mn = kind_min_size(spec.kind)
+    let on_linux = std.os.target_os() == OS_LINUX
+    let min_w_pt = clamp_open_dim(0.0, mn.w).to_f32()
+    let min_h_pt = clamp_open_dim(0.0, mn.h).to_f32()
+    if spec.kind is .Standard {
+        if !on_linux {
+            let tw = if min_w_pt > adopt_w { min_w_pt } else { adopt_w }
+            let th = if min_h_pt > adopt_h { min_h_pt } else { adopt_h }
+            if tw != adopt_w || th != adopt_h {
+                apply_scene_viewport(mut lw.session, tw, th)
+            }
+        }
+    } else {
+        let sz = kind_initial_size(spec.kind)
+        let wp = clamp_logical_pt(sz.w, mn.w)
+        let hp = clamp_logical_pt(sz.h, mn.h)
+        if wp >= 10u32 && hp >= 10u32 {
+            let wf = wp.to_f32()
+            let hf = hp.to_f32()
+            if wf != adopt_w || hf != adopt_h {
+                lw.sh.set_logical_size(wp, hp)
+                apply_scene_viewport(mut lw.session, wf, hf)
+                if hf != adopt_h { lw.applied_origin = .None }
+            }
+        } else if !on_linux {
+            let tw = if min_w_pt > adopt_w { min_w_pt } else { adopt_w }
+            let th = if min_h_pt > adopt_h { min_h_pt } else { adopt_h }
+            if tw != adopt_w || th != adopt_h {
+                apply_scene_viewport(mut lw.session, tw, th)
+                if th != adopt_h { lw.applied_origin = .None }
+            }
+        }
+    }
+}
+
+/// Internal turn-machine step 2: diffs `r.sh` against `r.live`, opening, adopting, updating, and closing windows.
 pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     r.open_errs.clear()
     let ci: u64 = 0u64
@@ -925,42 +1192,126 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                 } else {
                     decl_spec.kind.surface_mode(start_hidden)
                 }
-                let sh = ui.Window.open(sz.w, sz.h, title_s, decl_spec.theme, mode)
-                if !sh.is_open() {
-                    r.open_errs.push(ui.app.OpenError<WinId> { id: decl_id })
-                } else {
-                    let seq = r.next_win_seq
-                    r.next_win_seq += 1u64
-                    let cap = if decl_spec.capacity == 0u64 { 256u64 } else { decl_spec.capacity }
-                    let lw = ui.app.WindowSlot<WinId, Msg> {
-                        id: decl_id
-                        seq
-                        sh: move sh
-                        session: ui.Session.open_in<Msg>(seq, cap, open_w.to_f32(), open_h.to_f32())
-                        spec: decl_spec
-                        pending_reveal: defer_reveal
-                        host_vis: if start_hidden { .Hidden } else { .Visible }
-                        opened_this_turn: true
-                        focused: false
-                        has_change: decl_has_change
-                        last_info: .None
+                let adopted_ok = false
+                let fallback_dismissed = false
+                let staged = take_staged_adopt(mut r, decl_id)
+                if move staged is .Some(entry) {
+                    fallback_dismissed = entry.dismissed && want_vis
+                    if entry.handle != 0u64 {
+                        // Hide BEFORE Window.adopt when !want_vis because Window.adopt runs
+                        // set_theme and set_min_size (which can grow the surface on macOS/Windows),
+                        // and also reconciles macOS HostVisibility.Unknown cleanly.
+                        if !want_vis {
+                            let _ = ui.WindowHost.set_visible(entry.handle, ui.engine.shell_flag(false))
+                        }
+                        let sh = ui.Window.adopt(entry.handle, decl_spec.theme, mode)
+                        if sh.is_open() {
+                            let seq = r.next_win_seq
+                            r.next_win_seq += 1u64
+                            let base_cap = if decl_spec.capacity == 0u64 { 256u64 } else { decl_spec.capacity }
+                            let cap = if entry.morph.len() > base_cap { entry.morph.len() } else { base_cap }
+                            let adopt_w = if entry.width > 0.0 && std.f32.is_finite(entry.width) { entry.width } else { open_w.to_f32() }
+                            let adopt_h = if entry.height > 0.0 && std.f32.is_finite(entry.height) { entry.height } else { open_h.to_f32() }
+                            let lw = ui.app.WindowSlot<WinId, Msg> {
+                                id: decl_id
+                                seq
+                                sh: move sh
+                                session: ui.Session.open_in<Msg>(seq, cap, adopt_w, adopt_h)
+                                spec: decl_spec
+                                pending_reveal: false
+                                host_vis: if !want_vis { .Hidden } else if entry.visible { .Visible } else { .Hidden }
+                                opened_this_turn: true
+                                focused: entry.focused
+                                has_change: decl_has_change
+                                last_info: .None
+                                hidden_by_user: entry.dismissed && want_vis
+                                applied_origin: if decl_spec.kind is .Standard { kind_origin(decl_spec.kind) } else { .None }
+                            }
+                            apply_adopted_geometry(mut lw, decl_spec, adopt_w, adopt_h)
+                            if lw.sh.host_handle() != 0u64 {
+                                let _ = ui.WindowHost.set_title(lw.sh.host_handle(), shell_title_slice(r.sh, di))
+                            }
+                            copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
+                            apply_initial_props(mut lw, r.fonts, false)
+                            if !decl_spec.screen_share_private {
+                                let _ = lw.sh.set_screen_share_private(false)
+                            }
+                            let morph_now = max_morph_sampled_ns(entry.morph.view_of())
+                            let open_now = sample_host_clock(mut r)
+                            if open_now > 0u64 {
+                                lw.session.sync_clock(open_now)
+                            } else if morph_now > 0u64 {
+                                lw.session.sync_clock(morph_now)
+                            }
+                            if !entry.morph.is_empty() {
+                                lw.session.scene.resume_morph(entry.morph.view_of())
+                            }
+                            // Reveal AFTER all props and geometry are applied.
+                            if want_vis && !(lw.host_vis is .Visible) && !lw.hidden_by_user {
+                                lw.session.invalidate()
+                                if defer_reveal {
+                                    lw.pending_reveal = true
+                                } else {
+                                    lw.sh.set_visible(true)
+                                    lw.host_vis = .Visible
+                                }
+                            }
+                            r.live.push(move lw)
+                            r.had_any_window = true
+                            r.quit_fired = false
+                            adopted_ok = true
+                        } else if !handle_is_live(r, entry.handle) && !close_detached_handle(entry.handle) {
+                            r.pending_adopts.push(move entry)
+                        }
                     }
-                    copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
-                    apply_initial_props(mut lw, r.fonts)
-                    if position_first {
-                        lw.sh.set_visible(true)
-                        lw.host_vis = .Visible
+                }
+                if !adopted_ok {
+                    let open_hidden = start_hidden || fallback_dismissed
+                    let open_mode = if fallback_dismissed && !r.headless {
+                        decl_spec.kind.surface_mode(true)
+                    } else {
+                        mode
                     }
-                    let open_now = sample_host_clock(mut r)
-                    if open_now > 0u64 { lw.session.sync_clock(open_now) }
-                    r.live.push(move lw)
-                    r.had_any_window = true
-                    r.quit_fired = false
+                    let sh = ui.Window.open(sz.w, sz.h, title_s, decl_spec.theme, open_mode)
+                    if !sh.is_open() {
+                        r.open_errs.push(ui.app.OpenError<WinId> { id: decl_id })
+                    } else {
+                        let seq = r.next_win_seq
+                        r.next_win_seq += 1u64
+                        let cap = if decl_spec.capacity == 0u64 { 256u64 } else { decl_spec.capacity }
+                        let lw = ui.app.WindowSlot<WinId, Msg> {
+                            id: decl_id
+                            seq
+                            sh: move sh
+                            session: ui.Session.open_in<Msg>(seq, cap, open_w.to_f32(), open_h.to_f32())
+                            spec: decl_spec
+                            pending_reveal: if fallback_dismissed { false } else { defer_reveal }
+                            host_vis: if open_hidden { .Hidden } else { .Visible }
+                            opened_this_turn: true
+                            focused: false
+                            has_change: decl_has_change
+                            last_info: .None
+                            hidden_by_user: fallback_dismissed
+                        }
+                        copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
+                        apply_initial_props(mut lw, r.fonts)
+                        if position_first && !fallback_dismissed {
+                            lw.sh.set_visible(true)
+                            lw.host_vis = .Visible
+                        }
+                        let open_now = sample_host_clock(mut r)
+                        if open_now > 0u64 { lw.session.sync_clock(open_now) }
+                        r.live.push(move lw)
+                        r.had_any_window = true
+                        r.quit_fired = false
+                    }
                 }
             }
         }
         di += 1u64
     }
+    // Close any staged handles that the new generation dropped or left unadopted.
+    r.clear_staged_adopts()
     if r.live.len() > 0u64 || (r.sh.quit_msg is .None) { r.quit_fired = false }
 }
 

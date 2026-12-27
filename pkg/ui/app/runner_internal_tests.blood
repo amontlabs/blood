@@ -3087,3 +3087,643 @@ test "WindowSpec.first_click defaults to Acts and applies to Scene on open and l
         assert r.live[0u64].session.scene.first_click() is ui.FirstClick.Activates
     }
 }
+
+priv fn morph_draw(flipped: bool, show_gen2: bool, mut v: ui.View<TMsg>) {
+    v.col("bar", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        let round = ui.Color { r: 1.0, g: 0.2, b: 0.1, a: 0.95 }
+        let square = ui.Color { r: 0.1, g: 0.5, b: 0.8, a: 0.75 }
+        let st = v.style(ui.Style {
+            animate: true
+            radius: if flipped { 3.0 } else { 22.0 }
+            border_w: if flipped { 0.5 } else { 2.0 }
+            bg: .Some(if flipped { square } else { round })
+            opacity: if flipped { 0.6 } else { 1.0 }
+        })
+        v.button_box("plus", "+", .Fixed(44.0), .Fixed(44.0), st, TMsg.A)
+        if show_gen2 {
+            v.button_box("gen2-banner", "Gen2", .Fixed(64.0), .Fixed(24.0), ui.StyleId.none(), TMsg.B)
+        }
+    })
+}
+
+priv fn step_slot_draw(mut r: ui.app.Runner<TWin, TMsg>, slot: u64, flipped: bool, show_gen2: bool) needs { ui.WindowHost } {
+    let p = r.begin_step()
+    loop {
+        match p {
+            .Draw { slot: cur } => {
+                let leased = r.take_slot(cur)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(cur, move lw)
+                    if cur == slot {
+                        morph_draw(flipped, show_gen2, mut lw.session.scene.draft)
+                    }
+                }
+                p = r.after_draw()
+            }
+            .Done | .On { .. } | .ShellChange { .. } => break
+        }
+    }
+}
+
+test "Runner.detach_all captures state and morph snapshots, resets runner, and stage_adopt deduplicates and clears" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec_main = ui.app.WindowSpec.standard(300.0, 120.0)
+        let spec_aux = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(240.0, 160.0), visible: false }
+        }
+        let seq_m = add_headless(mut r, .Main, "Main", spec_main, false)
+        let _ = add_headless(mut r, .Aux, "Aux", spec_aux, false)
+        r.live[0u64].focused = true
+
+        // Drive Main's scene mid-flight using FakeShell so capture_morph records active springs.
+        let fake = ui.FakeShell {}
+        let _ = r.live[0u64].session.scene.step_with(false, mut fake, ui.OutlineText {}, |fl: bool, mut v: ui.View<TMsg>| {
+            morph_draw(fl, false, mut v)
+        })
+        r.live[0u64].session.scene.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(true, mut fake, ui.OutlineText {}, |fl: bool, mut v: ui.View<TMsg>| {
+            morph_draw(fl, false, mut v)
+        })
+        r.live[0u64].session.scene.input_with(mut r.live[0u64].focused, .Tick { now_ns: 50_000_000u64 },
+            |_f: bool, mut v: ui.View<TMsg>| { morph_draw(true, false, mut v) },
+            |mut _f: bool, move _m: TMsg, move c: ui.Cmds<TMsg>| { c },
+        )
+        assert r.live[0u64].session.scene.step_with(true, mut fake, ui.OutlineText {}, |fl: bool, mut v: ui.View<TMsg>| {
+            morph_draw(fl, false, mut v)
+        }) is .Paint
+
+        // Seed shell declarations, timers, FDs, carried events, and a stale staged adopt.
+        r.sh.window(.Main, "Main", 300.0, 120.0)
+        r.sh.every("hb", std.time.millis(100), .TickA)
+        r.sh.at("once", 90_000_000u64, .AtPast)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.reconcile_wakes()
+        r.carried_wakes.push(CarriedWake { fd: 42i32 })
+        push_ev(mut r, seq_m, ui.engine.EV_FOCUS, 0i32, 50_000_000u64)
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Third
+            handle: 777u64
+            visible: false
+            width: 80.0
+            height: 60.0
+            focused: false
+            morph: []
+        })
+
+        let detached = r.detach_all()
+        // Live slots (Main, Aux) followed by unadopted staged entry (Third).
+        assert detached.len() == 3u64
+        assert detached[0u64].id == .Main && detached[1u64].id == .Aux && detached[2u64].id == .Third
+        assert detached[0u64].handle == 0u64 && detached[0u64].visible && detached[0u64].focused && !detached[0u64].dismissed
+        assert detached[0u64].width == 300.0 && detached[0u64].height == 120.0
+        assert detached[0u64].morph.len() == 2u64
+        let plus_id = ui.key("bar").child("plus")
+        assert detached[0u64].morph[1u64].key.id == plus_id.bits
+        assert detached[0u64].morph[1u64].style.radius > 3.0 && detached[0u64].morph[1u64].style.radius < 22.0
+        assert detached[0u64].morph[1u64].style_velocity.radius < 0.0
+
+        assert detached[1u64].handle == 0u64 && !detached[1u64].visible && !detached[1u64].focused && !detached[1u64].dismissed
+        assert detached[1u64].width == 240.0 && detached[1u64].height == 160.0
+        assert detached[1u64].morph.len() == 0u64
+
+        assert detached[2u64].handle == 777u64 && !detached[2u64].visible && detached[2u64].width == 80.0
+
+        // Runner state is cleanly reset (including quit_flag) while preserving monotonic clock.
+        assert r.open_count() == 0u64 && r.fds.is_empty() && r.sh.len() == 0u64
+        assert r.everies.is_empty() && r.ats.is_empty() && r.carried_wakes.is_empty()
+        assert r.ev_n == 0u64 && r.ev_win.is_empty() && r.pending_adopts.is_empty()
+        assert !r.degraded_fd && !r.should_exit()
+        assert r.now_ns() >= 50_000_000u64
+        // detach_all also clears quit_flag so the runner can be reused.
+        r.request_quit()
+        assert r.should_exit()
+        let empty_detach = r.detach_all()
+        assert empty_detach.is_empty() && !r.should_exit()
+
+        // Fresh Scene cold-adopts detached MorphSnapshot into FakeShell without losing velocity.
+        let fresh = ui.Scene.open_in<TMsg>(99u64, 32u64, 300.0, 120.0)
+        fresh.rebase_clock(50_000_000u64)
+        fresh.resume_morph(detached[0u64].morph.view_of())
+        let fake2 = ui.FakeShell {}
+        let _ = fresh.step_with(true, mut fake2, ui.OutlineText {}, |fl: bool, mut v: ui.View<TMsg>| {
+            morph_draw(fl, true, mut v)
+        })
+        assert fresh.wants_frame()
+        let .Some(plus_ix) = fresh.slab.v.decl.find(plus_id) else { assert false; return }
+        let mid_r = fresh.slab.shown.style[plus_ix.to_u64()].radius
+        assert mid_r > 3.0 && mid_r < 22.0
+        assert fresh.rect_of(ui.key("bar").child("gen2-banner")) is .Some(_)
+        let dummy = false
+        fresh.input_with(mut dummy, .Tick { now_ns: 3_000_000_000u64 },
+            |_f: bool, mut v: ui.View<TMsg>| { morph_draw(true, true, mut v) },
+            |mut _f: bool, move _m: TMsg, move c: ui.Cmds<TMsg>| { c },
+        )
+        let _ = fresh.step_with(true, mut fake2, ui.OutlineText {}, |fl: bool, mut v: ui.View<TMsg>| {
+            morph_draw(fl, true, mut v)
+        })
+        assert !fresh.wants_frame() && fresh.slab.shown.style[plus_ix.to_u64()].radius == 3.0
+
+        // Cold-scene resume_morph rejects zero owner_gen, non-finite floats, and duplicate ids.
+        let bad_gen = detached[0u64].morph[1u64]
+        bad_gen.key.owner_gen = 0u64
+        let bad_nan = detached[0u64].morph[1u64]
+        bad_nan.style_velocity.radius = std.f32.from_bits(0x7fc00000u32)
+        let dup_a = detached[0u64].morph[1u64]
+        let dup_b = detached[0u64].morph[1u64]
+        dup_b.key.owner_gen = dup_a.key.owner_gen + 1u64
+        for scenario in 0u64..3u64 {
+            let guard_scene = ui.Scene.open_in<TMsg>(100u64 + scenario, 32u64, 300.0, 120.0)
+            guard_scene.rebase_clock(50_000_000u64)
+            if scenario == 0u64 { guard_scene.resume_morph([bad_gen]) }
+            else if scenario == 1u64 { guard_scene.resume_morph([bad_nan]) }
+            else { guard_scene.resume_morph([dup_a, dup_b]) }
+            let gfake = ui.FakeShell {}
+            let _ = guard_scene.step_with(true, mut gfake, ui.OutlineText {}, |fl: bool, mut v: ui.View<TMsg>| {
+                morph_draw(fl, false, mut v)
+            })
+            let .Some(gp) = guard_scene.slab.v.decl.find(plus_id) else { assert false; return }
+            assert !guard_scene.wants_frame() && guard_scene.slab.shown.style[gp.to_u64()].radius == 3.0
+        }
+
+        // stage_adopt deduplicates by id (keeping latest) and clear_staged_adopts empties the queue.
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: 10u64, visible: false, width: 100.0, height: 80.0, focused: false, morph: []
+        })
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Aux, handle: 20u64, visible: true, width: 200.0, height: 150.0, focused: false, morph: []
+        })
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: 30u64, visible: true, width: 320.0, height: 240.0, focused: true, morph: []
+        })
+        assert r.pending_adopts.len() == 2u64
+        assert r.pending_adopts[0u64].id == .Main && r.pending_adopts[0u64].handle == 30u64
+        assert r.pending_adopts[0u64].visible && r.pending_adopts[0u64].focused && r.pending_adopts[0u64].width == 320.0
+        assert r.pending_adopts[1u64].id == .Aux && r.pending_adopts[1u64].handle == 20u64
+        r.clear_staged_adopts()
+        assert r.pending_adopts.is_empty()
+    }
+}
+
+test "Runner.detach_all and Runner.stage_adopt preserve live headless host handle, morph, fonts, FD watches, and props" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let r1 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r1.close()
+        r1.font(16u8, "Menlo", 0u8)
+        let spec_m1 = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(300.0, 120.0), visible: true }
+            theme: ui.tokens.Theme.Dark
+        }
+        let spec_a1 = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(160.0, 100.0), visible: false }
+            theme: ui.tokens.Theme.Dark
+        }
+        r1.sh.clear()
+        r1.sh.window_with(.Main, "Gen 1", spec_m1)
+        r1.sh.window_with(.Aux, "Aux 1", spec_a1)
+        if std.os.target_os() == OS_LINUX || std.os.target_os() == OS_MACOS {
+            r1.sh.fd(1i32, TMsg.Fd { fd: 1i32 })
+        }
+        r1.reconcile_windows()
+        if !r1.is_open(.Main) || !r1.is_open(.Aux) { return }
+        r1.reconcile_wakes()
+        let orig_main_h = r1.window_handle(.Main)
+        let orig_aux_h = r1.window_handle(.Aux)
+        assert orig_main_h != 0u64 && orig_aux_h != 0u64 && orig_main_h != orig_aux_h
+        if std.os.target_os() == OS_LINUX || std.os.target_os() == OS_MACOS {
+            assert r1.fds.len() == 1u64 && r1.fds[0u64].watch is .Some(_)
+        }
+
+        // Step Main through initial frame + mid-flight animation so morph snapshots carry velocity.
+        step_slot_draw(mut r1, 0u64, false, false)
+        r1.live[0u64].session.invalidate()
+        step_slot_draw(mut r1, 0u64, true, false)
+        let t0 = r1.live[0u64].session.now_ns()
+        let t_mid = t0 + 50_000_000u64
+        let dummy = false
+        r1.live[0u64].session.scene.input_with(mut dummy, .Tick { now_ns: t_mid },
+            |_f: bool, mut v: ui.View<TMsg>| { morph_draw(true, false, mut v) },
+            |mut _f: bool, move _m: TMsg, move c: ui.Cmds<TMsg>| { c },
+        )
+        step_slot_draw(mut r1, 0u64, true, false)
+        let plus_id = ui.key("bar").child("plus")
+        let .Some(r1_plus) = r1.live[0u64].session.scene.slab.v.decl.find(plus_id) else { assert false; return }
+        let r1_mid_radius = r1.live[0u64].session.scene.slab.shown.style[r1_plus.to_u64()].radius
+        assert r1_mid_radius > 3.0 && r1_mid_radius < 22.0
+        r1.live[0u64].focused = true
+
+        let detached = r1.detach_all()
+        assert detached.len() == 2u64 && r1.open_count() == 0u64 && r1.fds.is_empty()
+        assert detached[0u64].id == .Main && detached[0u64].handle == orig_main_h
+        assert detached[0u64].visible && detached[0u64].focused
+        assert detached[0u64].width == 300.0 && detached[0u64].height == 120.0
+        assert detached[0u64].morph.len() == 2u64
+        assert detached[1u64].id == .Aux && detached[1u64].handle == orig_aux_h
+        assert !detached[1u64].visible && detached[1u64].width == 160.0 && detached[1u64].height == 100.0
+
+        // Closing r1 after detach_all must not close the detached OS handles.
+        r1.close()
+
+        // Generation 2 runner adopts both handles with updated title, theme, sidebar, visibility, and fonts.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        r2.font(16u8, "Menlo", 0u8)
+        r2.font(17u8, "Helvetica", 0u8)
+        for win in move detached {
+            r2.stage_adopt(move win)
+        }
+        let spec_m2 = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(300.0, 120.0)
+                toolbar: .Unified { sidebar_w: 200.0 }
+                visible: true
+            }
+            theme: ui.tokens.Theme.Light
+        }
+        let spec_a2 = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(160.0, 100.0), visible: true }
+            theme: ui.tokens.Theme.Light
+        }
+        r2.sh.clear()
+        r2.sh.window_with(.Main, "Gen 2", spec_m2)
+        r2.sh.window_with(.Aux, "Aux 2", spec_a2)
+        if std.os.target_os() == OS_LINUX || std.os.target_os() == OS_MACOS {
+            r2.sh.fd(1i32, TMsg.Fd { fd: 1i32 })
+        }
+        r2.reconcile_windows()
+        assert r2.open_count() == 2u64 && r2.pending_adopts.is_empty() && r2.open_error_count() == 0u64
+        assert r2.window_handle(.Main) == orig_main_h
+        assert r2.window_handle(.Aux) == orig_aux_h
+        assert title_is(r2.live[0u64].title_bytes, "Gen 2")
+        assert ui.app.theme_eq(r2.live[0u64].sh.core.theme, ui.tokens.Theme.Light)
+        assert r2.live[0u64].sh.core.sidebar_w == 200.0
+        assert r2.live[0u64].focused && (r2.live[0u64].host_vis is .Visible)
+        assert r2.live[0u64].sh.fontset_rev == 2u64
+        assert r2.live[1u64].host_vis is .Visible && r2.live[1u64].sh.fontset_rev == 2u64
+
+        // FD watches re-attach cleanly on the adopted host handle.
+        r2.reconcile_wakes()
+        if std.os.target_os() == OS_LINUX || std.os.target_os() == OS_MACOS {
+            assert r2.fds.len() == 1u64 && r2.fds[0u64].watch is .Some(_)
+        }
+
+        // Frame 1 on r2 renders updated draw closure AND preserves mid-flight MorphSnapshot.
+        step_slot_draw(mut r2, 0u64, true, true)
+        assert r2.window_handle(.Main) == orig_main_h
+        assert r2.live[0u64].sh.core.fb.quads.len() > 0u64
+        assert r2.live[0u64].session.scene.rect_of(ui.key("bar").child("gen2-banner")) is .Some(_)
+        assert r2.live[0u64].session.scene.wants_frame()
+        let .Some(r2_plus) = r2.live[0u64].session.scene.slab.v.decl.find(plus_id) else { assert false; return }
+        let r2_mid_radius = r2.live[0u64].session.scene.slab.shown.style[r2_plus.to_u64()].radius
+        assert r2_mid_radius > 3.0 && r2_mid_radius < 22.0
+        assert (r2_mid_radius - r1_mid_radius).abs() < 0.001
+
+        // Advancing time settles the resumed morph cleanly on the adopted window.
+        let t_end = r2.live[0u64].session.now_ns() + 3_000_000_000u64
+        r2.live[0u64].session.scene.input_with(mut dummy, .Tick { now_ns: t_end },
+            |_f: bool, mut v: ui.View<TMsg>| { morph_draw(true, true, mut v) },
+            |mut _f: bool, move _m: TMsg, move c: ui.Cmds<TMsg>| { c },
+        )
+        step_slot_draw(mut r2, 0u64, true, true)
+        assert !r2.live[0u64].session.scene.wants_frame()
+        assert r2.live[0u64].session.scene.slab.shown.style[r2_plus.to_u64()].radius == 3.0
+
+        // Detach r2 and run a full Runner.next turn on r3 (including visible: true -> false diff).
+        let detached2 = r2.detach_all()
+        assert detached2.len() == 2u64
+        let r3 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r3.close()
+        r3.set_quit_policy(.Explicit)
+        r3.set_idle_wait_ms(0u64)
+        for win in move detached2 {
+            r3.stage_adopt(move win)
+        }
+        let next_st = TState {}
+        let drew_gen3 = false
+        let spec_a3 = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(160.0, 100.0), visible: false }
+            theme: ui.tokens.Theme.Dark
+        }
+        let cont = r3.next(
+            mut next_st,
+            |_s, mut sh| {
+                sh.window_with(.Main, "Gen 3", spec_m2)
+                sh.window_with(.Aux, "Aux 3", spec_a3)
+            },
+            |w, _s, mut v| {
+                if w == .Main {
+                    drew_gen3 = true
+                    morph_draw(true, true, mut v)
+                }
+            },
+            |mut _s, move _m, mut _cmds| {},
+        )
+        assert cont && drew_gen3
+        assert r3.window_handle(.Main) == orig_main_h && r3.window_handle(.Aux) == orig_aux_h
+        assert title_is(r3.live[0u64].title_bytes, "Gen 3")
+        assert r3.live[1u64].host_vis is .Hidden
+
+        r3.close()
+        assert ui.WindowHost.adopt(orig_main_h) == 0u64
+        assert ui.WindowHost.adopt(orig_aux_h) == 0u64
+    }
+}
+
+test "Runner.reconcile_windows falls back to Window.open for zero or invalid staged adopt handles" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: 0u64, visible: true, width: 120.0, height: 80.0, focused: true, morph: []
+        })
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Aux, handle: 999_999u64, visible: true, width: 120.0, height: 80.0, focused: false, morph: []
+        })
+        r.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Third, handle: 0u64, visible: false, width: 80.0, height: 60.0, focused: false, morph: []
+        })
+        r.sh.clear()
+        r.sh.window(.Main, "FallbackZero", 120.0, 80.0)
+        r.sh.window(.Aux, "FallbackBad", 120.0, 80.0)
+        r.reconcile_windows()
+
+        // Main and Aux were consumed and undeclared Third was cleared at end of reconcile_windows.
+        assert r.pending_adopts.is_empty()
+        if !ui.host_capabilities().is_empty() {
+            assert r.is_open(.Main) && r.is_open(.Aux) && r.open_error_count() == 0u64
+            let mh = r.window_handle(.Main)
+            let ah = r.window_handle(.Aux)
+            assert mh != 0u64 && ah != 0u64 && ah != 999_999u64 && mh != ah
+            assert !r.live[0u64].focused
+        } else {
+            assert r.has_open_error(.Main) && r.has_open_error(.Aux)
+        }
+        r.close()
+        assert r.pending_adopts.is_empty()
+    }
+}
+
+test "Runner adopt preserves Standard moved origin, closes unadopted/replaced handles, keeps dismissed state, and hides before lowering privacy" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+
+        // 1. Standard window with initial_origin keeps its moved position on adopt (never snaps back).
+        let init_pt = ui.app.Point.new(100.0, 120.0)
+        let moved_pt = ui.app.Point.new(420.0, 310.0)
+        let std_origin_spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(200.0, 120.0)
+                initial_origin: .Some(init_pt)
+                visible: true
+            }
+            theme: ui.tokens.Theme.Dark
+        }
+        let r_pos1 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_pos1.close()
+        r_pos1.sh.window_with(.Main, "Pos1", std_origin_spec)
+        r_pos1.reconcile_windows()
+        if !r_pos1.is_open(.Main) { return }
+        let pos_h = r_pos1.window_handle(.Main)
+        let moved_ok = ui.WindowHost.set_panel_origin(pos_h, moved_pt.x, moved_pt.y) == 1u64
+        let det_pos = r_pos1.detach_all()
+        assert det_pos.len() == 1u64 && det_pos[0u64].handle == pos_h
+
+        let r_pos2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_pos2.close()
+        for win in move det_pos { r_pos2.stage_adopt(move win) }
+        r_pos2.sh.window_with(.Main, "Pos2", std_origin_spec)
+        r_pos2.reconcile_windows()
+        assert r_pos2.window_handle(.Main) == pos_h
+        assert r_pos2.live[0u64].applied_origin == .Some(init_pt)
+        if moved_ok {
+            let xy: [f32; 2] = [0.0, 0.0]
+            assert ui.WindowHost.panel_origin(pos_h, mut xy) == 1u64
+            assert xy[0u64] == moved_pt.x && xy[1u64] == moved_pt.y
+        }
+        r_pos2.close()
+        assert ui.WindowHost.adopt(pos_h) == 0u64
+
+        // 2. Handle leak prevention: duplicate stage_adopt closes replaced handle, same handle stays
+        //    open, undeclared staged handle closes on reconcile_windows, Runner.close closes staged
+        //    handle, and detach_all before turn 1 returns staged handles intact.
+        let sh_a = ui.Window.open(100.0, 80.0, "a", .Dark, .Headless {})
+        let sh_b = ui.Window.open(100.0, 80.0, "b", .Dark, .Headless {})
+        let sh_c = ui.Window.open(100.0, 80.0, "c", .Dark, .Headless {})
+        let sh_d = ui.Window.open(100.0, 80.0, "d", .Dark, .Headless {})
+        if !sh_a.is_open() || !sh_b.is_open() || !sh_c.is_open() || !sh_d.is_open() {
+            sh_a.close(); sh_b.close(); sh_c.close(); sh_d.close(); return
+        }
+        let ha = ui.Window.detach(move sh_a)
+        let hb = ui.Window.detach(move sh_b)
+        let hc = ui.Window.detach(move sh_c)
+        let hd = ui.Window.detach(move sh_d)
+
+        let r_leak = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_leak.close()
+        r_leak.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: ha, visible: true, width: 100.0, height: 80.0, focused: false, morph: []
+        })
+        // Replacing Main with a different handle hb closes ha immediately.
+        r_leak.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: hb, visible: true, width: 100.0, height: 80.0, focused: false, morph: []
+        })
+        assert ui.WindowHost.adopt(ha) == 0u64
+        // Re-staging the exact same handle hb must NOT close hb.
+        r_leak.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: hb, visible: true, width: 100.0, height: 80.0, focused: true, morph: []
+        })
+        r_leak.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Aux, handle: hc, visible: true, width: 100.0, height: 80.0, focused: false, morph: []
+        })
+        // detach_all before turn 1 returns unadopted staged entries without closing hb or hc.
+        let pre_turn = r_leak.detach_all()
+        assert pre_turn.len() == 2u64 && r_leak.pending_adopts.is_empty()
+        for win in move pre_turn { r_leak.stage_adopt(move win) }
+        // Reconciling with only Main adopts hb and closes undeclared Aux handle hc.
+        r_leak.sh.clear()
+        r_leak.sh.window(.Main, "OnlyMain", 100.0, 80.0)
+        r_leak.reconcile_windows()
+        assert r_leak.window_handle(.Main) == hb && r_leak.pending_adopts.is_empty()
+        assert ui.WindowHost.adopt(hc) == 0u64
+        r_leak.close()
+        assert ui.WindowHost.adopt(hb) == 0u64
+
+        // Runner.close closes any staged live handle that was never reconciled.
+        let r_close = ui.app.Runner.open_headless<TWin, TMsg>()
+        r_close.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Main, handle: hd, visible: true, width: 100.0, height: 80.0, focused: false, morph: []
+        })
+        r_close.close()
+        assert r_close.pending_adopts.is_empty() && ui.WindowHost.adopt(hd) == 0u64
+
+        // 3. User-closed (closed_by_user) stays closed and user-hidden panel stays hidden across reload.
+        let r_dis1 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_dis1.close()
+        r_dis1.set_quit_policy(.Explicit)
+        let spec_close = ui.app.WindowSpec.standard(140.0, 90.0)
+        let spec_panel = ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size.new(120.0, 80.0), close: .Hide, visible: true }
+        }
+        r_dis1.sh.window_with(.Main, "CloseMe", spec_close)
+        r_dis1.sh.window_with(.Aux, "HideMe", spec_panel)
+        r_dis1.reconcile_windows()
+        if !r_dis1.is_open(.Main) || !r_dis1.is_open(.Aux) { return }
+        let aux_h = r_dis1.window_handle(.Aux)
+        let seq_m = r_dis1.live[0u64].seq
+        let seq_a = r_dis1.live[1u64].seq
+        push_ev(mut r_dis1, seq_m, ui.engine.EV_QUIT, 0i32, 100u64)
+        push_ev(mut r_dis1, seq_a, ui.engine.EV_QUIT, 0i32, 101u64)
+        assert advance_route(mut r_dis1) is .Done
+        assert !r_dis1.is_open(.Main) && is_closed_by_user(r_dis1, .Main)
+        assert r_dis1.is_open(.Aux) && r_dis1.live[0u64].hidden_by_user && (r_dis1.live[0u64].host_vis is .Hidden)
+
+        let det_dis = r_dis1.detach_all()
+        assert det_dis.len() == 2u64
+        assert det_dis[0u64].id == .Aux && det_dis[0u64].handle == aux_h && !det_dis[0u64].visible && det_dis[0u64].dismissed
+        assert det_dis[1u64].id == .Main && det_dis[1u64].handle == 0u64 && det_dis[1u64].dismissed
+
+        let r_dis2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_dis2.close()
+        r_dis2.set_quit_policy(.Explicit)
+        for win in move det_dis { r_dis2.stage_adopt(move win) }
+        r_dis2.sh.window_with(.Main, "CloseMe", spec_close)
+        r_dis2.sh.window_with(.Aux, "HideMe", spec_panel)
+        r_dis2.reconcile_windows()
+        assert !r_dis2.is_open(.Main) && is_closed_by_user(r_dis2, .Main)
+        assert r_dis2.is_open(.Aux) && r_dis2.window_handle(.Aux) == aux_h
+        assert r_dis2.live[0u64].hidden_by_user && (r_dis2.live[0u64].host_vis is .Hidden) && !r_dis2.live[0u64].pending_reveal
+
+        // Emitting visible: false clears hidden_by_user; omitting Main clears closed_by_user.
+        let spec_panel_hide = ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size.new(120.0, 80.0), close: .Hide, visible: false }
+        }
+        r_dis2.sh.clear()
+        r_dis2.sh.window_with(.Aux, "HideMe", spec_panel_hide)
+        r_dis2.reconcile_windows()
+        assert !is_closed_by_user(r_dis2, .Main) && !r_dis2.live[0u64].hidden_by_user
+        r_dis2.sh.clear()
+        r_dis2.sh.window_with(.Aux, "HideMe", spec_panel)
+        r_dis2.reconcile_windows()
+        assert r_dis2.live[0u64].host_vis is .Visible
+        r_dis2.close()
+        assert ui.WindowHost.adopt(aux_h) == 0u64
+
+        // 4. Hide-before-mutate: visible: true -> false + screen_share_private: true -> false
+        //    (and HostVisibility.Unknown -> visible: false).
+        let r_priv1 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_priv1.close()
+        let spec_priv = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(140.0, 90.0), visible: true }
+            screen_share_private: true
+        }
+        r_priv1.sh.window_with(.Main, "Secret", spec_priv)
+        r_priv1.reconcile_windows()
+        if !r_priv1.is_open(.Main) { return }
+        let priv_h = r_priv1.window_handle(.Main)
+        let det_priv = r_priv1.detach_all()
+        assert det_priv.len() == 1u64 && det_priv[0u64].handle == priv_h && det_priv[0u64].visible
+
+        let r_priv2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_priv2.close()
+        for win in move det_priv { r_priv2.stage_adopt(move win) }
+        let spec_pub_hidden = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(140.0, 90.0), visible: false }
+            screen_share_private: false
+        }
+        r_priv2.sh.window_with(.Main, "PublicHidden", spec_pub_hidden)
+        r_priv2.reconcile_windows()
+        assert r_priv2.window_handle(.Main) == priv_h
+        assert (r_priv2.live[0u64].host_vis is .Hidden) && !r_priv2.live[0u64].pending_reveal
+        assert !r_priv2.live[0u64].spec.screen_share_private
+
+        // Unknown host visibility also reconciles cleanly to Hidden on adopt with visible: false.
+        r_priv2.live[0u64].host_vis = .Unknown
+        let det_unk = r_priv2.detach_all()
+        assert det_unk.len() == 1u64 && !det_unk[0u64].visible
+        let r_priv3 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_priv3.close()
+        for win in move det_unk { r_priv3.stage_adopt(move win) }
+        r_priv3.sh.window_with(.Main, "StillHidden", spec_pub_hidden)
+        r_priv3.reconcile_windows()
+        assert r_priv3.window_handle(.Main) == priv_h && (r_priv3.live[0u64].host_vis is .Hidden)
+        r_priv3.close()
+        assert ui.WindowHost.adopt(priv_h) == 0u64
+
+        // 5. FloatingPanel 1-axis min_size fallback (size: 0x0, min: 180x0 -> exercises else-if !on_linux
+        //    giving 180x80) AND Standard min_size expansion on adopt (non-Linux).
+        let r_fp1 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_fp1.close()
+        let fp_small = ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size.new(100.0, 80.0), visible: true }
+        }
+        let std_small = ui.app.WindowSpec.standard(100.0, 80.0)
+        r_fp1.sh.window_with(.Main, "FP1", fp_small)
+        r_fp1.sh.window_with(.Aux, "STD1", std_small)
+        r_fp1.reconcile_windows()
+        if !r_fp1.is_open(.Main) || !r_fp1.is_open(.Aux) { return }
+        let fp_h = r_fp1.window_handle(.Main)
+        let std_h = r_fp1.window_handle(.Aux)
+        let det_fp = r_fp1.detach_all()
+        let r_fp2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_fp2.close()
+        for win in move det_fp { r_fp2.stage_adopt(move win) }
+        let fp_min_1axis = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(0.0, 0.0)
+                min: .Some(ui.app.Size.new(180.0, 0.0))
+                visible: true
+            }
+        }
+        let std_min_grow = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(100.0, 80.0)
+                min: .Some(ui.app.Size.new(190.0, 140.0))
+                visible: true
+            }
+        }
+        r_fp2.sh.window_with(.Main, "FP2", fp_min_1axis)
+        r_fp2.sh.window_with(.Aux, "STD2", std_min_grow)
+        r_fp2.reconcile_windows()
+        assert r_fp2.window_handle(.Main) == fp_h && r_fp2.window_handle(.Aux) == std_h
+        if std.os.target_os() != OS_LINUX {
+            assert r_fp2.live[0u64].session.scene.slab.v.vw == 180.0
+            assert r_fp2.live[0u64].session.scene.slab.v.vh == 80.0
+            assert r_fp2.live[1u64].session.scene.slab.v.vw == 190.0
+            assert r_fp2.live[1u64].session.scene.slab.v.vh == 140.0
+        }
+        r_fp2.close()
+        assert ui.WindowHost.adopt(fp_h) == 0u64 && ui.WindowHost.adopt(std_h) == 0u64
+
+        // 6. Refused adopt on a dismissed ClosePolicy.Hide panel keeps it hidden on Window.open fallback.
+        let r_ref = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_ref.close()
+        r_ref.stage_adopt(ui.app.DetachedWindow<TWin> {
+            id: .Aux
+            handle: 999_999u64
+            visible: false
+            width: 120.0
+            height: 80.0
+            focused: false
+            dismissed: true
+            morph: []
+        })
+        r_ref.sh.window_with(.Aux, "RefusedHide", spec_panel)
+        r_ref.reconcile_windows()
+        assert r_ref.is_open(.Aux) && r_ref.window_handle(.Aux) != 999_999u64
+        assert r_ref.live[0u64].hidden_by_user && (r_ref.live[0u64].host_vis is .Hidden) && !r_ref.live[0u64].pending_reveal
+        // Subsequent reconcile with visible: true keeps it hidden until visible: false clears dismissal.
+        r_ref.reconcile_windows()
+        assert r_ref.live[0u64].hidden_by_user && (r_ref.live[0u64].host_vis is .Hidden)
+        r_ref.sh.clear()
+        r_ref.sh.window_with(.Aux, "RefusedHide", spec_panel_hide)
+        r_ref.reconcile_windows()
+        assert !r_ref.live[0u64].hidden_by_user && (r_ref.live[0u64].host_vis is .Hidden)
+        r_ref.sh.clear()
+        r_ref.sh.window_with(.Aux, "RefusedHide", spec_panel)
+        r_ref.reconcile_windows()
+        assert r_ref.live[0u64].host_vis is .Visible
+        r_ref.close()
+    }
+}

@@ -2472,6 +2472,17 @@ test "blood_ui_wait caps waits, guards live callbacks, and Runner.next waits on 
         // Runner.next zero-window wait wiring.
         assert runner_b.contains("} else if !r.headless && wait_ms > 0u64 {\n        ui.WindowHost.wait(wait_ms)\n    }")
         assert runner_b.contains("while `Runner.open_headless` returns without waiting.")
+        // Runner adopt hide-before-adopt/mutate ordering and wrong-thread staged-close retention.
+        let staged_ix = runner_b.find("if entry.handle != 0u64 {") ?? 0u64
+        let hide_ix = std.text.find_from(runner_b, "ui.WindowHost.set_visible(entry.handle, ui.engine.shell_flag(false))", staged_ix) ?? 0u64
+        let adopt_ix = std.text.find_from(runner_b, "let sh = ui.Window.adopt(entry.handle", staged_ix) ?? 0u64
+        let geom_ix = std.text.find_from(runner_b, "apply_adopted_geometry(", adopt_ix) ?? 0u64
+        let init_ix = std.text.find_from(runner_b, "apply_initial_props(mut lw, r.fonts, false)", adopt_ix) ?? 0u64
+        let priv_ix = std.text.find_from(runner_b, "lw.sh.set_screen_share_private(false)", adopt_ix) ?? 0u64
+        let show_ix = std.text.find_from(runner_b, "lw.sh.set_visible(true)", adopt_ix) ?? 0u64
+        assert staged_ix > 0u64 && hide_ix > staged_ix && hide_ix < adopt_ix && adopt_ix < geom_ix && geom_ix < init_ix && init_ix < priv_ix && priv_ix < show_ix
+        assert runner_b.contains("handle == 0u64 || ui.WindowHost.close(handle) == 0u64")
+        assert runner_b.contains("if !handle_is_live(r, win.handle) && !close_detached_handle(win.handle) {\n            r.pending_adopts.push(move win)\n        }")
     }
     if std.os.target_os() == 1u8 {
         provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

@@ -575,17 +575,25 @@ priv fn restore_sanitizer(saved: u64) {
     tls_set(TLS_FLAGS, saved)
 }
 
-test "free-list links encode both the next block and the null tail with the slot page" {
+test "free-list links encode with slot page under BLOOD_RT_SCRUB and store raw pointers in plain mode" {
     let slot = 0x1234_5678_9000u64
+    let saved_plain = with_sanitizer(0u64)
+    for next in [0u64, 0x1234_5678_9020u64] {
+        assert cache_encode_link(slot, next) == next
+        assert cache_decode_link(slot, next) == next
+    }
+    restore_sanitizer(saved_plain)
+    let saved_scrub = with_sanitizer(CACHE_SCRUB_ON)
     for next in [0u64, 0x1234_5678_9020u64] {
         let raw = cache_encode_link(slot, next)
         assert raw != next && cache_decode_link(slot, raw) == next
         assert cache_decode_link(slot + 4096u64, raw) != next
     }
     assert cache_encode_link(slot, 0u64) == (slot >> 12u64)
+    restore_sanitizer(saved_scrub)
 }
 
-test "plain cache reuses encoded links across inline and extended classes" {
+test "plain cache reuses raw links across inline and extended classes" {
     let saved = with_sanitizer(0u64)
     for k in 0..BUF_CACHE_CLASSES {
         let cap = class_usable(k)
@@ -593,8 +601,8 @@ test "plain cache reuses encoded links across inline and extended classes" {
         let b = buf_alloc_checked(cap, 1u64, 0u64)
         buf_free_sized(a, cap, 1u64)
         buf_free_sized(b, cap, 1u64)
-        assert rt_load_u64(a, 0u64) == (a >> 12u64)
-        assert rt_load_u64(b, 0u64) == cache_encode_link(b, a)
+        assert rt_load_u64(a, 0u64) == 0u64
+        assert rt_load_u64(b, 0u64) == a && rt_load_u64(b, 0u64) == cache_encode_link(b, a)
         let first = buf_alloc_checked(cap, 1u64, 0u64)
         let second = buf_alloc_checked(cap, 1u64, 0u64)
         assert first == b && second == a && cache_count(k) == 0u64
@@ -3314,13 +3322,18 @@ test "rt_prof_enable_counters and rt_prof_snapshot_allocs track scalar totals wi
     let prev_a: u64 = std.rt.atomic_load_at<u64>(a_slot, std.sync.Ordering.Acquire)
     let prev_b: u64 = std.rt.atomic_load_at<u64>(b_slot, std.sync.Ordering.Acquire)
     let prev_c: u64 = std.rt.atomic_load_at<u64>(c_slot, std.sync.Ordering.Acquire)
-    let prev_tls_flags: u64 = tls_get(TLS_FLAGS)
     let prev_tls_st: u64 = tls_get(TLS_PROF_STATE)
     let prev_fa: u64 = tls_get(TLS_PROF_FLUSHED_ALLOCS)
     let prev_fb: u64 = tls_get(TLS_PROF_FLUSHED_BYTES)
     let prev_fc: u64 = tls_get(TLS_PROF_FLUSHED_COPIES)
+    // Ensure sanitizer latch is settled before capturing restore state so a first-in-process
+    // test run under BLOOD_RT_SCRUB=1 never resets ROOT_SAN_ONCE/TLS_FLAGS back to 0 after
+    // spawning pool workers in section 7.
+    let _ = rt_sanitize_flags()
+    let settled_flags: u64 = tls_get(TLS_FLAGS)
     let prev_san: u32 = std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire)
     defer {
+        buf_flush()
         std.rt.atomic_store_at<u64>(ctl_slot, prev_ctl, std.sync.Ordering.Release)
         std.rt.atomic_store_at<u32>(lk_slot, prev_lk, std.sync.Ordering.Release)
         std.rt.atomic_store_at<u64>(em_slot, prev_em, std.sync.Ordering.Release)
@@ -3329,16 +3342,13 @@ test "rt_prof_enable_counters and rt_prof_snapshot_allocs track scalar totals wi
         std.rt.atomic_store_at<u64>(b_slot, prev_b, std.sync.Ordering.Release)
         std.rt.atomic_store_at<u64>(c_slot, prev_c, std.sync.Ordering.Release)
         restore_san_latch(prev_san)
-        tls_set(TLS_FLAGS, prev_tls_flags)
+        tls_set(TLS_FLAGS, settled_flags)
         tls_set(TLS_PROF_STATE, prev_tls_st)
         tls_set(TLS_PROF_FLUSHED_ALLOCS, prev_fa)
         tls_set(TLS_PROF_FLUSHED_BYTES, prev_fb)
         tls_set(TLS_PROF_FLUSHED_COPIES, prev_fc)
     }
 
-    // Ensure sanitizer latch is settled so rt_prof_try_late_init skips reading environ.
-    let _ = rt_sanitize_flags()
-    let settled_flags: u64 = tls_get(TLS_FLAGS)
     std.rt.atomic_store_at<u32>(lk_slot, 0u32, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(em_slot, 0u64, std.sync.Ordering.Release)
     std.rt.atomic_store_at<u64>(inf_slot, 0u64, std.sync.Ordering.SeqCst)
@@ -3471,6 +3481,9 @@ test "rt_prof_enable_counters and rt_prof_snapshot_allocs track scalar totals wi
 
     // 9. rt_sanitize_init recognizes PROF_CTL_COUNTERS without setting CACHE_PROF_SITES_ON,
     //    and marks incomplete only on foreign (non-owner, non-worker) threads.
+    //    Flush any cached blocks before temporarily installing a plain fake_latch so
+    //    scrubbed link encodings are never flushed under plain mode.
+    buf_flush()
     let fake_latch: u32 = CACHE_SAN_INIT.to_u32()
     std.rt.atomic_store_at<u32>(root_at(ROOT_SAN_ONCE), fake_latch, std.sync.Ordering.Release)
     tls_set(TLS_PROF_STATE, PROF_TLS_OWNER)

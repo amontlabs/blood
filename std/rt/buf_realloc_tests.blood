@@ -575,8 +575,8 @@ test "str_free_val caches extended classes 2..=14 inline in plain mode and deleg
     assert (rt_load_u64(ps, 8u64) & 0xFFFF_FFFF_FFFF_FE00u64) != 0u64
     assert cache_links_intact(ps) && cache_scrub_intact(ps, 2u64)
     assert rt_load_u8(ps, 16u64) == 0xDDu8 && rt_load_u8(ps, 63u64) == 0xDDu8
-    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
     buf_flush()
+    tls_set(TLS_FLAGS, CACHE_SAN_INIT)
 
     // Active site + live profiler: CACHE_PROF_SITES_ON is the only bit in CACHE_ALLOC_FAST_MASK
     // (CACHE_PROF_LIVE_ON sits outside it), so it alone makes str_plain_cache false; the slow path

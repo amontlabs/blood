@@ -339,14 +339,29 @@ pub fn alloc_size(k: u64) -> u64 {
     if k < 2u64 { BUF_CACHE_MIN << k } else if k < BUF_CACHE_CLASSES { buf_alloc_size_fast(k) } else { 0u64 }
 }
 
-/// Only in-block links are encoded, including the null tail. TLS and slab heads stay raw.
+/// Only in-block links are XOR-obfuscated when `BLOOD_RT_SCRUB` (`CACHE_SCRUB_ON`) is active;
+/// in plain release mode raw `next` pointers are stored so macOS `/usr/bin/leaks` traverses
+/// `%BufCacheExt` free lists natively without false-positive leak reports. TLS and slab heads
+/// always stay raw.
 @inline(always)
 @overflow(wrap)
-priv fn cache_encode_link(slot_addr: u64, next: u64) -> u64 { next ^ (slot_addr >> 12u64) }
+priv fn cache_encode_link(slot_addr: u64, next: u64) -> u64 {
+    if std.os.target_os() != 3u8 && (tls_get(TLS_FLAGS) & CACHE_SCRUB_ON) != 0u64 {
+        next ^ (slot_addr >> 12u64)
+    } else {
+        next
+    }
+}
 
 @inline(always)
 @overflow(wrap)
-priv fn cache_decode_link(slot_addr: u64, raw: u64) -> u64 { raw ^ (slot_addr >> 12u64) }
+priv fn cache_decode_link(slot_addr: u64, raw: u64) -> u64 {
+    if std.os.target_os() != 3u8 && (tls_get(TLS_FLAGS) & CACHE_SCRUB_ON) != 0u64 {
+        raw ^ (slot_addr >> 12u64)
+    } else {
+        raw
+    }
+}
 
 @inline(always)
 @overflow(wrap)

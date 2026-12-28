@@ -1928,3 +1928,141 @@ test "selectable_text honors host click count and resets on right/inactive click
     )
     assert (w.selected_text() ?? "") == ""
 }
+
+priv struct MenuApp { log: str, note: str, spoof: bool = false }
+
+priv fn draw_menu_app(s: MenuApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { v =>
+        v.selectable_text("log", s.log, ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.selectable_text("note", s.note, ui.SelectableSpec { w: .Fill, h: .Hug })
+        v.selectable_text("empty", "", ui.SelectableSpec { w: .Fill, h: .Fixed(20.0) })
+        v.text_box("plain", "Plain", .Fill, .Hug, ui.StyleId.none())
+        if s.spoof { v.describe(255u8, "") }
+        v.button("btn", "Button", Msg.BtnClick)
+    }
+}
+
+priv fn draw_menu_app_forbidden(_s: MenuApp, mut _v: ui.View<Msg>) { assert false }
+
+priv fn marked(a: ui.engine.Access, name: str) -> bool {
+    a.node(id_of(name)) is .Some(node) && (node.to_abi(0u32, 0u32).flags & ui.SELECTABLE_TEXT) != 0u8
+}
+
+/// Dispatches what a macOS secondary click sends for `id`: a focus request, then a menu key chord.
+priv fn menu_focus(mut w: ui.Scene<Msg>, mut app: MenuApp, id: ui.Id) {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_A11Y_ACTION
+        mods: ui.engine.A11Y_ACT_FOCUS
+        a: (id.bits & 0xFFFFFFFFu64).to_u32().to_i32()
+        b: (id.bits >> 32u64).to_u32().to_i32()
+        t_ns: 0u64
+    }
+    assert ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw_menu_app) { _, move _, move c => c }
+}
+
+priv fn menu_key(mut w: ui.Scene<Msg>, mut app: MenuApp, ch: i32) {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: ch, b: 0, t_ns: 0u64 }
+    assert ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw_menu_app) { _, move _, move c => c }
+}
+
+test "selectable_text tells the host which nodes are selectable and whether the focused one has a range, within the 64-byte A11yNode and 32-byte ImeCursor" {
+    assert std.mem.size_of<ui.engine.A11yNode>() == 64u64
+    assert std.mem.size_of<ui.ImeCursor>() == 32u64
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let app = MenuApp { log: "first log line", note: "second note" }
+    let w = ui.Scene.open<Msg>(32, 400.0, 240.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, draw_menu_app)
+    assert marked(w.a11y, "log") && marked(w.a11y, "note") && marked(w.a11y, "empty")
+    assert !marked(w.a11y, "plain") && !marked(w.a11y, "btn")
+    assert a11y_label_of(w.a11y, id_of("log")) == app.log && a11y_label_of(w.a11y, id_of("empty")) == ""
+    let ranged = ui.ImeCursor { text_range: 1u32, ..ui.ImeCursor.inactive() }
+    assert w.slab.shown.ime_cursor == ui.ImeCursor.inactive()
+
+    // A caret is not a range and a drag is; neither rebuilds the accessibility tree.
+    let diffs = w.a11y.diffs
+    let r = node_rect(w, id_of("log"))
+    w.input_with(mut app, ui.Input.Down { x: r.x + 2.0, y: r.y + 8.0 }, draw_menu_app_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, draw_menu_app_forbidden)
+    assert w.slab.shown.ime_cursor == ui.ImeCursor.inactive()
+    w.input_with(mut app, ui.Input.Move { x: r.x + 60.0, y: r.y + 8.0 }, draw_menu_app_forbidden) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: r.x + 60.0, y: r.y + 8.0 }, draw_menu_app_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, draw_menu_app_forbidden)
+    assert w.slab.shown.ime_cursor == ranged
+    assert w.a11y.diffs == diffs
+
+    // The range survives a relayout, and moving focus to another block ends it.
+    w.input_with(mut app, ui.Input.Resize { width: 300.0, height: 240.0 }, draw_menu_app_forbidden) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, draw_menu_app_forbidden)
+    assert w.slab.shown.ime_cursor == ranged
+    menu_focus(mut w, mut app, id_of("note"))
+    let _ = w.step_with(app, mut sh, text, draw_menu_app_forbidden)
+    assert w.slab.shown.ime_cursor == ui.ImeCursor.inactive()
+
+    // Apps cannot mark other nodes through View.describe.
+    app.spoof = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, text, draw_menu_app)
+    assert !marked(w.a11y, "plain")
+    assert w.a11y.node(id_of("plain")) is .Some(plain) && (plain.flags & ui.READ_ONLY) == ui.READ_ONLY
+}
+
+test "selectable_text context menu Copy and Select All target the clicked block, focusing it and moving the selection off any other" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let app = MenuApp { log: "first log line", note: "second note" }
+    let w = ui.Scene.open<Msg>(32, 400.0, 240.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, draw_menu_app)
+
+    // Nothing focused: a click on "log" focuses it, and Select All then Copy take exactly its text.
+    w.clipboard = "kept"
+    menu_focus(mut w, mut app, id_of("log"))
+    assert w.eph.focus == id_of("log")
+    assert w.selected_text() is .None && w.clipboard == "kept"
+    menu_key(mut w, mut app, 97)
+    assert w.selected_text() == .Some(app.log.clone())
+    menu_key(mut w, mut app, 99)
+    assert w.clipboard == app.log
+
+    // A click on the block that already holds a range asks for no focus, so Copy keeps the range.
+    let r = node_rect(w, id_of("log"))
+    w.input_with(mut app, ui.Input.Down { x: r.x + 2.0, y: r.y + 8.0 }, draw_menu_app) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Move { x: r.x + 60.0, y: r.y + 8.0 }, draw_menu_app) { _, move _, move c => c }
+    w.input_with(mut app, ui.Input.Up { x: r.x + 60.0, y: r.y + 8.0 }, draw_menu_app) { _, move _, move c => c }
+    let _ = w.step_with(app, mut sh, text, draw_menu_app)
+    let part = w.selected_text() ?? ""
+    assert part.len() > 0u64 && part.len() < app.log.len()
+    menu_key(mut w, mut app, 99)
+    assert w.clipboard == part
+
+    // A click on another block drops that range first, so nothing of "log" can be copied from it.
+    menu_focus(mut w, mut app, id_of("note"))
+    assert w.eph.focus == id_of("note") && w.selected_text() is .None
+    menu_key(mut w, mut app, 99)
+    assert w.clipboard == part
+    menu_key(mut w, mut app, 97)
+    menu_key(mut w, mut app, 99)
+    assert w.clipboard == app.note
+
+    // Select All on empty text selects nothing and Copy leaves the clipboard alone.
+    menu_focus(mut w, mut app, id_of("empty"))
+    menu_key(mut w, mut app, 97)
+    menu_key(mut w, mut app, 99)
+    assert w.selected_text() is .None && w.clipboard == app.note
+}
+
+test "ShellCore.ime_cancelled resends a selected text range or an active field after a composition cancel" {
+    let core = ui.engine.ShellCore.new(0u64, ui.tokens.Theme.Light)
+    core.cancel_ime = true
+    core.ime_cursor = ui.ImeCursor { text_range: 1u32, ..ui.ImeCursor.inactive() }
+    core.ime_cancelled()
+    assert !core.cancel_ime && core.ime_dirty
+    core.ime_cursor = ui.ImeCursor.at(ui.Rect.new(1.0, 2.0, 1.5, 16.0), 0u32, 0u32)
+    core.ime_cancelled()
+    assert core.ime_dirty
+    core.ime_cursor = ui.ImeCursor.inactive()
+    core.ime_cancelled()
+    assert !core.ime_dirty
+}

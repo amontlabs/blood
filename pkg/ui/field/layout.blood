@@ -142,7 +142,7 @@ pub fn TextField.ime_cursor(f: TextField, viewport: ui.Rect) -> ui.ImeCursor {
     let lo = ui.edit_utf16(f.value, 0, f.value.len, s.start())
     let hi = if s.empty() { lo } else { ui.edit_utf16(f.value, 0, f.value.len, s.end()) }
     ui.ImeCursor { x: viewport.x + f.caret_x(), y: viewport.y, w: 1.5, h: viewport.h,
-        sel_start: lo, sel_end: hi, active: 1, pad: 0 }
+        sel_start: lo, sel_end: hi, active: 1, text_range: 0 }
 }
 
 /// Builds a host `TextContext` snapshot for standalone `TextField` callers.

@@ -1643,9 +1643,11 @@ static UiA11yElement *a11y_view_hit_element(
             depth + 1u);
         if (hit) return hit;
     }
-    // Let static text labels (such as inline shortcut hints drawn over a field) fall through.
-    if (el.roleRaw == UI_A11Y_ROLE_LABEL) return nil;
-    if (![el isAccessibilityElement] && el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return nil;
+    // Let static text labels (such as inline shortcut hints drawn over a field) fall through,
+    // except selectable text, which takes clicks itself.
+    bool selectable = (el.flagsRaw & UI_A11Y_FLAG_SELECTABLE_TEXT) != 0u;
+    if (el.roleRaw == UI_A11Y_ROLE_LABEL && !selectable) return nil;
+    if (![el isAccessibilityElement] && el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD && !selectable) return nil;
     NSRect visible = [st viewFrameForElement:el];
     if (has_clip) {
         visible = NSIntersectionRect(visible, clip_rect);
@@ -1656,14 +1658,13 @@ static UiA11yElement *a11y_view_hit_element(
     return el;
 }
 
-bool ui_mac_a11y_text_field_at(
+bool ui_mac_a11y_text_at(
     UiMacA11y *a, float view_x, float view_y,
     const float *covering_overlay_xywh,
-    uint64_t *out_node_id, bool *out_focused, bool *out_read_only
+    UiMacTextHit *out
 ) {
-    if (out_node_id) *out_node_id = 0uLL;
-    if (out_focused) *out_focused = false;
-    if (out_read_only) *out_read_only = false;
+    if (!out) return false;
+    *out = (UiMacTextHit){ 0 };
     UiA11yStore *st = store_of(a);
     if (!st || !isfinite(view_x) || !isfinite(view_y)) return false;
     bool has_overlay = false;
@@ -1688,11 +1689,17 @@ bool ui_mac_a11y_text_field_at(
             0u);
         if (hit) break;
     }
-    if (!hit || hit.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return false;
+    if (!hit) return false;
+    bool selectable = (hit.flagsRaw & UI_A11Y_FLAG_SELECTABLE_TEXT) != 0u;
+    if (hit.roleRaw != UI_A11Y_ROLE_TEXT_FIELD && !selectable) return false;
     if ((hit.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return false;
-    if (out_node_id) *out_node_id = hit.nodeId;
-    if (out_focused) *out_focused = (st.focusId != 0uLL && st.focusId == hit.nodeId);
-    if (out_read_only) *out_read_only = ((hit.flagsRaw & UI_A11Y_FLAG_READ_ONLY) != 0u);
+    *out = (UiMacTextHit){
+        .node_id = hit.nodeId,
+        .focused = st.focusId != 0uLL && st.focusId == hit.nodeId,
+        .read_only = (hit.flagsRaw & UI_A11Y_FLAG_READ_ONLY) != 0u,
+        .selectable = selectable,
+        .has_text = hit.labelText.length > 0,
+    };
     return true;
 }
 

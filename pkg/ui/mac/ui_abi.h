@@ -75,10 +75,19 @@ void      *ui_mac_a11y_root_children(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);
 bool       ui_mac_a11y_claims_view(UiMacA11y *a, void *ns_view);
-bool       ui_mac_a11y_text_field_at(
+// Text under a secondary click: an enabled text field, or a View.selectable_text node when
+// `selectable`, whose text is non-empty when `has_text`.
+typedef struct UiMacTextHit {
+    uint64_t node_id;
+    bool     focused;
+    bool     read_only;
+    bool     selectable;
+    bool     has_text;
+} UiMacTextHit;
+bool       ui_mac_a11y_text_at(
     UiMacA11y *a, float view_x, float view_y,
     const float *covering_overlay_xywh,
-    uint64_t *out_node_id, bool *out_focused, bool *out_read_only
+    UiMacTextHit *out
 );
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
 void       ui_mac_a11y_detach(UiMacA11y *a);

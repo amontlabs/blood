@@ -339,6 +339,14 @@ pub fn ShellCore.close_host(mut c: ui.engine.ShellCore) -> bool needs { ui.Windo
 @budget(max_heap_allocs: 0)
 pub fn ShellCore.host_handle(c: ui.engine.ShellCore) -> u64 { c.handle }
 
+/// Records that the host took an inactive cursor to cancel composition. The current cursor is then
+/// sent again when it says anything more, such as an active field or a selected text range.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.ime_cancelled(mut c: ui.engine.ShellCore) {
+    c.cancel_ime = false
+    c.ime_dirty = c.ime_cursor != ui.ImeCursor.inactive()
+}
+
 /// Grow for a new high-water mark before entering the zero-allocation encoder.
 pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown, kind: ui.engine.FrameKind) {
     c.cancel_ime = c.cancel_ime || shown.cancel_ime

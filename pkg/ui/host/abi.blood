@@ -199,6 +199,8 @@ pub const TEXT_CTX_CAN_REDO: u32 = 4u32
 /// Committed IME cursor snapshot matching `UiImeCursor` in `ui_host_abi.h`:
 /// 32 bytes, align 4, zero implicit padding. Answered synchronously by OS IME candidate queries
 /// (`firstRectForCharacterRange:` / `selectedRange` / Wayland `set_cursor_rectangle`) without touching `mut App`.
+/// `text_range` is 1 while the focused node is a `View.selectable_text` with a non-empty selection;
+/// such a cursor is never `active`, since that text takes no input.
 @repr(C, nopad) @derive(Eq, Show, std.Default, abi.C, Copy)
 pub struct ImeCursor {
     x: f32
@@ -208,19 +210,19 @@ pub struct ImeCursor {
     sel_start: u32
     sel_end: u32
     active: u32
-    pad: u32
+    text_range: u32
 }
 
 @budget(max_heap_allocs: 0)
 pub fn ImeCursor.inactive() -> ui.ImeCursor {
-    ui.ImeCursor { x: 0.0, y: 0.0, w: 0.0, h: 0.0, sel_start: 0u32, sel_end: 0u32, active: 0u32, pad: 0u32 }
+    ui.ImeCursor { x: 0.0, y: 0.0, w: 0.0, h: 0.0, sel_start: 0u32, sel_end: 0u32, active: 0u32, text_range: 0u32 }
 }
 
 @budget(max_heap_allocs: 0)
 pub fn ImeCursor.at(rect: ui.Rect, sel_start: u32, sel_end: u32) -> ui.ImeCursor {
     let s = if sel_start <= sel_end { sel_start } else { sel_end }
     let e = if sel_start <= sel_end { sel_end } else { sel_start }
-    ui.ImeCursor { x: rect.x, y: rect.y, w: rect.w, h: rect.h, sel_start: s, sel_end: e, active: 1u32, pad: 0u32 }
+    ui.ImeCursor { x: rect.x, y: rect.y, w: rect.w, h: rect.h, sel_start: s, sel_end: e, active: 1u32, text_range: 0u32 }
 }
 
 /// Focused-field text context snapshot matching `UiTextContext` in `ui_host_abi.h`:

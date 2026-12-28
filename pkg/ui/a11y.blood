@@ -109,6 +109,9 @@ pub const SELECTED: u8 = 4u8
 pub const DISABLED: u8 = 8u8
 pub const SELECTABLE: u8 = 16u8
 pub const READ_ONLY: u8 = 32u8
+/// Set by the engine, and ignored in `View.describe`, on a `View.selectable_text` node so a host can
+/// offer `Copy` and `Select All` over it. Such a node's label is empty exactly when its text is.
+pub const SELECTABLE_TEXT: u8 = 64u8
 
 /// Semantic landmark kind carried in `A11yNode.pos_in_set` on `Role.Group` nodes (`set_size == 0`)
 /// for VoiceOver's Landmarks rotor without growing `A11yNode`.
@@ -946,6 +949,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_dialog = false
         let is_draggable = false
         let is_input_handler = false
+        let is_selectable = false
         let field_label = Option<(u32, u32)>.None
         let explicit_role = Option<ui.engine.Role>.None
         let heading_level: u8 = 0u8
@@ -968,11 +972,12 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_dialog = is_dialog || mk.is_dialog
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_handler
+                is_selectable = is_selectable || mk.selectable_text
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
                 if mk.a11y_role is .Some(er) { explicit_role = .Some(er) }
                 if mk.heading_level > 0u8 { heading_level = mk.heading_level }
                 if !(mk.landmark_kind is ui.Landmark.None) { landmark_kind = mk.landmark_kind }
-                flags = flags | mk.flags
+                flags = flags | (mk.flags & (255u8 ^ ui.SELECTABLE_TEXT))
                 if mk.value_len > 0u32 {
                     vat = mk.value_at
                     vlen = mk.value_len
@@ -1041,6 +1046,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 a.active_stacks.truncate(a.active_stacks.len() - 1u64)
             }
         }
+        // Empty text named by a landmark label would read as text to select, so it stays unmarked.
+        if is_selectable && (decl.text_len[i] > 0u32 || albl_len == 0u32) { flags |= ui.SELECTABLE_TEXT }
         if i < disabled_until { flags |= ui.DISABLED }
         else if (flags & ui.DISABLED) != 0 { disabled_until = decl.end[i].to_u64() }
         let seat: Seat = if a.seat.len() == 0 { .Plain } else { a.seat[i] }

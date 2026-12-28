@@ -1500,6 +1500,8 @@ pub struct SelectableSpec {
 /// Hovering shows an I-beam cursor (`PointerCursor.Text`), Tab traversal skips the node,
 /// accessibility keeps `Role.Label` (static text) with the full untruncated string, selection
 /// survives relayout without re-running `draw`, and changing the node's text clears selection.
+/// On macOS a right-click or `Ctrl+left-click` opens a native `Copy` / `Select All` menu, so that
+/// click reaches no `View.on_input` handler; `View.decorative()` and `DISABLED` nodes have no menu.
 pub fn View.selectable_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, spec: ui.SelectableSpec) {
     let node = put_styled(mut v, key, ui.engine.Kind.Text, spec.w, spec.h, 0.0, Option<u32>.None, text, spec.style)
     v.decl.has_routes = true

@@ -1045,6 +1045,9 @@ fn refresh_selectable_chrome_with<T: ui.engine.TextSystem>(
         && prev.select_cache.len() == prev.select_nodes.len()
     let _ = reconcile_text_selection(decl, shown, mut eph)
     if !decl.has_selectable { return }
+    if eph.text_sel is .Some(sel) && sel.anchor != sel.focus && sel.id == eph.focus {
+        shown.ime_cursor = ui.ImeCursor { text_range: 1u32, ..ui.ImeCursor.inactive() }
+    }
     let n = decl.len()
     let view = decl.bytes.view_of()
     let prev_node = ui.NO_NODE

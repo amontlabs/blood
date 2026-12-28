@@ -1324,8 +1324,7 @@ priv fn flush_overlay_hits(mut sh: ui.Window) needs { ui.WindowHost } {
 @budget(max_heap_allocs: 0)
 priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     if sh.core.cancel_ime && sh.set_ime_cursor(ui.ImeCursor.inactive()) {
-        sh.core.cancel_ime = false
-        sh.core.ime_dirty = sh.core.ime_cursor.active != 0u32
+        sh.core.ime_cancelled()
     }
     if sh.core.ime_dirty && sh.set_ime_cursor(sh.core.ime_cursor) {
         sh.core.ime_dirty = false

@@ -164,13 +164,15 @@
 #define UI_A11Y_LANDMARK_COMPLEMENTARY 5u
 #define UI_A11Y_LANDMARK_CONTENT_INFO  6u
 #define UI_A11Y_LANDMARK_BANNER        7u
-// UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
+// UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY/
+// SELECTABLE_TEXT.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
 #define UI_A11Y_FLAG_SELECTED 4u
 #define UI_A11Y_FLAG_DISABLED 8u
 #define UI_A11Y_FLAG_SELECTABLE 16u
 #define UI_A11Y_FLAG_READ_ONLY 32u
+#define UI_A11Y_FLAG_SELECTABLE_TEXT 64u
 
 // Per-window UTF-8 IME preedit/commit staging buffer capacity in bytes (matches pkg/ui/ui_ime.h).
 #ifndef UI_IME_BUF_CAP

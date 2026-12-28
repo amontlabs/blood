@@ -2518,7 +2518,11 @@ static void ui_metal_view_push_edit_key(uint64_t handle, uint32_t mods, int32_t 
     if (wake) post_wakeup_event();
 }
 
+// Enablement of the secondary-click menu. `selectable` marks read-only View.selectable_text,
+// whose menu holds only Copy and Select All.
 typedef struct UiFieldContextState {
+    bool selectable;
+    bool has_text;
     bool active;
     bool editable;
     bool has_selection;
@@ -2602,6 +2606,17 @@ static NSMenu *ui_mac_build_field_context_menu(uint64_t handle, UiFieldContextSt
     target.shellHandle = handle;
     menu.menuTarget = target;
 
+    if (st.selectable) {
+        NSMenuItem *copyText = [menu addItemWithTitle:@"Copy" action:@selector(fieldMenuCopy:) keyEquivalent:@""];
+        copyText.target = target;
+        copyText.enabled = (st.active && st.has_selection) ? YES : NO;
+
+        NSMenuItem *selectAllText = [menu addItemWithTitle:@"Select All" action:@selector(fieldMenuSelectAll:) keyEquivalent:@""];
+        selectAllText.target = target;
+        selectAllText.enabled = (st.active && st.has_text) ? YES : NO;
+        return menu;
+    }
+
     NSMenuItem *cutItem = [menu addItemWithTitle:@"Cut" action:@selector(fieldMenuCut:) keyEquivalent:@""];
     cutItem.target = target;
     cutItem.enabled = (st.active && st.editable && !st.composing && st.has_selection) ? YES : NO;
@@ -2657,9 +2672,11 @@ static void present_field_context_menu(NSMenu *menu, NSEvent *e, NSView *mv, uin
     }
 }
 
-// Queries whether view-local `view_pt` lies over an unoccluded, enabled Blood text field and
-// builds its context-menu enablement state. Reads overlay/IME state under `s->mu` first,
-// releases `s->mu`, and then queries `s->a11y` under `s->a11y_mu` (never holding both locks).
+// Queries whether view-local `view_pt` lies over an unoccluded, enabled Blood text field or
+// View.selectable_text node and builds its context-menu enablement state. `out_focus_node_id` is
+// the node the menu's key chords need focused first, or 0 when it already is. Reads overlay/IME
+// state under `s->mu` first, releases `s->mu`, and then queries `s->a11y` under `s->a11y_mu`
+// (never holding both locks).
 static bool shell_query_field_context(
     MacShell *s, NSPoint view_pt, UiFieldContextState *out_state, uint64_t *out_focus_node_id
 ) {
@@ -2699,22 +2716,19 @@ static bool shell_query_field_context(
     pthread_mutex_unlock(&s->mu);
 
     uint64_t a11y_nodes = 0uLL;
-    uint64_t field_id = 0uLL;
-    bool field_focused = false;
-    bool field_read_only = false;
-    bool hit_field = false;
+    UiMacTextHit hit = { 0 };
+    bool hit_text = false;
 
     pthread_mutex_lock(&s->a11y_mu);
     if (s->a11y) {
         a11y_nodes = ui_mac_a11y_node_count(s->a11y);
-        hit_field = ui_mac_a11y_text_field_at(
+        hit_text = ui_mac_a11y_text_at(
             s->a11y, (float)view_pt.x, (float)view_pt.y,
-            has_covering_ov ? covering_ov : NULL,
-            &field_id, &field_focused, &field_read_only);
+            has_covering_ov ? covering_ov : NULL, &hit);
     }
     pthread_mutex_unlock(&s->a11y_mu);
 
-    if (!hit_field && a11y_nodes == 0uLL && cur.active != 0u) {
+    if (!hit_text && a11y_nodes == 0uLL && cur.active != 0u) {
         double cw = (cur.w > 0.0f) ? (double)cur.w : 1.5;
         double ch = (cur.h > 0.0f) ? (double)cur.h : 0.0;
         NSRect caret_r = NSMakeRect((CGFloat)((double)cur.x * ui_sc),
@@ -2726,18 +2740,28 @@ static bool shell_query_field_context(
                          (CGFloat)covering_ov[2], (CGFloat)covering_ov[3])
             : NSZeroRect;
         if (NSPointInRect(view_pt, caret_r) && (!has_covering_ov || NSContainsRect(ov_r, caret_r))) {
-            hit_field = true;
-            field_focused = true;
-            field_read_only = false;
-            field_id = 0uLL;
+            hit_text = true;
+            hit = (UiMacTextHit){ .focused = true };
         }
     }
-    if (!hit_field) return false;
+    if (!hit_text) return false;
+
+    *out_focus_node_id = hit.focused ? 0uLL : hit.node_id;
+    if (hit.selectable) {
+        // `text_range` describes the focused node, so an unfocused one has nothing to copy yet.
+        *out_state = (UiFieldContextState){
+            .selectable = true,
+            .has_text = hit.has_text,
+            .active = true,
+            .has_selection = hit.focused && cur.text_range != 0u,
+        };
+        return true;
+    }
 
     bool has_pb = mac_pasteboard_has_string();
-    if (field_focused) {
+    if (hit.focused) {
         bool ime_active = (cur.active != 0u);
-        bool editable = !field_read_only;
+        bool editable = !hit.read_only;
         bool composing = ime_active && (preedit_len > 0u);
         bool has_sel = ime_active && !composing && (cur.sel_start != cur.sel_end);
         *out_state = (UiFieldContextState){
@@ -2747,16 +2771,14 @@ static bool shell_query_field_context(
             .composing = composing,
             .has_pasteboard = has_pb,
         };
-        *out_focus_node_id = 0uLL;
     } else {
         *out_state = (UiFieldContextState){
             .active = true,
-            .editable = !field_read_only,
+            .editable = !hit.read_only,
             .has_selection = false,
             .composing = false,
             .has_pasteboard = has_pb,
         };
-        *out_focus_node_id = field_id;
     }
     return true;
 }
@@ -5453,7 +5475,7 @@ static uint64_t blood_ui_poll_impl(
                             }
                         }
                         if (handled_field_menu) {
-                            // Context menu already shown for Ctrl+left-click on Blood text field.
+                            // Context menu already shown for Ctrl+left-click on Blood text.
                         } else if (over_overlay) {
                             // Route clicks on an active Blood overlay straight to Blood without
                             // forwarding to AppKit so they never leak through to occluded sibling NSViews.
@@ -11018,6 +11040,204 @@ bool ui_shell_test_secondary_click(void) {
         [test_pb releaseGlobally];
         if (chrome_probe) [chrome_probe removeFromSuperview];
         [sib removeFromSuperview];
+        [win orderOut:nil];
+        if (!async_wake_clear_inbox(h)) ok = false;
+        blood_ui_close(h);
+        return ok;
+    }
+}
+
+// Posts one secondary click (right button, or Ctrl+left-click) at view-local `(vx, vy)` and
+// returns the events it leaves for Blood.
+static uint64_t post_secondary_click(
+    uint64_t h, NSWindow *win, NSView *mv, CGFloat vx, CGFloat vy, bool ctrl_left,
+    HostEvent *out, uint64_t cap
+) {
+    NSPoint at = [mv convertPoint:NSMakePoint(vx, vy) toView:nil];
+    NSEventModifierFlags flags = ctrl_left ? NSEventModifierFlagControl : 0;
+    NSEventType types[2] = {
+        ctrl_left ? NSEventTypeLeftMouseDown : NSEventTypeRightMouseDown,
+        ctrl_left ? NSEventTypeLeftMouseUp : NSEventTypeRightMouseUp,
+    };
+    for (int i = 0; i < 2; i++) {
+        [NSApp postEvent:[NSEvent mouseEventWithType:types[i] location:at modifierFlags:flags
+                                           timestamp:0.0 windowNumber:win.windowNumber context:nil
+                                         eventNumber:60 + i clickCount:1 pressure:1.0]
+                 atStart:NO];
+    }
+    return blood_ui_poll(h, 0, out, cap);
+}
+
+// Secondary clicks over View.selectable_text open a menu of only Copy and Select All, focus the
+// clicked block first when another node has focus, and respect overlays, clips and DISABLED.
+bool ui_shell_test_selectable_context_menu(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "selectable_menu failed: not on main thread\n");
+        return false;
+    }
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (!NSApp) return false;
+        const char title[] = "selectable-menu";
+        uint64_t h = blood_ui_open(320, 300, (const uint8_t *)title, sizeof(title) - 1,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return false;
+        NSWindow *win = nil;
+        NSView *mv = nil;
+        {
+            BORROW_SHELL(ms, h);
+            if (ms) {
+                win = ms->window;
+                mv = ms->metal_view;
+            }
+        }
+        if (!win || !mv) {
+            blood_ui_close(h);
+            return false;
+        }
+        win.alphaValue = 0.0;
+        [win setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+        [win orderBack:nil];
+
+        // 28 pt rows from y=36, 36 pt apart, below the titlebar strip. 500 has focus, 503 has no
+        // text, 506 is an ordinary label, 508 is scrolled above its viewport 507 and 509 is inside.
+        const uint8_t words[] = "text";
+        enum { ROWS = 10 };
+        const UiA11yNode rows[ROWS] = {
+            { .id = 500uLL, .x = 10.0f, .y = 36.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+            { .id = 501uLL, .x = 10.0f, .y = 72.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+            { .id = 502uLL, .x = 10.0f, .y = 108.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+            { .id = 503uLL, .x = 10.0f, .y = 144.0f, .w = 140.0f, .h = 28.0f, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+            { .id = 504uLL, .x = 10.0f, .y = 180.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT | UI_A11Y_FLAG_DISABLED },
+            { .id = 505uLL, .x = 10.0f, .y = 216.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .pos_in_set = 2u, .role = UI_A11Y_ROLE_HEADING, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+            { .id = 506uLL, .x = 10.0f, .y = 252.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL },
+            { .id = 507uLL, .x = 170.0f, .y = 180.0f, .w = 140.0f, .h = 60.0f, .role = UI_A11Y_ROLE_SCROLL_VIEW },
+            { .id = 508uLL, .parent = 507uLL, .x = 0.0f, .y = -40.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+            { .id = 509uLL, .parent = 507uLL, .x = 0.0f, .y = 8.0f, .w = 140.0f, .h = 28.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT },
+        };
+        bool ok = blood_ui_a11y_update(h, rows, ROWS, NULL, 0u, words, 4u, 500uLL, 1u) != 0u;
+        const UiImeCursor range = { .text_range = 1u };
+        if (blood_ui_set_ime_cursor(h, &range, 1u) == 0u) ok = false;
+        HostEvent evs[16];
+        for (int i = 0; i < 8; i++) {
+            if (blood_ui_poll(h, 0, evs, 16) == 0u) break;
+        }
+
+        // The menu has no Paste item, so opening it must not even query the pasteboard.
+        UiPasteboardProbe *pb_probe = [[UiPasteboardProbe alloc] init];
+        pb_probe.hasString = YES;
+        g_test_context_pasteboard = pb_probe;
+        g_test_captured_context_menu = nil;
+        tl_test_context_menu_count = 0u;
+        tl_test_capture_context_menu = true;
+
+        const struct {
+            const char *name;
+            CGFloat x, y;
+            bool ctrl_left, menu, copy, all;
+            uint64_t focus;
+        } clicks[] = {
+            { "focused range", 50.0, 50.0, false, true, true, true, 0uLL },
+            { "focused range ctrl-click", 50.0, 50.0, true, true, true, true, 0uLL },
+            { "unfocused while another has a range", 50.0, 86.0, false, true, false, true, 501uLL },
+            { "unfocused text", 50.0, 122.0, false, true, false, true, 502uLL },
+            { "unfocused text ctrl-click", 50.0, 122.0, true, true, false, true, 502uLL },
+            { "empty text", 50.0, 158.0, false, true, false, false, 503uLL },
+            { "disabled text", 50.0, 194.0, false, false, false, false, 0uLL },
+            { "selectable heading", 50.0, 230.0, false, true, false, true, 505uLL },
+            { "ordinary label", 50.0, 266.0, false, false, false, false, 0uLL },
+            { "scrolled out", 200.0, 154.0, false, false, false, false, 0uLL },
+            { "inside viewport", 200.0, 202.0, false, true, false, true, 509uLL },
+        };
+        for (size_t c = 0; ok && c < sizeof(clicks) / sizeof(clicks[0]); c++) {
+            uint32_t before = tl_test_context_menu_count;
+            g_test_captured_context_menu = nil;
+            uint64_t n = post_secondary_click(h, win, mv, clicks[c].x, clicks[c].y, clicks[c].ctrl_left, evs, 16);
+            uint64_t focus = 0uLL;
+            bool pressed = false;
+            for (uint64_t i = 0; i < n; i++) {
+                if (evs[i].kind == 4u || evs[i].kind == 5u) pressed = true;
+                if (evs[i].kind == UI_EV_A11Y_ACTION && evs[i].mods == UI_A11Y_ACT_FOCUS) {
+                    focus = (uint64_t)(uint32_t)evs[i].a | ((uint64_t)(uint32_t)evs[i].b << 32);
+                }
+            }
+            NSMenu *m = g_test_captured_context_menu;
+            NSMenuItem *copy = m ? find_menu_item_title(m, @"Copy") : nil;
+            NSMenuItem *all = m ? find_menu_item_title(m, @"Select All") : nil;
+            bool shape = clicks[c].menu
+                ? (m && m.numberOfItems == 2 && copy && all && !m.allowsContextMenuPlugIns
+                   && copy.enabled == clicks[c].copy && all.enabled == clicks[c].all)
+                : m == nil;
+            if (!shape || tl_test_context_menu_count - before != (clicks[c].menu ? 1u : 0u)
+                || pressed == clicks[c].menu || focus != clicks[c].focus) {
+                fprintf(stderr, "selectable_menu failed: %s menu=%d items=%d copy=%d all=%d pressed=%d focus=%llu\n",
+                        clicks[c].name, m ? 1 : 0, m ? (int)m.numberOfItems : 0, copy.enabled, all.enabled,
+                        pressed ? 1 : 0, (unsigned long long)focus);
+                ok = false;
+                break;
+            }
+            if (clicks[c].copy && !invoke_menu_item_and_expect_key(h, m, @"Copy", UI_MOD_CMD, 'c', 0)) ok = false;
+            if (ok && clicks[c].all && !invoke_menu_item_and_expect_key(h, m, @"Select All", UI_MOD_CMD, 'a', 0)) ok = false;
+        }
+
+        // Without a range, the focused text can only be selected.
+        const UiImeCursor caret = { 0 };
+        if (ok && blood_ui_set_ime_cursor(h, &caret, 1u) == 0u) ok = false;
+        if (ok) {
+            g_test_captured_context_menu = nil;
+            (void)post_secondary_click(h, win, mv, 50.0, 50.0, false, evs, 16);
+            NSMenu *m = g_test_captured_context_menu;
+            NSMenuItem *copy = m ? find_menu_item_title(m, @"Copy") : nil;
+            NSMenuItem *all = m ? find_menu_item_title(m, @"Select All") : nil;
+            if (!copy || !all || copy.enabled || !all.enabled) {
+                fprintf(stderr, "selectable_menu failed: focused caret copy=%d all=%d\n", copy.enabled, all.enabled);
+                ok = false;
+            }
+        }
+
+        // A popover over the right half of 500 hides it there and serves its own selectable text,
+        // whichever of the two comes first in the tree. The left half of 500 stays reachable.
+        ClipRect popover = { .rect = { 80.0f, 36.0f, 120.0f, 60.0f } };
+        if (ok && blood_ui_set_overlay_hits(h, &popover, 1u, 1u) == 0u) ok = false;
+        const UiA11yNode base = rows[0];
+        const UiA11yNode group = { .id = 600uLL, .x = 80.0f, .y = 36.0f, .w = 120.0f, .h = 60.0f, .role = UI_A11Y_ROLE_GROUP };
+        const UiA11yNode text = { .id = 601uLL, .parent = 600uLL, .x = 20.0f, .y = 4.0f, .w = 90.0f, .h = 20.0f, .label_len = 4u, .role = UI_A11Y_ROLE_LABEL, .flags = UI_A11Y_FLAG_SELECTABLE_TEXT };
+        const uint64_t all_ids[12] = { 500uLL, 501uLL, 502uLL, 503uLL, 504uLL, 505uLL, 506uLL, 507uLL, 508uLL, 509uLL, 600uLL, 601uLL };
+        for (int order = 0; ok && order < 2; order++) {
+            const UiA11yNode trees[2][3] = { { base, group, text }, { group, text, base } };
+            (void)blood_ui_a11y_update(h, NULL, 0u, all_ids, 12u, NULL, 0u, 500uLL, 1u);
+            if (blood_ui_a11y_update(h, trees[order], 3u, NULL, 0u, words, 4u, 500uLL, 1u) == 0u) {
+                ok = false;
+                break;
+            }
+            const struct { CGFloat x; bool menu; uint64_t focus; } at[3] = {
+                { 40.0, true, 0uLL }, { 90.0, false, 0uLL }, { 130.0, true, 601uLL },
+            };
+            for (int k = 0; ok && k < 3; k++) {
+                uint32_t before = tl_test_context_menu_count;
+                uint64_t n = post_secondary_click(h, win, mv, at[k].x, 50.0, false, evs, 16);
+                uint64_t focus = 0uLL;
+                for (uint64_t i = 0; i < n; i++) {
+                    if (evs[i].kind == UI_EV_A11Y_ACTION && evs[i].mods == UI_A11Y_ACT_FOCUS) {
+                        focus = (uint64_t)(uint32_t)evs[i].a | ((uint64_t)(uint32_t)evs[i].b << 32);
+                    }
+                }
+                if (tl_test_context_menu_count - before != (at[k].menu ? 1u : 0u) || focus != at[k].focus) {
+                    fprintf(stderr, "selectable_menu failed: popover order=%d x=%.0f menus=%u focus=%llu\n",
+                            order, at[k].x, tl_test_context_menu_count - before, (unsigned long long)focus);
+                    ok = false;
+                }
+            }
+        }
+
+        if (pb_probe.availCalls != 0 || pb_probe.readCalls != 0) {
+            fprintf(stderr, "selectable_menu failed: pasteboard queried avail=%d read=%d\n",
+                    pb_probe.availCalls, pb_probe.readCalls);
+            ok = false;
+        }
+        tl_test_capture_context_menu = false;
+        g_test_captured_context_menu = nil;
+        g_test_context_pasteboard = nil;
         [win orderOut:nil];
         if (!async_wake_clear_inbox(h)) ok = false;
         blood_ui_close(h);

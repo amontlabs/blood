@@ -88,7 +88,7 @@ typedef struct ImeCursor {
     uint32_t sel_start;
     uint32_t sel_end;
     uint32_t active;
-    uint32_t pad;
+    uint32_t text_range;
 } ImeCursor;
 _Static_assert(sizeof(ImeCursor) == 32, "ImeCursor: size");
 _Static_assert(_Alignof(ImeCursor) == 4, "ImeCursor: align");
@@ -99,7 +99,7 @@ _Static_assert(offsetof(ImeCursor, h) == 12, "ImeCursor.h: offset");
 _Static_assert(offsetof(ImeCursor, sel_start) == 16, "ImeCursor.sel_start: offset");
 _Static_assert(offsetof(ImeCursor, sel_end) == 20, "ImeCursor.sel_end: offset");
 _Static_assert(offsetof(ImeCursor, active) == 24, "ImeCursor.active: offset");
-_Static_assert(offsetof(ImeCursor, pad) == 28, "ImeCursor.pad: offset");
+_Static_assert(offsetof(ImeCursor, text_range) == 28, "ImeCursor.text_range: offset");
 
 typedef struct TextContext {
     uint64_t id;

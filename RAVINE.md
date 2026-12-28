@@ -1,6 +1,8 @@
 # Ravine fork of Blood
 
-`amontlabs/blood` is Ravine's fork of [Blood](https://github.com/anomalyco/blood) and tracks upstream releases starting at `v0.0.22`. The default `ravine` branch carries a minimal set of general `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and `std/rt` fixes with ready-to-submit `pr/<topic>` branches prepared against `anomalyco/blood` `dev`, plus zero Ravine-specific engine hooks (Ravine-specific macOS integrations live outside this fork in Ravine's own repository).
+`amontlabs/blood` is Ravine's fork of [Blood](https://github.com/anomalyco/blood) and tracks upstream releases starting at `v0.0.22`. The default `ravine` branch carries Ravine's general-purpose `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and `std/rt` enhancements and fixes on top of `v0.0.22`, tracked per commit below with standalone `pr/<topic>` branches for independent changes and explicit dependency notes for stacked changes. It carries no Ravine-specific engine hooks (Ravine-specific macOS integrations live outside this fork in Ravine's own repository).
+
+This is a substantial fork, not a handful of patches. As of `ravine-v0.0.22-r5` it is 23 code commits adding about 25,800 lines, tests included (`git diff --shortstat v0.0.22 ravine -- pkg/ui std/rt`). 16 of them have a standalone `pr/<topic>` branch; the other 7 build on earlier commits and have none yet. None has been submitted upstream.
 
 ## Branch and release layout
 
@@ -8,7 +10,7 @@
 - `production` mirrors `anomalyco/blood` `production` unchanged.
 - `dev` mirrors `anomalyco/blood` `dev` unchanged.
 - `pr/<topic>` branches start from `anomalyco/blood` `dev` for upstream pull requests once external contributions open.
-- Annotated tags named `ravine-v<upstream>-r<N>` (for example, `ravine-v0.0.22-r4`) pin the fork commit consumed by `amontlabs/ravine` via its `PIN` file and `bump.sh` script.
+- Annotated tags named `ravine-v<upstream>-r<N>` (for example, `ravine-v0.0.22-r5`) pin the fork commit consumed by `amontlabs/ravine` via its `PIN` file and `bump.sh` script.
 
 ## Change ledger
 
@@ -22,9 +24,9 @@ Issues already fixed in upstream `anomalyco/blood` that no longer need fork comm
 | --- | --- | --- |
 | _(none yet)_ | — | — |
 
-### Ready for upstream PR (pending open contributions)
+### Intended for upstream (pending open contributions)
 
-General fixes and enhancements in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and `std/rt` carried on `ravine` with self-contained `pr/<topic>` branches cut from `anomalyco/blood` `dev` (commits whose `pr/*` branch depends on an earlier unmerged PR are marked `waiting on ...` and split cleanly once their base lands). Each `pr/<topic>` branch builds alone on `anomalyco/blood` `dev` (`pr/zero-growth-ax-id` includes and supersedes `pr/mac-a11y-identifier`, and the `pkg/ui/mac` branches share `shell_mac.m`/`smoke_mac.m`/`metal_mac.m` and rebase as each lands). Each commit passes `blood check`, `blood test` (including headless real-Metal `mac_smoke_tests`), introduces zero new `blood lint` warnings on changed files, and passes `sh tools/kaizen-check --strict`, keeping existing wire and binary ABI struct sizes preserved (`A11yNode` remains 64 B across roles 12–22 and landmarks; `TextContext` / `blood_ui_set_text_context` and sheet panel entrypoints are purely additive).
+General fixes and enhancements in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and `std/rt` carried on `ravine`. Independent changes have a self-contained `pr/<topic>` branch cut from `anomalyco/blood` `dev`. Stacked changes have no branch yet: they are marked `waiting on ...` with the branches or commits they need, and get one once those land. Each `pr/<topic>` branch builds alone on `anomalyco/blood` `dev` (`pr/zero-growth-ax-id` includes and supersedes `pr/mac-a11y-identifier`, and the `pkg/ui/mac` branches share `shell_mac.m`/`smoke_mac.m`/`metal_mac.m` and rebase as each lands). Each commit passes `blood check`, `blood test` (including headless real-Metal `mac_smoke_tests`), introduces zero new `blood lint` warnings on changed files, and passes `sh tools/kaizen-check --strict`, keeping existing wire and binary ABI struct sizes preserved (`A11yNode` remains 64 B across roles 12–22, landmarks, and selectable text; `ImeCursor` remains 32 B with its unused `pad` renamed `text_range`; `TextContext` / `blood_ui_set_text_context` and sheet panel entrypoints are purely additive).
 
 | Subsystem | Change | `ravine` commit | `pr/*` branch (commit) | Upstream PR |
 | --- | --- | --- | --- | --- |
@@ -50,6 +52,7 @@ General fixes and enhancements in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and 
 | `pkg/ui/desktop` | Add macOS parent-window sheet support (`parent_window` handle) for open/save file panels with native modal sheet presentation and fallback when detached or headless | `46575e81` | `pr/desktop-panel-sheet` (`e105755f`) | Pending open PRs |
 | `pkg/ui/app` | Add `Runner.detach_all`, `Runner.stage_adopt`, `Runner.clear_staged_adopts`, and `DetachedWindow` to hand off live OS windows, dismissal tombstones, and mid-flight morph snapshots across `Runner` generations without closing or reopening | `764d9f2c` | `pr/runner-adopt-detach` (`7bc7f1da`) | Pending open PRs |
 | `pkg/ui` | Add engine-owned read-only GPU `View.selectable_text` (`SelectableSpec`, single selection per window in `Ephemera.text_sel`, clip-visible CoreText/fallback stops, zero-alloc warm scroll/relayout, pointer/keyboard/Cmd+A/Cmd+C selection, I-beam cursor, `Role.Label` a11y, zero ABI changes) | `8adf66da` | waiting on `pr/text-ellipsis` | Pending open PRs |
+| `pkg/ui`, `pkg/ui/mac` | Present a native macOS read-only context menu (`Copy`/`Select All`) on right-click or `Ctrl+left-click` over unoccluded `View.selectable_text`, focusing the clicked block first, using the engine-owned `SELECTABLE_TEXT` bit of `A11yNode.flags` and `ImeCursor.text_range` (the former `pad`), and resend that cursor after a composition cancel | `68a5a698` | waiting on `fcd414e8`, `8adf66da` | Pending open PRs |
 
 ### Ravine-specific (not contributed upstream)
 
@@ -63,6 +66,7 @@ Zero Ravine-specific code hooks are carried in `pkg/ui`; only the fork's own doc
 
 | Tag | Changes |
 | --- | --- |
+| `ravine-v0.0.22-r5` | Adds the native `Copy`/`Select All` context menu on `View.selectable_text`, and corrects this ledger's description of the fork's size and of which changes have standalone `pr/*` branches |
 | `ravine-v0.0.22-r4` | Adds 14 native macOS UX, accessibility, and hot-reload commits: relayout-responsive `TextCut` ellipsis, engine-owned GPU `View.selectable_text`, Cocoa Edit menu responder + `TextContext` `replacementRange` + Services, a11y roles 12–22/headings/landmarks/inline `Embed` + VoiceOver range queries & writable setters, key-repeat filtering & Full Keyboard Access Tab traversal, inactive first-click policy + AppKit click count + native field Edit context menu, trackpad wheel phase/momentum + overlay `Scroller`/`rubber_band`, macOS parent-window file-panel sheets, and `Runner` live window handoff across code generations |
 | `ravine-v0.0.22-r3` | Adds zero-growth `AXIdentifier`/landmarks/VoiceOver fixes, precompiled material `.metallib` API, Metal drawable/command-queue footprint cuts, and the `std/rt` `CACHE_SCRUB_ON` link-obfuscation gate |
 | `ravine-v0.0.22-r2` | Fixes `pr/list-live-resize`: in `r1`, a window dragged taller kept blank space below the last realized row of a virtual list |

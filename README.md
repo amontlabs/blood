@@ -1,5 +1,5 @@
 > [!NOTE]
-> **Ravine fork (`amontlabs/blood`):** This `ravine` branch tracks upstream `v0.0.22` plus a small set of `pkg/ui` and `std/rt` fixes prepared for upstream contribution. See [`RAVINE.md`](RAVINE.md) for the change ledger and [`UPSTREAMING.md`](UPSTREAMING.md) for PR rules.
+> **Ravine fork (`amontlabs/blood`):** This `ravine` branch tracks upstream `v0.0.22` plus Ravine's general-purpose `pkg/ui` and `std/rt` enhancements and fixes, intended for upstream. See [`RAVINE.md`](RAVINE.md) for the change ledger and [`UPSTREAMING.md`](UPSTREAMING.md) for PR rules.
 
 <div align="center">
 

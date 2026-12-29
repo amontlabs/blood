@@ -1575,3 +1575,140 @@ test "fixed-width fixed-height Kind.Text skips probing only with Style.skip_text
     // Hug width with Fixed height still probes even when the style opts out.
     assert laid.probes[3] >= 1u8
 }
+
+@derive(Copy)
+priv struct FlexChild {
+    size: ui.Sizing
+    min: f32 = 0.0
+    max: f32 = 0.0
+}
+
+/// Lengths `children` get along a row and a column with `room` to share. Fails unless both agree.
+priv fn flex_lengths(children: [FlexChild], room: f32) -> Vec<f32> {
+    let v = ui.View.new<Msg>(32, room, room)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.row("row", ui.Box { w: .Fixed(room), h: .Fixed(10.0) }, |mut v| {
+            for i in 0..children.len() {
+                let child = children[i]
+                v.rect("${i}", ui.Box { w: child.size, min_w: child.min, max_w: child.max, h: .Fill })
+            }
+        })
+        v.col("col", ui.Box { w: .Fixed(10.0), h: .Fixed(room) }, |mut v| {
+            for i in 0..children.len() {
+                let child = children[i]
+                v.rect("${i}", ui.Box { h: child.size, min_h: child.min, max_h: child.max, w: .Fill })
+            }
+        })
+    })
+    let laid = ui.engine.Laid.new(32)
+    ui.engine.place(v.decl, room, room, ui.OutlineText {}, mut laid)
+    let lengths: Vec<f32> = []
+    for i in 0..children.len() {
+        let across = laid.target[node_ix(v.decl, ui.key("root").child("row").child("${i}"))].w
+        let down = laid.target[node_ix(v.decl, ui.key("root").child("col").child("${i}"))].h
+        assert (across - down).abs() < 0.01
+        lengths.push(across)
+    }
+    lengths
+}
+
+priv fn weighted(w: f32) -> FlexChild { FlexChild { size: .Weight { w } } }
+
+priv fn assert_lengths(children: [FlexChild], room: f32, want: [f32]) needs { std.r#test.Asserts } {
+    let got = flex_lengths(children, room)
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert (got[i] - want[i]).abs() < 0.01 }
+}
+
+test "Sizing.Weight shares the leftover length by weight beside Fill, Fixed, and Hug siblings" {
+    assert std.mem.size_of<ui.Box>() == 64u64
+    assert ui.Sizing.weight(0.5) == .Weight { w: 0.5 }
+    assert ui.Stamp.stamp(ui.Sizing.weight(0.33)) != ui.Stamp.stamp(ui.Sizing.weight(0.67))
+    assert ui.Stamp.stamp(ui.Sizing.weight(1.0)) != ui.Stamp.stamp(ui.Sizing.Fill)
+
+    assert_lengths([weighted(0.3), weighted(0.7)], 1000.0, [300.0, 700.0])
+    assert_lengths([weighted(30.0), weighted(70.0)], 1000.0, [300.0, 700.0])
+    assert_lengths([FlexChild { size: .Fill }, weighted(2.0)], 600.0, [200.0, 400.0])
+    assert_lengths(
+        [FlexChild { size: .Fixed(90.0) }, FlexChild { size: .Hug }, FlexChild { size: .Fill }, weighted(3.0)],
+        490.0,
+        [90.0, 0.0, 100.0, 300.0],
+    )
+}
+
+test "Sizing.Weight keeps min and max bounds and gives the freed length to its siblings" {
+    let capped = FlexChild { size: .Weight { w: 1.0 }, max: 50.0 }
+    assert_lengths([capped, weighted(1.0), FlexChild { size: .Fill, min: 200.0 }], 600.0, [50.0, 275.0, 275.0])
+    assert_lengths([FlexChild { size: .Weight { w: 0.2 }, min: 200.0 }, weighted(0.8)], 620.0, [200.0, 420.0])
+    // Everyone at the maximum leaves the rest empty; minimums above the room overflow.
+    assert_lengths([capped, FlexChild { size: .Weight { w: 3.0 }, max: 60.0 }], 600.0, [50.0, 60.0])
+    assert_lengths(
+        [FlexChild { size: .Weight { w: 1.0 }, min: 400.0 }, FlexChild { size: .Weight { w: 9.0 }, min: 300.0 }],
+        600.0,
+        [400.0, 300.0],
+    )
+}
+
+test "Sizing.Weight that is not positive and finite gets only its minimum" {
+    let nan: f32 = 0.0 / 0.0
+    for w in [0.0f32, -3.0, nan, std.f32.INFINITY, -std.f32.INFINITY] {
+        assert_lengths([weighted(w), weighted(2.0)], 600.0, [0.0, 600.0])
+        assert_lengths([FlexChild { size: .Weight { w }, min: 30.0 }, weighted(2.0), FlexChild { size: .Fill }], 630.0,
+            [30.0, 400.0, 200.0])
+        assert_lengths([weighted(w), weighted(w)], 600.0, [0.0, 0.0])
+        // Across its parent it does not stretch either.
+        let v = ui.View.new<Msg>(4, 100.0, 100.0)
+        v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut v| { v.rect("a", ui.Box { w: .Weight { w }, h: .Fixed(9.0) }) })
+        let laid = ui.engine.Laid.new(4)
+        ui.engine.place(v.decl, 100.0, 100.0, ui.OutlineText {}, mut laid)
+        assert laid.target[node_ix(v.decl, ui.key("root").child("a"))].w == 0.0
+    }
+}
+
+test "Sizing.Weight stays exact for weights many orders of magnitude apart" {
+    assert_lengths([weighted(1e-30), weighted(3e-30)], 600.0, [150.0, 450.0])
+    assert_lengths([weighted(1e30), weighted(3e30)], 600.0, [150.0, 450.0])
+    assert_lengths([weighted(std.f32.MAX), weighted(std.f32.MAX)], 600.0, [300.0, 300.0])
+    assert_lengths([weighted(1e-30), weighted(1e30)], 600.0, [0.0, 600.0])
+    assert_lengths([FlexChild { size: .Weight { w: 1e-30 }, min: 100.0 }, weighted(1e30)], 600.0, [100.0, 500.0])
+    // Capped heavy siblings hand their room down the scale.
+    let heavy = FlexChild { size: .Weight { w: 1e30 }, max: 100.0 }
+    assert_lengths([weighted(1e-30), weighted(1.0), heavy], 600.0, [0.0, 500.0, 100.0])
+    assert_lengths([weighted(1e-30), FlexChild { size: .Weight { w: 1.0 }, max: 50.0 }, heavy], 600.0, [450.0, 50.0, 100.0])
+}
+
+priv fn split_panes_draw(_s: Page, mut v: ui.View<Msg>) {
+    v.row("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.rect("left", ui.Box { w: .weight(0.3), h: .Fill, min_w: 60.0 })
+        v.col("right", ui.Box { w: .weight(0.7), h: .Fill }, |mut v| {
+            v.rect("top", ui.Box { h: .weight(0.4) })
+            v.rect("bottom", ui.Box { h: .weight(0.6) })
+        })
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resize_split_panes(mut w: ui.Scene<Msg>, mut app: Page, mut shell: ui.FakeShell, width: f32, height: f32) -> ui.engine.FrameKind {
+    w.input_with(mut app, .Resize { width, height }, split_panes_draw, page_on)
+    w.step_with(app, mut shell, ui.OutlineText {}, split_panes_draw)
+}
+
+test "nested Sizing.Weight splits follow a resize with a relayout and no allocation" {
+    let app = Page {}
+    let w = ui.Scene.open<Msg>(32, 1000.0, 500.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, split_panes_draw)
+    let _ = resize_split_panes(mut w, mut app, mut shell, 900.0, 500.0)
+    let root = ui.key("root")
+    for (width, height) in [(800.0f32, 400.0f32), (1000.0, 500.0), (100.0, 50.0)] {
+        assert resize_split_panes(mut w, mut app, mut shell, width, height) is .Relayout
+        assert !w.reads_viewport()
+        let .Some(left) = w.rect_of(root.child("left")) else { assert false; return }
+        let .Some(bottom) = w.rect_of(root.child("right").child("bottom")) else { assert false; return }
+        let split = std.num.max<f32>(60.0, width * 0.3)
+        assert (left.w - split).abs() < 0.01 && left.h == height
+        assert (bottom.x - split).abs() < 0.01 && (bottom.w - (width - split)).abs() < 0.01
+        assert (bottom.y - height * 0.4).abs() < 0.01 && (bottom.h - height * 0.6).abs() < 0.01
+    }
+}

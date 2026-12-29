@@ -5,6 +5,8 @@ namespace vt
 pub const MAX_CSI_PARAMS: u64 = 32u64
 pub const MAX_INTERMEDIATES: u64 = 4u64
 pub const MAX_PARAM_VALUE: u16 = 65535u16
+/// Maximum payload bytes of one generic APC (neither Kitty graphics nor `25a1;` glyphs).
+pub const MAX_APC_BYTES: u64 = 262_144u64
 
 /// Terminator that ended an OSC sequence (used when echoing color-query replies).
 @derive(Copy, Eq, Hash, Show)
@@ -177,7 +179,8 @@ pub struct Parser {
     /// Shared lazy payload buffer for active DCS/APC sequences (zero allocation when idle).
     pub str_buf: std.bytes.Bytes,
     pub str_overflow: bool,
-    /// APC dispatch state: `0`=ignore, `1`=await byte 0, `2`=Kitty `G`, `3..=6`=`5a1;`, `7`=Glyph.
+    /// APC dispatch state: `0`=ignore (SOS/PM), `1`=await byte 0, `2`=Kitty `G`,
+    /// `3..=6`=matching the `25a1;` prefix, `7`=Glyph, `8`=generic payload.
     pub str_kind: u8,
     pub dcs_kind: DcsKind,
     pub tmux_exited: bool,

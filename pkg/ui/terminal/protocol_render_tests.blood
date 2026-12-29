@@ -840,3 +840,16 @@ test "due animation does not re-dirty DEC 2026 timeout snapshot before sync, and
     fs.plan_media_sync(mut fops)
     assert fops.len() == 0u64
 }
+
+test "PaneState forwards generic APC payloads as PaneAction.Apc" {
+    let pane = PaneState.new(4, 30, .Dark)
+    let actions: Vec<PaneAction> = []
+    prt_feed_str(mut pane, "\x1b_app;q;{\"q\":\"hello\"}\x1b\\\x1b_ext;prompt\x1b\\", 1, mut actions)
+    let payloads: Vec<str> = []
+    for action in actions {
+        if action is .Apc(payload) { payloads.push(payload.to_str() ?? "") }
+    }
+    assert payloads.len() == 2
+    assert payloads[0] == "app;q;{\"q\":\"hello\"}"
+    assert payloads[1] == "ext;prompt"
+}

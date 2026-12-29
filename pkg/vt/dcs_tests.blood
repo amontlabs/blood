@@ -856,7 +856,7 @@ test "bulk DCS/APC scan matches feed_one_byte oracle" {
     let bulk = Terminal.new(4, 40)
     let slow = Terminal.new(4, 40)
 
-    // Part 1: ignored DCS/SOS/PM/APC, CAN/SUB cancel, Sixel, Kitty APC, stopping inside Glyph APC.
+    // Part 1: ignored DCS/SOS/PM, generic APC, CAN/SUB cancel, Sixel, Kitty APC, stopping inside Glyph APC.
     let seg1 = std.bytes.Bytes.new()
     seg1.push_bytes(b"A\x1bP")
     seg1.push_bytes(pad)
@@ -915,7 +915,7 @@ test "bulk DCS/APC scan matches feed_one_byte oracle" {
     let ev_s = Vec.new<Event>()
     bulk.drain_events(mut ev_b)
     slow.drain_events(mut ev_s)
-    assert ev_b.len() == ev_s.len() && ev_b.len() == 6
+    assert ev_b.len() == ev_s.len() && ev_b.len() == 8
     let ei = 0
     while ei < ev_b.len() {
         assert ev_b[ei] == ev_s[ei]

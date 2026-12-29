@@ -3098,7 +3098,9 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
         },
         'c' => {
             if csi.primary_val(0u64, 0u64) == 0u64 {
-                push_reply_str(mut sink, "\x1b[?62;22c")
+                // 4 = Sixel (off when image storage is disabled), 22 = ANSI color, 52 = OSC 52.
+                let attributes = if sink.kitty.max_bytes > 0 { "\x1b[?62;4;22;52c" } else { "\x1b[?62;22;52c" }
+                push_reply_str(mut sink, attributes)
             }
         },
         'g' => {

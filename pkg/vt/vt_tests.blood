@@ -383,7 +383,10 @@ test "OSC larger than MAX_OSC_BYTES is ignored and parsing recovers" {
 test "DA1, DA2, XTVERSION, DSR, and DECRQM replies" {
     let t: Terminal = Terminal.new(4u64, 20u64)
     t.feed_str("\x1b[c")
-    assert vt_take_reply(mut t) == "\x1b[?62;22c"
+    assert vt_take_reply(mut t) == "\x1b[?62;4;22;52c"
+    t.sink.kitty.max_bytes = 0
+    t.feed_str("\x1b[0c")
+    assert vt_take_reply(mut t) == "\x1b[?62;22;52c"
     t.feed_str("\x1b[>c")
     assert vt_take_reply(mut t) == "\x1b[>1;10;0c"
     t.feed_str("\x1b[>0q")

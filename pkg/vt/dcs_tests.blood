@@ -61,6 +61,16 @@ test "dcs_classify handles XTGETTCAP, DECRQSS, tmux -CC, and ignores others" {
     assert dcs_classify(dc_t_hdr(0u16, 0u8, '$', 1u8, 'q')) == DcsKind.Decrqss
     assert dcs_classify(dc_t_hdr(0u16, 1u8, '$', 1u8, 'q')) == DcsKind.Decrqss
 
+    let sync = DcsHeader { private_prefix: '=', ..dc_t_hdr(1, 1, 0, 0, 's') }
+    assert dcs_classify(sync) == .SyncOutputBegin
+    assert dcs_classify(DcsHeader { param0: 2, ..sync }) == .SyncOutputEnd
+    assert dcs_classify(DcsHeader { param0: 3, ..sync }) == .Ignore
+    assert dcs_classify(DcsHeader { param_len: 2, ..sync }) == .Ignore
+    assert dcs_classify(DcsHeader { inter0: '+', inter_len: 1, ..sync }) == .Ignore
+    assert dcs_classify(DcsHeader { private_prefix: '?', ..sync }) == .Ignore
+    assert dcs_classify(DcsHeader { private_prefix: 0, ..sync }) == .Ignore
+    assert dcs_classify(DcsHeader { private_prefix: '=', ..dc_t_hdr(0, 0, '+', 1, 'q') }) == .Ignore
+
     // Ignored headers
     assert dcs_classify(dc_t_hdr(0u16, 1u8, 0u8, 0u8, 'p')) == DcsKind.Ignore
     assert dcs_classify(dc_t_hdr(0u16, 0u8, 0u8, 0u8, 'p')) == DcsKind.Ignore

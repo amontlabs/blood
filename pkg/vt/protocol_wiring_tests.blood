@@ -1138,3 +1138,18 @@ test "bulk OSCs fed byte by byte pass 16 KiB, and other commands stop there" {
     assert t.title() == "Kept"
     assert t.cwd() == "/kept"
 }
+
+test "legacy DCS = 1 s and = 2 s toggle synchronized output, with leading zeros and split bytes" {
+    let t = pw_term(4, 20, .Disabled)
+    for wire in ["\x1bP=1s\x1b\\", "\x1bP=01s\x1b\\"] {
+        pw_feed_by_one(mut t, wire)
+        assert t.modes().sync_output
+        // CAN aborts the sequence, so the mode stays on.
+        t.feed_str("\x1bP=2s\x18")
+        assert t.modes().sync_output
+        t.feed_str("\x1bP=002s\x1b\\")
+        assert !t.modes().sync_output
+    }
+    t.feed_str("\x1bP=3s\x1b\\\x1bP1s\x1b\\\x1bP?1s\x1b\\")
+    assert !t.modes().sync_output
+}

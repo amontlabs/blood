@@ -800,6 +800,74 @@ priv fn se_may_enable_sync_output(pstate: vt.ParserState, private_prefix: u8, da
     }
     false
 }
+
+/// Progress through the legacy synchronized-output start, `ESC P = 1 s ESC \`.
+@derive(Copy)
+priv enum DcsSyncStep {
+    Text,
+    Escape,
+    Entry,
+    /// Inside `= Ps`, with the value read so far.
+    Param(u16),
+    Body,
+    BodyEscape,
+}
+
+priv fn DcsSyncStep.after_escape(b: u8) -> DcsSyncStep {
+    if b == 'P' { .Entry } else if b < 0x20 { .Escape } else { .Text }
+}
+
+/// Whether feeding `data` completes the legacy `DCS = 1 s ST` start of synchronized output.
+/// Follows `vt.Parser` byte for byte so both agree wherever a chunk splits the sequence: `Ps` is
+/// a number (`=01s` counts), C0 and DEL inside the header are skipped, and CAN, SUB, or a new
+/// escape sequence cancels it. One pass that skips plain text with SIMD `find_byte`.
+priv fn may_begin_dcs_sync(parser: vt.Parser, data: [u8]) -> bool {
+    let step: DcsSyncStep = match parser.state {
+        .Escape => .Escape,
+        .DcsEntry => .Entry,
+        .DcsParam if parser.csi.private_prefix == '=' && parser.csi.len == 0 => .Param(0),
+        .DcsParam if parser.csi.private_prefix == '=' && parser.csi.len == 1 => .Param(parser.csi.params[0]),
+        .DcsPassthrough if parser.dcs_kind is .SyncOutputBegin => .Body,
+        .DcsEsc if parser.dcs_kind is .SyncOutputBegin => .BodyEscape,
+        _ => .Text,
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        if step is .Text {
+            i = std.bytes.find_byte(data, i, data.len(), 0x1B)
+            if i == data.len() { return false }
+        }
+        let b = data[i]
+        i += 1
+        if b == 0x18 || b == 0x1A {
+            step = .Text
+            continue
+        }
+        step = match step {
+            .Text => .Escape,
+            .Escape => DcsSyncStep.after_escape(b),
+            .Body => if b == 0x1B { .BodyEscape } else { .Body },
+            .BodyEscape => {
+                if b == '\\' { return true }
+                DcsSyncStep.after_escape(b)
+            },
+            .Entry | .Param(_) if b == 0x1B => .Escape,
+            .Entry | .Param(_) if b < 0x20 || b == 0x7F => step,
+            .Entry => if b == '=' { .Param(0) } else { .Text },
+            .Param(value) if b >= '0' && b <= '9' => {
+                let next = value.to_u32() * 10 + (b - '0').to_u32()
+                .Param(if next > 65535 { 65535 } else { next.to_u16() })
+            },
+            .Param(value) => if b == 's' && value == 1 { .Body } else { .Text },
+        }
+    }
+    false
+}
+
+priv fn may_enable_sync_output(parser: vt.Parser, data: [u8]) -> bool {
+    se_may_enable_sync_output(parser.state, parser.csi.private_prefix, data) || may_begin_dcs_sync(parser, data)
+}
+
 /// Returns the candidate selection string for `OpenFind` pre-fill, skipping huge or non-wrapped
 /// multi-row selections without extracting them.
 priv fn se_prefill_selected_text(state: PaneState) -> str {
@@ -2443,7 +2511,7 @@ priv fn se_feed_impl(
     let free_before: u64 = state.term.primary.pages.free.len()
     let had_data: bool = data.len() > 0u64
     if had_data {
-        if (state.sync_hold_since_ns is .None) && (state.snap_dirty || state.deferred_find_flush || (state.selection is .Some(_))) && se_may_enable_sync_output(state.term.parser.state, state.term.parser.csi.private_prefix, data) {
+        if (state.sync_hold_since_ns is .None) && (state.snap_dirty || state.deferred_find_flush || (state.selection is .Some(_))) && may_enable_sync_output(state.term.parser, data) {
             if state.snap_dirty || state.deferred_find_flush {
                 state.flush_snapshot()
             }
@@ -2470,7 +2538,7 @@ priv fn se_feed_local_impl(
     let free_before: u64 = state.term.primary.pages.free.len()
     let had_data: bool = data.len() > 0u64
     if had_data {
-        if (state.sync_hold_since_ns is .None) && (state.snap_dirty || state.deferred_find_flush || (state.selection is .Some(_))) && se_may_enable_sync_output(state.term.parser.state, state.term.parser.csi.private_prefix, data) {
+        if (state.sync_hold_since_ns is .None) && (state.snap_dirty || state.deferred_find_flush || (state.selection is .Some(_))) && may_enable_sync_output(state.term.parser, data) {
             if state.snap_dirty || state.deferred_find_flush {
                 state.flush_snapshot()
             }

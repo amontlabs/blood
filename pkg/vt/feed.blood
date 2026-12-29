@@ -139,12 +139,13 @@ priv fn step_ground_fresh(mut s: Screen, modes: Modes, mut p: Parser, mut sink: 
 
 @cold
 priv fn feed_dcs_hook(mut p: Parser, mut sink: TermSink, final_b: u8) {
-    if p.csi.private_prefix != 0u8 || p.csi.overflow || p.csi.sub_mask != 0u32 {
+    if p.csi.overflow || p.csi.sub_mask != 0u32 {
         p.dcs_kind = .Ignore
         p.state = .DcsIgnore
         return
     }
     let h: DcsHeader = DcsHeader {
+        private_prefix: p.csi.private_prefix,
         param0: if p.csi.len > 0u8 { p.csi.params[0u64] } else { 0u16 },
         param_len: p.csi.len,
         inter0: if p.csi.inter_len > 0u8 { p.csi.intermediates[0u64] } else { 0u8 },
@@ -187,6 +188,14 @@ priv fn feed_dcs_hook(mut p: Parser, mut sink: TermSink, final_b: u8) {
                 p.state = .DcsPassthrough
             }
         },
+        .SyncOutputBegin => {
+            p.dcs_kind = .SyncOutputBegin
+            p.state = .DcsPassthrough
+        },
+        .SyncOutputEnd => {
+            p.dcs_kind = .SyncOutputEnd
+            p.state = .DcsPassthrough
+        },
     }
 }
 
@@ -196,6 +205,7 @@ priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
         p.state = .DcsEsc
         return
     }
+    if p.dcs_kind is .SyncOutputBegin | .SyncOutputEnd { return }
     if p.dcs_kind is .TmuxControl {
         if b == 0x0Au8 {
             if !p.str_overflow {
@@ -221,7 +231,7 @@ priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
 @cold
 priv fn feed_dcs_esc_active(
     mut s: Screen,
-    modes: Modes,
+    mut modes: Modes,
     mut p: Parser,
     mut sink: TermSink,
     pixel_size: Option<PixelSize>,
@@ -266,6 +276,8 @@ priv fn feed_dcs_esc_active(
             .Sixel => {
                 feed_dispatch_sixel_dcs(mut s, modes, p.csi, mut sink, pixel_size, p.str_buf.view_of())
             },
+            .SyncOutputBegin => { modes.sync_output = true },
+            .SyncOutputEnd => { modes.sync_output = false },
         }
     } else if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
         sink.push_event(.TmuxControl(.Exit("")))
@@ -789,7 +801,7 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
         },
         .DcsEsc => {
             if !(p.dcs_kind is .Ignore) {
-                feed_dcs_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
+                feed_dcs_esc_active(mut s, mut modes, mut p, mut sink, pixel_size, b == '\\')
             }
             if b == '\\' {
                 p.state = .Ground

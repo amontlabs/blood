@@ -458,7 +458,7 @@ test "a second undo does not bring back a start time from before the clock was k
     b.begin()
     let _ = b.at(id, 100.0, ui.motion.SETTLE, 0)
     b.undo()
-    b.rebase(90_000 * MS)
+    b.rebase(90_000 * MS, 0)
     b.undo()
     assert b.items[0].track.is_active(90_060 * MS)
 }
@@ -952,11 +952,11 @@ priv fn exercise_spring_book_zero_alloc(mut book: SpringBook, mut fresh_book: Sp
     let base_ns: u64 = 10_000_000_000
     let end_before = book.items[0].track.end_ns()
     assert end_before > 0
-    book.rebase(base_ns)
+    book.rebase(base_ns, 0)
     assert book.items[0].track.end_ns() == end_before + base_ns
     assert book.items[0].track.is_active(base_ns + 50_000_000)
     assert book.items[1].track.end_ns() == 0
-    book.rebase(base_ns * 2)
+    book.rebase(base_ns * 2, base_ns + end_before)
     assert book.items[0].track.end_ns() == end_before + base_ns
 
     // Nested scopes: rollback_scope restores only the inner scope, then leave_scope retains

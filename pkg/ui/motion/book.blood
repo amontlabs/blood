@@ -128,9 +128,10 @@ fn SpringBook.undo(mut b: ui.engine.SpringBook) {
     b.begin()
 }
 
-/// Moves springs started before the host's clock was known onto it.
-fn SpringBook.rebase(mut b: ui.engine.SpringBook, now_ns: u64) {
-    for s in mut b.items { s.track.rebase(now_ns) }
+/// Moves springs still running after `active_at_ns` later by `delta_ns`, once the host's clock
+/// becomes known.
+fn SpringBook.rebase(mut b: ui.engine.SpringBook, delta_ns: u64, active_at_ns: u64) {
+    for s in mut b.items { s.track.rebase(delta_ns, active_at_ns) }
 }
 
 /// Internal to `pkg/ui`: captures a rollback watermark before entering a `View.scope`.

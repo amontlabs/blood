@@ -551,7 +551,7 @@ priv fn exercise_track_state_zero_alloc() {
     assert track.target() == 0.0
     assert track.end_ns() == 0
     assert !track.is_active(0)
-    track.rebase(1_000)
+    track.rebase(1_000, 0)
     assert track.end_ns() == 0
     let rest_pose = track.sample(0)
     assert rest_pose.x == 0.0
@@ -622,18 +622,18 @@ priv fn exercise_track_state_zero_alloc() {
     assert fall_end > 0
     assert fall_end < rise_end
     assert aimed.target() == 0.0
-    aimed.rebase(1_000_000_000)
+    aimed.rebase(1_000_000_000, 0)
     assert aimed.end_ns() == fall_end + 1_000_000_000
-    aimed.rebase(2_000_000_000)
+    aimed.rebase(2_000_000_000, fall_end + 1_000_000_000)
     assert aimed.end_ns() == fall_end + 1_000_000_000
 
     let ramp = Track.rest(0.0)
     ramp.retarget(200.0, .Rate(400.0), 0)
     assert ramp.target() == 200.0
     assert ramp.end_ns() == 500_000_000
-    ramp.rebase(1_000_000_000)
+    ramp.rebase(1_000_000_000, 0)
     assert ramp.end_ns() == 1_500_000_000
-    ramp.rebase(2_000_000_000)
+    ramp.rebase(2_000_000_000, 1_500_000_000)
     assert ramp.end_ns() == 1_500_000_000
     let before_ramp = ramp.sample(999_999_999)
     assert before_ramp.x == 0.0

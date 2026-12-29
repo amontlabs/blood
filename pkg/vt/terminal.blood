@@ -66,7 +66,8 @@ pub enum Event {
     IconTitle(str),
     Cwd(str),
     Reply(std.bytes.Bytes),
-    PromptMark(PromptEvent),
+    /// `OSC 133` shell-integration mark with the options the shell sent along.
+    PromptMark { event: PromptEvent, meta: Osc133Meta },
     PaletteChanged { target: ColorTarget, color: Option<Rgb> },
     OscExt(OscExtEvent),
     TmuxControl(TmuxCcEvent),
@@ -90,7 +91,9 @@ impl std.Eq for Event {
             .IconTitle(sa) => if b is .IconTitle(sb) { sa == sb } else { false },
             .Cwd(sa) => if b is .Cwd(sb) { sa == sb } else { false },
             .Reply(ba) => if b is .Reply(bb) { bytes_eq(ba.view_of(), bb.view_of()) } else { false },
-            .PromptMark(pa) => if b is .PromptMark(pb) { pa == pb } else { false },
+            .PromptMark { event: ea, meta: ma } => {
+                if b is .PromptMark { event: eb, meta: mb } { ea == eb && ma == mb } else { false }
+            },
             .PaletteChanged { target: ta, color: ca } => {
                 if b is .PaletteChanged { target: tb, color: cb } { ta == tb && ca == cb } else { false }
             },
@@ -108,7 +111,13 @@ impl std.Show for Event {
             .IconTitle(t) => { s.push("IconTitle("); std.Show.show(t, mut s); s.push(")") },
             .Cwd(t) => { s.push("Cwd("); std.Show.show(t, mut s); s.push(")") },
             .Reply(b) => { s.push("Reply(len="); std.Show.show(b.len(), mut s); s.push(")") },
-            .PromptMark(p) => { s.push("PromptMark("); std.Show.show(p, mut s); s.push(")") },
+            .PromptMark { event, meta } => {
+                s.push("PromptMark { event: ")
+                std.Show.show(event, mut s)
+                s.push(", meta: ")
+                std.Show.show(meta, mut s)
+                s.push(" }")
+            },
             .PaletteChanged { target, color } => {
                 s.push("PaletteChanged { target: ")
                 std.Show.show(target, mut s)
@@ -143,6 +152,10 @@ pub struct TermSink {
     pub title_str: str,
     pub icon_str: str,
     pub cwd_str: str,
+    pub prompt_meta: Osc133Meta,
+    pub command_meta: Osc133Meta,
+    pub last_exit_code: Option<i32>,
+    pub last_command_err: str,
     pub events: Vec<Event>,
     pub reply_count: u64,
     pub other_count: u64,
@@ -167,6 +180,10 @@ pub fn TermSink.new() -> TermSink {
         title_str: "",
         icon_str: "",
         cwd_str: "",
+        prompt_meta: ox_empty_133_meta(),
+        command_meta: ox_empty_133_meta(),
+        last_exit_code: .None,
+        last_command_err: "",
         events: Vec.new<Event>(),
         reply_count: 0u64,
         other_count: 0u64,
@@ -476,6 +493,26 @@ pub fn Terminal.icon_title(t: Terminal) -> str {
 
 pub fn Terminal.cwd(t: Terminal) -> str {
     t.sink.cwd_str.clone()
+}
+
+/// Metadata of the latest prompt start (`OSC 133;A`).
+pub fn Terminal.prompt_meta(t: Terminal) -> Osc133Meta {
+    t.sink.prompt_meta.clone()
+}
+
+/// Metadata of the latest command start (`OSC 133;C`), including its `cmdline`.
+pub fn Terminal.command_meta(t: Terminal) -> Osc133Meta {
+    t.sink.command_meta.clone()
+}
+
+/// Exit code of the latest finished command (`OSC 133;D`), or `.None` when the shell sent none.
+pub fn Terminal.last_exit_code(t: Terminal) -> Option<i32> {
+    t.sink.last_exit_code
+}
+
+/// `err=` text of the latest finished command (`OSC 133;D`).
+pub fn Terminal.last_command_err(t: Terminal) -> str {
+    t.sink.last_command_err.clone()
 }
 
 pub fn Terminal.drain_events(mut t: Terminal, mut out: Vec<Event>) {

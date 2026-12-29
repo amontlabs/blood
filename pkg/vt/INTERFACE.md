@@ -306,7 +306,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
      `Event.PaletteChanged { target, color: .Some(rgb) | .None }`.
   6. `OSC 133 ; A / B / C / D[;exit]`: for `A`, when `s.cursor.col > 0 && s.cursor.col != s.effective_left(modes)`,
      first emit a fresh line (`CR` + `LF` respecting horizontal margins, matching `libghostty-vt`). Update `s.semantic`, call `s.invalidate_style_cache()`,
-     record `PromptMark` in `s.marks`, and emit `Event.PromptMark(...)`.
+     record `PromptMark` in `s.marks`, and emit `Event.PromptMark { event, meta }`.
   7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `cluster_width_with` (and ZWJ/VS16/flag/GB9c width promotion
      when `modes.grapheme_cluster` is true, scanning past zero-width extenders after an `InCB=Linker` for GB9c conjuncts).
      Under `?2027h`, nonzero-width `SpacingMark` scalars (e.g. Devanagari `U+093E`) remain in their own cell rather than

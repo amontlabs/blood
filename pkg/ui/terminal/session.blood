@@ -1362,7 +1362,7 @@ priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
             .TmuxControl(tm) => {
                 actions.push(PaneAction.TmuxControl(move tm))
             }
-            .PromptMark(_) => {
+            .PromptMark { .. } => {
                 state.snap_dirty = true
             }
             .IconTitle(_) => {}

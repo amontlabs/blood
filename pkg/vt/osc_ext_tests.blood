@@ -1085,6 +1085,28 @@ test "OSC 133 metadata parses prompt options, exit codes, and rejects malformed 
 
     let m_dempty: Osc133Meta = osc_ext_parse_133_meta(b"D;;err=boom")
     assert m_dempty.exit_code is .None && m_dempty.err == "boom"
+
+    // Later fields never change the exit code.
+    let m_dtrail = osc_ext_parse_133_meta(b"D;42;err=0;aid=k")
+    assert m_dtrail.exit_code == .Some(42)
+    assert m_dtrail.err == "0"
+    assert m_dtrail.aid == "k"
+    assert osc_ext_parse_133_meta(b"D;err=5;0").exit_code is .None
+
+    // `;` stays in a shell-quoted cmdline; an unbalanced quote ends at the first `;`.
+    let quoted: [(str, str); 6] = [
+        ("echo\\ a\\;b", "echo\\ a\\;b"),
+        ("'echo a;b'", "'echo a;b'"),
+        ("\"a\\\";b\"", "\"a\\\";b\""),
+        ("$'it\\'s; ok'", "$'it\\'s; ok'"),
+        ("'a\\';", "'a\\'"),
+        ("it's", "it's"),
+    ]
+    for (sent, cmdline) in quoted {
+        let meta = osc_ext_parse_133_meta("C;cmdline=${sent};aid=7")
+        assert meta.cmdline == cmdline
+        assert meta.aid == "7"
+    }
 }
 
 test "OSC 52 validates selection targets, strict RFC 4648 base64, and MAX_OSC_BYTES bounds" {

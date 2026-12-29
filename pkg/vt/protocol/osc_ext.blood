@@ -7,7 +7,7 @@
 /// dispatched directly by `ops.blood` (0/1/2/4/7/8/9/10/11/12/104/110/111/112/133)
 /// are excluded from `osc_ext_handles_cmd` / `osc_ext_parse`: `ops.blood` keeps `OSC 9;9`
 /// as `Event.Cwd` and delegates remaining `OSC 9` payloads to `parse_osc9` in this file,
-/// and optional OSC 133 metadata parsing is exposed via `osc_ext_parse_133_meta`.
+/// and its `OSC 133` dispatch reads metadata with `osc_ext_parse_133_meta`.
 namespace vt
 
 /// Maximum number of operations accepted in a single OSC 21 sequence (`(255 + 8) * 2`,
@@ -1639,6 +1639,33 @@ priv fn ox_parse_133_click_events(bs: [u8]) -> Option<Osc133ClickEvents> {
     }
 }
 
+/// Index of the `;` ending the field at `start` of a `133;C` body, or `bytes.len()`. Shells quote
+/// `cmdline`, so a `;` inside `'..'`, `$'..'`, `".."`, or after a backslash belongs to the command.
+/// An unbalanced quote falls back to the first `;`, keeping the fields after it.
+priv fn find_command_field_end(bytes: [u8], start: u64) -> u64 {
+    let quote: Option<u8> = .None
+    let escapes = true
+    let at = start
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '\\' && escapes {
+            at += 1
+        } else if quote is .Some(open) {
+            if b == open {
+                quote = .None
+                escapes = true
+            }
+        } else if b == '\'' || b == '"' {
+            quote = .Some(b)
+            escapes = b == '"' || (at > start && bytes[at - 1] == '$')
+        } else if b == ';' {
+            return at
+        }
+        at += 1
+    }
+    if quote is .None { bytes.len() } else { ox_find_byte(bytes, start, ';') }
+}
+
 priv fn ox_empty_133_meta() -> Osc133Meta {
     Osc133Meta {
         kind: "",
@@ -1658,7 +1685,8 @@ priv fn ox_empty_133_meta() -> Osc133Meta {
 /// `A;aid=14;cl=line;k=i;redraw=last;special_key=1;click_events=2` or `D;0;err=msg`.
 ///
 /// Matches `semantic_prompt.zig` first-occurrence semantics and option validation
-/// (including `redraw=0|1|last`, `click_events=1|2`, `cmdline`, and `cmdline_url`).
+/// (including `redraw=0|1|last`, `click_events=1|2`, `cmdline`, and `cmdline_url`). Only the
+/// first `D` field can be the exit code, so later fields never change it.
 pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
     let n: u64 = rest.len()
     if n < 2u64 || rest[1u64] != ';' { return ox_empty_133_meta() }
@@ -1684,7 +1712,7 @@ pub fn osc_ext_parse_133_meta(rest: [u8]) -> Osc133Meta {
 
     let pos: u64 = 2u64
     while pos < n {
-        let end: u64 = ox_find_byte(rest, pos, ';')
+        let end: u64 = if cmd_byte == 'C' { find_command_field_end(rest, pos) } else { ox_find_byte(rest, pos, ';') }
         let tok: [u8] = rest[pos..end]
         pos = if end >= n { n } else { end + 1u64 }
         if first {

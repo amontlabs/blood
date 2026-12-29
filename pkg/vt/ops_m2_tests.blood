@@ -661,13 +661,13 @@ test "OSC 133 updates semantic kind, invalidates style cache, records marks, and
     let evs: Vec<Event> = Vec.new<Event>()
     t.drain_events(mut evs)
     assert evs.len() == 8u64
-    if evs.get_view(0u64) is .Some(e0) { assert e0 == Event.PromptMark(.PromptStart) }
-    if evs.get_view(1u64) is .Some(e1) { assert e1 == Event.PromptMark(.CommandStart) }
-    if evs.get_view(2u64) is .Some(e2) { assert e2 == Event.PromptMark(.CommandExecuted) }
-    if evs.get_view(3u64) is .Some(e3) { assert e3 == Event.PromptMark(.CommandEnd { exit_code: .Some(42i32) }) }
-    if evs.get_view(5u64) is .Some(e5) { assert e5 == Event.PromptMark(.CommandEnd { exit_code: .None }) }
-    if evs.get_view(6u64) is .Some(e6) { assert e6 == Event.PromptMark(.CommandEnd { exit_code: .None }) }
-    if evs.get_view(7u64) is .Some(e7) { assert e7 == Event.PromptMark(.CommandEnd { exit_code: .Some(-1i32) }) }
+    assert (evs[0] is .PromptMark { event: .PromptStart, meta }) && meta.aid == "7"
+    assert evs[1] is .PromptMark { event: .CommandStart, .. }
+    assert evs[2] is .PromptMark { event: .CommandExecuted, .. }
+    assert (evs[3] is .PromptMark { event: .CommandEnd { exit_code: .Some(42) }, meta }) && meta.aid == "7"
+    assert evs[5] is .PromptMark { event: .CommandEnd { exit_code: .None }, .. }
+    assert (evs[6] is .PromptMark { event: .CommandEnd { exit_code: .None }, meta }) && meta.aid == "9"
+    assert evs[7] is .PromptMark { event: .CommandEnd { exit_code: .Some(-1) }, .. }
 }
 
 test "CSI ?996n, CSI 14t, and CSI 18t replies" {

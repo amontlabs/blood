@@ -3573,6 +3573,8 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
     let semi2: u64 = find_byte(rest, 0u64, ';')
     if semi2 != 1u64 { return }
     let kind: u8 = rest[0u64]
+    if kind < 'A' || kind > 'D' { return }
+    let meta = osc_ext_parse_133_meta(rest)
     if kind == 'A' && s.cursor.col > 0u64 && s.cursor.col != s.effective_left(modes) {
         op_carriage_return(mut s, modes)
         op_linefeed(mut s, modes, false)
@@ -3585,28 +3587,27 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
         s.semantic = .Prompt
         s.invalidate_style_cache()
         s.marks.record(PromptMark { row_id, abs_row, col, phase: .Prompt })
-        sink.push_event(.PromptMark(.PromptStart))
+        sink.prompt_meta = meta.clone()
+        sink.push_event(.PromptMark { event: .PromptStart, meta: move meta })
     } else if kind == 'B' {
         s.semantic = .Input
         s.invalidate_style_cache()
         s.marks.record(PromptMark { row_id, abs_row, col, phase: .Input })
-        sink.push_event(.PromptMark(.CommandStart))
+        sink.push_event(.PromptMark { event: .CommandStart, meta: move meta })
     } else if kind == 'C' {
         s.semantic = .Output
         s.invalidate_style_cache()
         s.marks.record(PromptMark { row_id, abs_row, col, phase: .Output { exit_code: .None } })
-        sink.push_event(.PromptMark(.CommandExecuted))
+        sink.command_meta = meta.clone()
+        sink.push_event(.PromptMark { event: .CommandExecuted, meta: move meta })
     } else if kind == 'D' {
-        let exit_code: Option<i32> = if semi2 < n {
-            let semi3: u64 = find_byte(rest, semi2 + 1u64, ';')
-            op_parse_i32(rest[semi2 + 1u64..semi3])
-        } else {
-            .None
-        }
+        let exit_code = meta.exit_code
         s.semantic = .None
         s.invalidate_style_cache()
         s.marks.record(PromptMark { row_id, abs_row, col, phase: .Output { exit_code } })
-        sink.push_event(.PromptMark(.CommandEnd { exit_code }))
+        sink.last_exit_code = exit_code
+        sink.last_command_err = meta.err.clone()
+        sink.push_event(.PromptMark { event: .CommandEnd { exit_code }, meta: move meta })
     }
 }
 
@@ -4324,6 +4325,10 @@ priv fn term_hard_reset(mut t: Terminal) {
     t.sink.title_str = ""
     t.sink.icon_str = ""
     t.sink.cwd_str = ""
+    t.sink.prompt_meta = ox_empty_133_meta()
+    t.sink.command_meta = ox_empty_133_meta()
+    t.sink.last_exit_code = .None
+    t.sink.last_command_err = ""
     t.sink.action = .None
     t.sink.pending_dec_len = 0u8
     term_clear_kitty_pending(mut t.sink)

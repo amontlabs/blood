@@ -458,7 +458,7 @@ test "a second undo does not bring back a start time from before the clock was k
     b.begin()
     let _ = b.at(id, 100.0, ui.motion.SETTLE, 0)
     b.undo()
-    b.rebase(90_000 * MS)
+    b.rebase(90_000 * MS, 0)
     b.undo()
     assert b.items[0].track.is_active(90_060 * MS)
 }

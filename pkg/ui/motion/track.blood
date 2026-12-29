@@ -202,6 +202,17 @@ pub fn Clock.scale_milli(c: Clock) -> u32 { c.scale_milli }
 @budget(max_heap_allocs: 0)
 pub fn Clock.is_frozen(c: Clock) -> bool { c.paused || c.scale_milli == 0 }
 
+/// Raw host time until the clock has moved forward by `span_ns`, rounded up, or `.None` while it is
+/// frozen.
+pub fn Clock.raw_span(c: Clock, span_ns: u64) -> Option<u64> {
+    if c.is_frozen() { return .None }
+    let scale: u64 = c.scale_milli.to_u64()
+    let whole: u64 = span_ns / scale
+    let rest: u64 = ((span_ns % scale) * CLOCK_SCALE_ONE + scale - 1) / scale
+    if whole > (std.u64.MAX - rest) / CLOCK_SCALE_ONE { return .Some(std.u64.MAX) }
+    .Some(whole * CLOCK_SCALE_ONE + rest)
+}
+
 /// Domain-separated identity namespace preventing unrelated lists from colliding on shared IDs.
 @derive(Eq, Hash, Show, Copy)
 pub struct Scope { priv bits: u64 }
@@ -432,17 +443,22 @@ fn Track.aim(mut t: Track, target: f32, token: Token, pref: ui.MotionPref, now_n
     t.retarget(goal, curve, now_ns, (span * 0.001).min(0.01))
 }
 
-/// Starts `t` at `now_ns` if it started at time zero, before the host's clock was known.
-@budget(max_heap_allocs: 0)
-fn Track.rebase(mut t: Track, now_ns: u64) {
+/// Moves `t` later by `delta_ns` when it still runs after `active_at_ns`, keeping its progress.
+/// Used once the host's clock becomes known.
+fn Track.rebase(mut t: Track, delta_ns: u64, active_at_ns: u64) {
     match t.state {
-        .Rest(_) => {}
-        .Sprung { seg, start_ns, end_ns } => {
-            if start_ns == 0 { t.state = .Sprung { seg, start_ns: now_ns, end_ns: ui.sat_add_u64(end_ns, now_ns) } }
+        .Sprung { seg, start_ns, end_ns } if end_ns > active_at_ns => {
+            t.state = .Sprung {
+                seg, start_ns: ui.sat_add_u64(start_ns, delta_ns), end_ns: ui.sat_add_u64(end_ns, delta_ns)
+            }
         }
-        .Linear { from, to, rate, start_ns, end_ns } => {
-            if start_ns == 0 { t.state = .Linear { from, to, rate, start_ns: now_ns, end_ns: ui.sat_add_u64(end_ns, now_ns) } }
+        .Linear { from, to, rate, start_ns, end_ns } if end_ns > active_at_ns => {
+            t.state = .Linear {
+                from, to, rate
+                start_ns: ui.sat_add_u64(start_ns, delta_ns), end_ns: ui.sat_add_u64(end_ns, delta_ns)
+            }
         }
+        _ => {}
     }
 }
 

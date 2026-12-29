@@ -145,3 +145,287 @@ test "Scene owns ui.motion.Clock synced from ticks and rebase_clock without pert
     w.prefer(.Reduced)
     assert w.motion.pref is .Reduced && w.clock().now_ns() == 36_666_667u64
 }
+
+@derive(Copy, Eq)
+priv enum ClockMsg {
+    Expand
+    ArmTimer
+    TimerFired
+}
+
+@derive(Copy)
+priv struct ClockApp {
+    expanded: bool = false
+    fired: u64 = 0u64
+}
+
+priv fn clock_app_draw(s: ClockApp, mut v: ui.View<ClockMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        let spring_x = v.spring("prog", if s.expanded { 100.0 } else { 0.0 }, ui.motion.SETTLE)
+        v.button_box("panel", "P", .Fixed(if s.expanded { 160.0 } else { 40.0 }), .Fixed(30.0), ui.StyleId.none(), .Expand)
+        v.spring_size()
+        v.rect("knob", ui.Box { w: .Fixed(10.0 + spring_x), h: .Fixed(10.0) })
+        v.scroll("scroller", ui.Box { w: .Fixed(180.0), h: .Fixed(40.0) }, |mut v| {
+            v.spacer("tall", .Fixed(180.0), .Fixed(200.0))
+        })
+    })
+}
+
+priv fn clock_app_on(mut s: ClockApp, move msg: ClockMsg, move cmds: ui.Cmds<ClockMsg>) -> ui.Cmds<ClockMsg> {
+    match msg {
+        .Expand => s.expanded = !s.expanded
+        .ArmTimer => cmds.after(std.time.millis(100), .TimerFired)
+        .TimerFired => s.fired += 1u64
+    }
+    cmds
+}
+
+test "transitions, View.spring, scroll springs, and Cmds.after timers follow Scene.clock" {
+    let app = ClockApp {}
+    let w = ui.Scene.open<ClockMsg>(32, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+
+    let root = ui.key("root")
+    let panel_id = root.child("panel")
+    let knob_id = root.child("knob")
+    let scroller_id = root.child("scroller")
+
+    // Start a size spring, a View.spring, a rubber-band scroll, and a 100 ms timer at time zero.
+    ui.dispatch_with(mut w, mut app, .Expand, clock_app_draw, clock_app_on)
+    ui.dispatch_with(mut w, mut app, .ArmTimer, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    let .Some(sc_r) = w.rect_of(scroller_id) else { assert false; return }
+    w.input_with(mut app, .Pan { x: sc_r.x + 10.0, y: sc_r.y + 10.0, dy: -30.0 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    assert w.later.len() == 1u64
+    assert w.next_deadline_ns() == .Some(100_000_000u64)
+
+    // 30 ms in, everything is mid-flight.
+    w.input_with(mut app, .Tick { now_ns: 30_000_000u64 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    let .Some(p30) = w.rect_of(panel_id) else { assert false; return }
+    let .Some(k30) = w.rect_of(knob_id) else { assert false; return }
+    let s30 = w.eph.scroll_at(scroller_id, w.shown_ns).x
+    assert p30.w > 40.0 && p30.w < 160.0
+    assert k30.w > 10.0 && k30.w < 110.0
+    assert s30 < 0.0
+    assert app.fired == 0u64
+
+    // Paused: 500 ms of host time move nothing, fire nothing, and ask for no frame.
+    w.pause_motion()
+    assert w.next_deadline_ns() is .None
+    assert !w.wants_frame()
+    w.input_with(mut app, .Tick { now_ns: 530_000_000u64 }, clock_app_draw, clock_app_on)
+    let k_paused = w.step_with(app, mut sh, text, clock_app_draw)
+    assert k_paused is ui.engine.FrameKind.Idle
+    assert app.fired == 0u64
+    let .Some(p_frozen) = w.rect_of(panel_id) else { assert false; return }
+    let .Some(k_frozen) = w.rect_of(knob_id) else { assert false; return }
+    assert p_frozen.w == p30.w && k_frozen.w == k30.w
+    assert w.eph.scroll_at(scroller_id, w.shown_ns).x == s30
+
+    // A step moves everything by exactly 20 ms while still paused.
+    let _ = w.step_motion(20_000_000u64)
+    assert w.wants_frame_now()
+    let k_stepped = w.step_with(app, mut sh, text, clock_app_draw)
+    assert !(k_stepped is ui.engine.FrameKind.Idle)
+    let .Some(p50) = w.rect_of(panel_id) else { assert false; return }
+    let .Some(k50) = w.rect_of(knob_id) else { assert false; return }
+    assert p50.w > p30.w && k50.w > k30.w
+    assert w.eph.scroll_at(scroller_id, w.shown_ns).x > s30
+    assert app.fired == 0u64
+
+    // At half speed the remaining 50 ms of the timer take 100 ms of host time.
+    w.set_motion_scale(500u32)
+    w.resume_motion()
+    assert w.next_deadline_ns() == .Some(630_000_000u64)
+    w.input_with(mut app, .Tick { now_ns: 610_000_000u64 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    assert app.fired == 0u64
+    w.input_with(mut app, .Tick { now_ns: 630_000_000u64 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    assert app.fired == 1u64
+}
+
+test "Scene.rebase_clock keeps the progress of motion stepped before the host clock was known" {
+    let app = ClockApp {}
+    let w = ui.Scene.open<ClockMsg>(32, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+
+    let root = ui.key("root")
+    let panel_id = root.child("panel")
+    let knob_id = root.child("knob")
+    let scroller_id = root.child("scroller")
+
+    // Start everything at motion time 20 ms while the host clock is still unknown.
+    let _ = w.step_motion(20_000_000u64)
+    assert w.now_ns == 0u64 && w.motion_now_ns() == 20_000_000u64
+    ui.dispatch_with(mut w, mut app, .Expand, clock_app_draw, clock_app_on)
+    ui.dispatch_with(mut w, mut app, .ArmTimer, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    let .Some(sc_r) = w.rect_of(scroller_id) else { assert false; return }
+    w.input_with(mut app, .Pan { x: sc_r.x + 10.0, y: sc_r.y + 10.0, dy: -30.0 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+
+    // 15 ms into the flight, still before the first host time.
+    let _ = w.step_motion(15_000_000u64)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    let .Some(p_pre) = w.rect_of(panel_id) else { assert false; return }
+    let .Some(k_pre) = w.rect_of(knob_id) else { assert false; return }
+    let s_pre = w.eph.scroll_at(scroller_id, w.shown_ns).x
+    assert p_pre.w > 40.0 && p_pre.w < 160.0
+    assert k_pre.w > 10.0 && k_pre.w < 110.0
+    assert s_pre < 0.0
+    assert app.fired == 0u64
+
+    // The first host time neither snaps a track nor fires the timer.
+    let t0: u64 = 50_000_000_000u64
+    w.rebase_clock(t0)
+    assert w.now_ns == t0
+    assert w.motion_now_ns() == t0 + 35_000_000u64
+    assert w.shown_ns == t0 + 35_000_000u64
+    assert w.motion.busy(w.motion_now_ns())
+    assert w.eph.scroll_busy(w.motion_now_ns())
+
+    w.input_with(mut app, .Tick { now_ns: t0 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    let .Some(p_at) = w.rect_of(panel_id) else { assert false; return }
+    let .Some(k_at) = w.rect_of(knob_id) else { assert false; return }
+    let s_at = w.eph.scroll_at(scroller_id, w.shown_ns).x
+    assert p_at.w == p_pre.w && k_at.w == k_pre.w && s_at == s_pre
+    assert app.fired == 0u64
+
+    // Another 15 ms continue from the same pose.
+    w.input_with(mut app, .Tick { now_ns: t0 + 15_000_000u64 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    let .Some(p_next) = w.rect_of(panel_id) else { assert false; return }
+    let .Some(k_next) = w.rect_of(knob_id) else { assert false; return }
+    let s_next = w.eph.scroll_at(scroller_id, w.shown_ns).x
+    assert p_next.w > p_pre.w && p_next.w < 160.0
+    assert k_next.w > k_pre.w && k_next.w < 110.0
+    assert s_next > s_pre && s_next < 0.0
+    assert app.fired == 0u64
+
+    // The timer was armed 15 ms before the rebase, so 85 ms remain.
+    w.input_with(mut app, .Tick { now_ns: t0 + 84_000_000u64 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    assert app.fired == 0u64
+    w.input_with(mut app, .Tick { now_ns: t0 + 85_000_000u64 }, clock_app_draw, clock_app_on)
+    let _ = w.step_with(app, mut sh, text, clock_app_draw)
+    assert app.fired == 1u64
+}
+
+test "Clock.raw_span rounds up to the host time that covers a span at the current speed" {
+    let c = ui.motion.Clock.new(7)
+    assert c.raw_span(1_000) == .Some(1_000)
+    for (scale, span, raw) in [(500u32, 1_000u64, 2_000u64), (3_000, 1_000, 334), (1, 5, 5_000), (100_000, 1, 1)] {
+        c.set_scale(scale)
+        assert c.raw_span(span) == .Some(raw)
+        let ran = ui.motion.Clock.new(0)
+        ran.set_scale(scale)
+        let _ = ran.advance(0)
+        assert ran.advance(raw - 1) < span && ran.advance(raw) >= span
+    }
+    c.set_scale(1)
+    assert c.raw_span(std.u64.MAX) == .Some(std.u64.MAX)
+    c.set_scale(0)
+    assert c.raw_span(1) is .None
+    c.set_scale(1_000)
+    c.pause()
+    assert c.raw_span(1) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drive_clock(mut w: ui.Scene<ClockMsg>) -> Option<u64> {
+    w.pause_motion()
+    let _ = w.step_motion(1_000_000)
+    w.set_motion_scale(250)
+    w.toggle_motion()
+    let deadline = w.next_deadline_ns()
+    w.set_motion_scale(1_000)
+    deadline
+}
+
+test "driving Scene.clock allocates nothing" {
+    let app = ClockApp {}
+    let w = ui.Scene.open<ClockMsg>(32, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clock_app_draw)
+    ui.dispatch_with(mut w, mut app, .ArmTimer, clock_app_draw, clock_app_on)
+    assert drive_clock(mut w) == .Some(396_000_000)
+}
+
+/// Fills the window and animates one box, without `View.spring`, so a live resize may run.
+priv fn live_clock_draw(s: ClockApp, mut v: ui.View<ClockMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.rect("panel", ui.Box { w: .Fixed(if s.expanded { 160.0 } else { 40.0 }), h: .Fixed(30.0) })
+        v.spring_size()
+        v.rect("wide", ui.Box { w: .Fill, h: .Fixed(10.0) })
+    })
+}
+
+namespace ui.engine
+
+test "synchronous live resize follows Scene.clock while paused, slowed, and back at full speed" {
+    provide { ui.WindowHost } {
+        let ms: u64 = 1_000_000
+        let app = ui.scene_helpers_tests.ClockApp {}
+        let sh = ui.Window.headless(.Dark)
+        sh.core.handle = 101
+        let w = ui.Scene.open<ui.scene_helpers_tests.ClockMsg>(32, 300.0, 200.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ui.scene_helpers_tests.live_clock_draw)
+        let panel = ui.key("root").child("panel")
+        let wide = ui.key("root").child("wide")
+        let host_now = 1_000 * ms
+        w.rebase_clock(host_now)
+        ui.dispatch_with(mut w, mut app, .Expand, ui.scene_helpers_tests.live_clock_draw, ui.scene_helpers_tests.clock_app_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ui.scene_helpers_tests.live_clock_draw)
+        let shown_w = w.rect_of(panel) ?? ui.Rect.zero()
+
+        let pool = ui.LiveRelayoutPool.empty()
+        let width: i32 = 300
+        // Speed in thousandths, with 0 for paused, and the motion time 16 ms of host time then take.
+        for (scale, moved_ns) in [(0u32, 0u64), (500, 8 * ms), (1_000, 16 * ms)] {
+            if scale == 0 { w.pause_motion() } else {
+                w.set_motion_scale(scale)
+                w.resume_motion()
+                w.input_with(mut app, .Tick { now_ns: host_now }, ui.scene_helpers_tests.live_clock_draw, ui.scene_helpers_tests.clock_app_on)
+                let _ = w.step_with(app, mut sh, ui.OutlineText {}, ui.scene_helpers_tests.live_clock_draw)
+            }
+            let motion_before = w.motion_now_ns()
+            let frames = w.frames
+            host_now = host_now + 16 * ms
+            width = width + 40
+            assert pool.park(mut sh, mut w, false, 4)
+            let resize = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: width * 16, b: 200 * 16, t_ns: host_now }
+            assert ui.live_relayout_dispatch(101, resize, pool.box_id()) == 1
+            pool.unpark_last(mut sh, mut w)
+
+            assert w.frames == frames + 1
+            assert w.motion_now_ns() == motion_before + moved_ns && w.shown_ns == w.motion_now_ns()
+            let .Some(now_w) = w.rect_of(panel) else { assert false; return }
+            assert if scale == 0 { now_w.w == shown_w.w } else { now_w.w > shown_w.w && now_w.w < 160.0 }
+            shown_w = now_w
+            let .Some(filled) = w.rect_of(wide) else { assert false; return }
+            assert filled.w == width.to_f32()
+
+            // A modal tick draws the next pose, or nothing while the clock is frozen.
+            host_now = host_now + 16 * ms
+            assert pool.park(mut sh, mut w, false, 4)
+            let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: host_now }
+            assert ui.live_relayout_dispatch(101, tick, pool.box_id()) == 1
+            pool.unpark_last(mut sh, mut w)
+            assert w.frames == frames + (if scale == 0 { 1 } else { 2 })
+            assert w.motion_now_ns() == motion_before + 2 * moved_ns
+            let .Some(ticked) = w.rect_of(panel) else { assert false; return }
+            shown_w = ticked
+        }
+        pool.close()
+        sh.core.handle = 0
+        sh.close()
+    }
+}

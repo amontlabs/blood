@@ -216,10 +216,11 @@ namespace ui
 @budget(max_heap_allocs: 0)
 pub fn Scene.capture_morph<Msg>(w: Scene<Msg>, mut out: Vec<ui.handoff.MorphSnapshot>) {
     out.clear()
+    let now = w.motion_now_ns()
     for i in 0..w.slab.v.decl.owner_gen.len() {
         if w.slab.v.decl.owner_gen[i] == 0 { continue }
         out.push(ui.engine.sample_owner(w.motion, w.eph, w.slab.v.decl, w.slab.shown, i,
-            w.routing.window, w.shown_ns, w.now_ns))
+            w.routing.window, w.shown_ns, now))
     }
 }
 

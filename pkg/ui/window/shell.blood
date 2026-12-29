@@ -346,6 +346,8 @@ priv struct LiveRelayoutBox {
     vw: f32
     vh: f32
     now_ns: u64
+    clock: ui.motion.Clock = ui.motion.Clock.new(0)
+    motion_base_ns: Option<u64> = .None
     shown_ns: u64
     frames: u64
     has_later: bool
@@ -404,6 +406,11 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         return 0u64
     }
     if modal_ev.t_ns > st.now_ns { st.now_ns = modal_ev.t_ns }
+    let _ = st.clock.advance(st.now_ns)
+    let motion_now = ui.motion_time(st.clock, st.motion_base_ns, st.now_ns)
+    let runs = !st.clock.is_frozen()
+    // A frozen clock that the last frame already shows has nothing new to draw.
+    let moves = runs || motion_now > st.shown_ns
     let kind: ui.engine.FrameKind = if modal_ev.kind == ui.engine.EV_RESIZE {
         let rw = ui.nonneg_f32(modal_ev.a.to_f32() / 16.0)
         let rh = ui.nonneg_f32(modal_ev.b.to_f32() / 16.0)
@@ -416,7 +423,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         }
     } else {
         let busy = st.motion.busy(st.shown_ns) || st.eph.scroll_busy(st.shown_ns) || st.decl.drifting()
-        if busy {
+        if busy && moves {
             ui.engine.FrameKind.Paint
         } else if st.has_later {
             // Timers are pending: yield this tick to the host so the app loop can
@@ -429,7 +436,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
             ui.engine.FrameKind.Idle
         }
     }
-    if st.motion.sizing_busy(st.shown_ns) { kind = .Relayout }
+    if moves && st.motion.sizing_busy(st.shown_ns) { kind = .Relayout }
     if kind is ui.engine.FrameKind.Idle {
         // Turn a still-running display link off once nothing moves and no timer remains.
         let _ = st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)
@@ -444,19 +451,19 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     let layout = kind is ui.engine.FrameKind.Relayout
     if layout {
         if st.motion.sizing && st.sizes.active.len() > 0u64 {
-            ui.engine.place_frame_host(st.decl, st.vw, st.vh, st.sh, st.motion, st.now_ns, mut st.sizes, mut st.laid)
+            ui.engine.place_frame_host(st.decl, st.vw, st.vh, st.sh, st.motion, motion_now, mut st.sizes, mut st.laid)
         } else {
             ui.engine.place_host(st.decl, st.vw, st.vh, st.sh, mut st.laid)
         }
         // `scroll_clock` carries a change to the next `Scene.step`, which repaints and picks hover.
-        let _ = st.eph.fit_scrolls(st.decl, st.laid, st.now_ns)
+        let _ = st.eph.fit_scrolls(st.decl, st.laid, motion_now)
         st.ran.push(ui.engine.Phase.Layout)
     }
     swap_shown(mut st)
-    ui.engine.commit(st.decl, st.laid, st.eph, st.prev, mut st.motion, kind, st.now_ns, mut st.shown)
+    ui.engine.commit(st.decl, st.laid, st.eph, st.prev, mut st.motion, kind, motion_now, mut st.shown)
     if ui.engine.release_occluded_focus(st.decl, st.shown, mut st.eph) {
         ui.engine.sync_focus_shown(st.decl, st.eph, mut st.shown)
-        if st.shown.has_hover_effects { ui.engine.refresh_hover_sidecars(st.decl, st.now_ns, mut st.shown) }
+        if st.shown.has_hover_effects { ui.engine.refresh_hover_sidecars(st.decl, motion_now, mut st.shown) }
     }
     ui.engine.ensure_field_text(st.fields.view_of(), st.eph, mut st.shown)
     ui.engine.refresh_field_chrome_host_text(st.decl, st.fields, st.stops.view_of(), st.laid, st.text, mut st.shown, st.eph)
@@ -471,10 +478,10 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     ui.engine.Backend.present(mut st.sh, st.decl, st.shown, st.out, kind)
     if !st.a11y.update.is_empty() { ui.engine.Backend.access(mut st.sh, st.a11y) }
     st.ran.push(ui.engine.Phase.Present)
-    st.motion.sweep(st.now_ns)
-    st.shown_ns = st.now_ns
+    st.motion.sweep(motion_now)
+    st.shown_ns = motion_now
     st.frames = st.frames + 1u64
-    let animating = st.motion.busy(st.shown_ns) || st.eph.scroll_busy(st.shown_ns) || st.decl.drifting()
+    let animating = runs && (st.motion.busy(st.shown_ns) || st.eph.scroll_busy(st.shown_ns) || st.decl.drifting())
     let active = live_relayout_active(animating, st.has_later, st.wake_timers)
     let _ = flush_with_flags(mut st.sh, st.decl.bytes.view_of(), kind, active, animating, 0u64)
     if st.sh.core.gpu.error is .None { st.routing.publish(mut st.latch) }
@@ -531,7 +538,7 @@ pub fn Window.poll_window<Msg>(
         return ui.WindowHost.poll(handle, wait_ms, mut ev)
     }
     let _ = text
-    let has_later = w.later.len() > 0u64
+    let has_later = w.next_deadline_ns() is .Some(_)
     let drop_box = sh.mode is ui.SurfaceMode.Headless
     if sh.live_box == 0u64 {
         sh.live_box = std.hot.box_new<Vec<LiveRelayoutBox>>(Vec.with_capacity<LiveRelayoutBox>(1u64))
@@ -564,6 +571,8 @@ pub fn Window.poll_window<Msg>(
         vw: w.slab.v.vw,
         vh: w.slab.v.vh,
         now_ns: w.now_ns,
+        clock: w.clock,
+        motion_base_ns: w.motion_base_ns,
         shown_ns: w.shown_ns,
         frames: w.frames,
         has_later,
@@ -612,6 +621,8 @@ pub fn Window.poll_window<Msg>(
             vw: out_vw,
             vh: out_vh,
             now_ns: out_now,
+            clock: out_clock,
+            motion_base_ns: _,
             shown_ns: out_shown_ns,
             frames: out_frames,
             has_later: _,
@@ -638,6 +649,7 @@ pub fn Window.poll_window<Msg>(
         w.select_caps = out_sel_caps
         end_live_relayout(mut w, out_vw, out_vh)
         w.now_ns = out_now
+        w.clock = out_clock
         w.shown_ns = out_shown_ns
         w.frames = out_frames
         w.fullscreen = out_fs
@@ -757,7 +769,7 @@ pub fn LiveRelayoutPool.park<Msg>(
         std.hot.box_put<Vec<LiveRelayoutBox>>(p.box_id, move boxes)
         return false
     }
-    let has_later = w.later.len() > 0u64
+    let has_later = w.next_deadline_ns() is .Some(_)
     let live_text = sh.host_text()
     let spare = match pop_live_box(mut p.spares) {
         .Some(sb) => sb
@@ -784,6 +796,8 @@ pub fn LiveRelayoutPool.park<Msg>(
         vw: _,
         vh: _,
         now_ns: _,
+        clock: _,
+        motion_base_ns: _,
         shown_ns: _,
         frames: _,
         has_later: _,
@@ -812,6 +826,8 @@ pub fn LiveRelayoutPool.park<Msg>(
         vw: w.slab.v.vw,
         vh: w.slab.v.vh,
         now_ns: w.now_ns,
+        clock: w.clock,
+        motion_base_ns: w.motion_base_ns,
         shown_ns: w.shown_ns,
         frames: w.frames,
         has_later,
@@ -897,6 +913,8 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
             vw: out_vw,
             vh: out_vh,
             now_ns: out_now,
+            clock: out_clock,
+            motion_base_ns: _,
             shown_ns: out_shown_ns,
             frames: out_frames,
             has_later: _,
@@ -922,6 +940,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
         w.select_caps = out_sel_caps
         end_live_relayout(mut w, out_vw, out_vh)
         w.now_ns = out_now
+        w.clock = out_clock
         w.shown_ns = out_shown_ns
         w.frames = out_frames
         w.fullscreen = out_fs

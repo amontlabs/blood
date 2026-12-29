@@ -144,9 +144,12 @@ pub struct Scene<Msg> {
     slab: ui.engine.Frame<Msg>
     eph: ui.engine.Ephemera
     motion: ui.engine.Tracks
-    /// Motion clock driven by `Input.Tick` and anchored by `Scene.rebase_clock` for app-owned
-    /// `ui.motion` tracks; `motion`, `Cmds.after` timers, and scroll still sample `now_ns`.
+    /// Motion clock driven by `Input.Tick` and anchored by `Scene.rebase_clock`.
     priv clock: ui.motion.Clock = ui.motion.Clock.new(0)
+    /// `.None` until the clock is first paused, scaled, or stepped: motion then runs on `now_ns`.
+    /// Afterwards motion time is this base plus `clock.now_ns()`, which keeps the time lost or
+    /// gained when the clock runs at `1x` again.
+    priv motion_base_ns: Option<u64> = .None
     a11y: ui.engine.Access
     authority: ui.authority.ControlRegistry
     latch: ui.authority.DisplayedLatch
@@ -298,58 +301,96 @@ pub fn Scene.prefer<Msg>(mut w: ui.Scene<Msg>, pref: ui.MotionPref) {
     w.motion.restrict(pref)
 }
 
+/// Internal to `pkg/ui`: the time motion runs on, given a scene's clock, base, and host time.
+fn motion_time(clock: ui.motion.Clock, base_ns: Option<u64>, now_ns: u64) -> u64 {
+    match base_ns {
+        .Some(base) => sat_add_u64(base, clock.now_ns())
+        .None => now_ns
+    }
+}
+
+/// Internal to `pkg/ui`: the time tracks, timers, and scroll springs run on. Equals
+/// `now_ns` until `Scene.clock` is first paused, scaled, or stepped.
+pub fn Scene.motion_now_ns<Msg>(w: ui.Scene<Msg>) -> u64 { motion_time(w.clock, w.motion_base_ns, w.now_ns) }
+
+/// Moves motion from the host's time onto `w.clock` at the current instant.
+priv fn Scene.engage_motion_clock<Msg>(mut w: ui.Scene<Msg>) {
+    if w.motion_base_ns is .Some(_) { return }
+    // A paused clock takes a new raw time without moving, so the switch does not count
+    // host time the clock has not seen yet.
+    let was_paused = w.clock.is_paused()
+    w.clock.pause()
+    let _ = w.clock.advance(w.now_ns)
+    if !was_paused { w.clock.resume() }
+    w.motion_base_ns = .Some(w.now_ns.saturating_sub(w.clock.now_ns()))
+}
+
+/// Asks for the frame that shows motion again after a frozen clock starts to move.
+priv fn Scene.wake_motion<Msg>(mut w: ui.Scene<Msg>) {
+    w.hover_only_paint = false
+    w.pending = w.pending.join(input_tick_need(w))
+}
+
 /// Returns a copy of the scene's motion clock, driven by `Input.Tick` and anchored by
-/// `Scene.rebase_clock` for app-owned `ui.motion` tracks. Internal `Tracks` (`w.motion`),
-/// `Cmds.after` timers, and scroll still sample `w.now_ns` until wired in a follow-up.
+/// `Scene.rebase_clock`. Size and style transitions, `View.spring`, scroll springs, and
+/// `Cmds.after` timers follow it; use it for app-owned `ui.motion` tracks too.
 @budget(max_heap_allocs: 0)
 pub fn Scene.clock<Msg>(w: ui.Scene<Msg>) -> ui.motion.Clock { w.clock }
 
-/// Pauses the scene's motion clock without jumping when resumed.
-/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
-/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
-/// continue sampling `w.now_ns` until wired in a follow-up.
+/// Freezes everything that follows `Scene.clock`, including `Cmds.after` timers. Resuming continues
+/// from the same instant without a jump.
 @budget(max_heap_allocs: 0)
-pub fn Scene.pause_motion<Msg>(mut w: ui.Scene<Msg>) { w.clock.pause() }
+pub fn Scene.pause_motion<Msg>(mut w: ui.Scene<Msg>) {
+    w.engage_motion_clock()
+    w.clock.pause()
+}
 
 /// Resumes the scene's motion clock at its current scale.
-/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
-/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
-/// continue sampling `w.now_ns` until wired in a follow-up.
 @budget(max_heap_allocs: 0)
-pub fn Scene.resume_motion<Msg>(mut w: ui.Scene<Msg>) { w.clock.resume() }
+pub fn Scene.resume_motion<Msg>(mut w: ui.Scene<Msg>) {
+    w.clock.resume()
+    w.wake_motion()
+}
 
 /// Toggles the scene's motion clock between paused and running.
-/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
-/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
-/// continue sampling `w.now_ns` until wired in a follow-up.
 @budget(max_heap_allocs: 0)
-pub fn Scene.toggle_motion<Msg>(mut w: ui.Scene<Msg>) { w.clock.toggle() }
+pub fn Scene.toggle_motion<Msg>(mut w: ui.Scene<Msg>) {
+    if w.clock.is_paused() { w.resume_motion() } else { w.pause_motion() }
+}
 
 /// Sets the scene's motion clock speed in thousandths (`1000` = `1x`, `0` = halted), clamped to `100_000`.
-/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
-/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
-/// continue sampling `w.now_ns` until wired in a follow-up.
+/// Everything that follows `Scene.clock` changes speed with it, including `Cmds.after` timers.
 @budget(max_heap_allocs: 0)
-pub fn Scene.set_motion_scale<Msg>(mut w: ui.Scene<Msg>, scale_milli: u32) { w.clock.set_scale(scale_milli) }
+pub fn Scene.set_motion_scale<Msg>(mut w: ui.Scene<Msg>, scale_milli: u32) {
+    if scale_milli == w.clock.scale_milli() { return }
+    w.engage_motion_clock()
+    w.clock.set_scale(scale_milli)
+    w.wake_motion()
+}
 
-/// Explicitly steps the scene's motion clock by `dt_ns` (even while paused) and returns its new time.
-/// Affects only `Scene.clock()` (driven by `Input.Tick` / `rebase_clock` for app-owned
-/// `ui.motion` tracks); internal `Tracks` (`w.motion`), `Cmds.after` timers, and scroll
-/// continue sampling `w.now_ns` until wired in a follow-up.
+/// Steps the scene's motion clock by `dt_ns`, even while paused, asks for a frame when something is
+/// moving, and returns the clock's new time. A `Cmds.after` timer that became due fires on the next
+/// `Input.Tick`.
 @budget(max_heap_allocs: 0)
-pub fn Scene.step_motion<Msg>(mut w: ui.Scene<Msg>, dt_ns: u64) -> u64 { w.clock.step(dt_ns) }
+pub fn Scene.step_motion<Msg>(mut w: ui.Scene<Msg>, dt_ns: u64) -> u64 {
+    w.engage_motion_clock()
+    let stepped = w.clock.step(dt_ns)
+    w.wake_motion()
+    stepped
+}
 
 /// Whether the shell must request the very next display refresh immediately: a frame is pending,
-/// a spring or scroll track is moving, or a canvas stroke drifts, or a deferred pointer-leave probe
-/// is queued. Unlike `wants_frame`, this stays
-/// false when only a future `Cmds.after` timer is queued, so hosts can wait until `next_deadline_ns`.
+/// something moves while the motion clock runs, or a deferred pointer-leave probe is queued. Unlike
+/// `wants_frame`, this stays false when only a future `Cmds.after` timer is queued, so hosts can
+/// wait until `next_deadline_ns`.
 @budget(max_heap_allocs: 0)
 pub fn Scene.wants_frame_now<Msg>(w: ui.Scene<Msg>) -> bool {
-    !(w.pending is ui.engine.FrameKind.Idle) || moving(w)
+    !(w.pending is ui.engine.FrameKind.Idle) || (moving(w) && !shows_frozen_motion(w))
         || (!w.quit && w.eph.input_grip is .None && w.eph.drag is .None && w.input_pending_leave is .Some(_))
 }
 
-/// Earliest `due_ns` among queued `Cmds.after` timers, or `.None` when no timer is pending.
+/// Host time at which the earliest queued `Cmds.after` timer is due at the clock's current speed, or
+/// `.None` when none is pending or the clock is frozen before it.
 @budget(max_heap_allocs: 0)
 pub fn Scene.next_deadline_ns<Msg>(w: ui.Scene<Msg>) -> Option<u64> {
     let n = w.later.len()
@@ -359,14 +400,19 @@ pub fn Scene.next_deadline_ns<Msg>(w: ui.Scene<Msg>) -> Option<u64> {
         let due = w.later[i].due_ns
         if due < best { best = due }
     }
-    .Some(best)
+    if w.motion_base_ns is .None { return .Some(best) }
+    let motion_now = w.motion_now_ns()
+    if best <= motion_now { return .Some(w.now_ns) }
+    let wait_ns = w.clock.raw_span(best - motion_now)?
+    .Some(sat_add_u64(w.now_ns, wait_ns))
 }
 
 /// Whether the shell should keep its display link running: a frame is asked for, something
-/// shown in the last one is still moving, a canvas stroke drifts, or a `Cmds.after` is still to fire.
+/// shown in the last one is still moving, a canvas stroke drifts, or a `Cmds.after` is still to fire
+/// on a running motion clock.
 @budget(max_heap_allocs: 0)
 pub fn Scene.wants_frame<Msg>(w: ui.Scene<Msg>) -> bool {
-    w.wants_frame_now() || w.later.len() > 0
+    w.wants_frame_now() || w.next_deadline_ns() is .Some(_)
 }
 
 /// Marks app state dirty after an external mutation outside `App.on` (such as draining async I/O),
@@ -454,7 +500,7 @@ pub fn Scene.pressed<Msg>(w: ui.Scene<Msg>) -> ui.Id {
 pub fn Scene.needs_routes_step<Msg>(w: ui.Scene<Msg>) -> bool {
     let dirty = !(w.pending is ui.engine.FrameKind.Idle) || w.staged
     if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) {
-        if dirty || w.now_ns > w.shown_ns { return true }
+        if dirty || w.motion_now_ns() > w.shown_ns { return true }
     }
     dirty && w.live_routes_hash != w.routing.routes_hash
 }
@@ -568,7 +614,7 @@ priv fn resolve_pending_focus<Msg>(mut w: Scene<Msg>) -> Option<ui.authority.Tar
         return .Some(target)
     }
     if ui.engine.focus_zero_alpha_node(w.slab.v.decl, w.slab.shown, id) is .Some(node)
-        && focus_entering(w.slab.v.decl, w.motion, node, w.now_ns) {
+        && focus_entering(w.slab.v.decl, w.motion, node, w.motion_now_ns()) {
         w.pending_focus = .Some(target)
     }
     .None
@@ -659,7 +705,7 @@ fn purge_retired_simple_fields<Msg>(mut w: Scene<Msg>) {
 priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
     let measure_dropped = w.staged_measure_dropped
     w.staged_measure_dropped = false
-    if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
+    if w.staged && !measure_dropped && w.draft.now_ns == w.motion_now_ns() && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
         && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
         && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
         swap_draw_target(mut w)
@@ -682,14 +728,14 @@ priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
         w.slab.v.purge_retired_simple_fields(w.authority, w.routing.window)
         w.slab.v.begin_with_hover(w.eph.hover)
         w.slab.v.window = w.routing.window
-        w.slab.v.now_ns = w.now_ns
+        w.slab.v.now_ns = w.motion_now_ns()
         true
     }
 }
 
 priv fn finalize_build_phase<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
     ui.engine.ensure_track_capacity(mut w.motion, w.slab.v.decl, w.slab.shown, kind)
-    w.motion.start_sizes(w.slab.v.decl, w.slab.shown, w.now_ns, kind, mut w.slab.sizes)
+    w.motion.start_sizes(w.slab.v.decl, w.slab.shown, w.motion_now_ns(), kind, mut w.slab.sizes)
     w.slab.ran.push(ui.engine.Phase.Build)
 }
 
@@ -741,7 +787,7 @@ fn begin_draft<Msg>(mut w: Scene<Msg>) {
     w.draft.window = w.routing.window
     w.draft.vw = w.slab.v.vw
     w.draft.vh = w.slab.v.vh
-    w.draft.now_ns = w.now_ns
+    w.draft.now_ns = w.motion_now_ns()
 }
 
 /// Internal to `pkg/ui`: restores a staged live `View` backed up around a scratch probe draw.
@@ -860,7 +906,7 @@ priv fn begin_probe_draw<Msg>(mut w: Scene<Msg>, target: ui.Id, include_self: bo
     w.draft.window = w.routing.window
     w.draft.vw = w.slab.v.vw
     w.draft.vh = w.slab.v.vh
-    w.draft.now_ns = w.now_ns
+    w.draft.now_ns = w.motion_now_ns()
 }
 
 /// Starts a scratch field request draw without advancing or disturbing the live memo book.
@@ -1057,7 +1103,7 @@ fn step_begin<Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, mut shell: S) -> 
     w.hover_only_paint = false
     let kind = w.pending
     w.pending = ui.engine.FrameKind.Idle
-    if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) && w.now_ns > w.shown_ns {
+    if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) && w.motion_now_ns() > w.shown_ns {
         kind = kind.join(ui.engine.FrameKind.Paint)
         hover_only = false
     }
@@ -1313,7 +1359,7 @@ priv fn can_reuse_shown_pose<Msg>(
         && !w.motion.morph.pending
         && !w.motion.sizing && !w.motion.stretching && !w.motion.styling
         && !w.scroll_moved
-        && !w.eph.scroll_busy(w.now_ns)
+        && !w.eph.scroll_busy(w.motion_now_ns())
         && w.eph.scroll_clock == w.last_commit_scroll_clock
         // Quiescent fields are safe: `focus`, `press`, `pointer_focus`, and `edit_gen` are
         // unchanged and `caret`, `selection`, and `preedit` are all `.None`, leaving
@@ -1346,7 +1392,7 @@ priv fn can_reuse_shown_pose<Msg>(
 
 @budget(max_heap_allocs: 0)
 priv fn sync_scene_hover_sidecars<Msg>(mut w: ui.Scene<Msg>) {
-    ui.engine.refresh_hover_sidecars(w.slab.v.decl, w.now_ns, mut w.slab.shown)
+    ui.engine.refresh_hover_sidecars(w.slab.v.decl, w.motion_now_ns(), mut w.slab.shown)
     if w.slab.v.decl.surfaces.len() > 0u64 {
         w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
     }
@@ -1371,11 +1417,12 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     let layout = build || kind is ui.engine.FrameKind.Relayout
     let paint = !(kind is ui.engine.FrameKind.Idle)
     if layout {
+        let mnow = w.motion_now_ns()
         if !build || w.motion.sizing || !w.slab.v.place_regions_with(text, mut w.slab.laid) {
             ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
-                w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
+                w.motion, mnow, mut w.slab.sizes, mut w.slab.laid)
         }
-        if w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
+        if w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, mnow) { w.scroll_moved = true }
         w.slab.ran.push(ui.engine.Phase.Layout)
     }
     w.surfaces_dirty = false
@@ -1420,7 +1467,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             }
             w.slab.swap_shown()
             w.prev_pose_gen = old_shown_gen
-            ui.engine.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.now_ns, mut w.slab.shown)
+            ui.engine.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.motion_now_ns(), mut w.slab.shown)
             w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
             let focus_before = w.eph.focus
             let vis_before = w.slab.shown.focus_visible
@@ -1555,8 +1602,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         }
         if !w.a11y.update.is_empty() { ui.engine.Backend.access(mut shell, w.a11y) }
         w.slab.ran.push(ui.engine.Phase.Present)
-        w.motion.sweep(w.now_ns)
-        w.shown_ns = w.now_ns
+        let mnow = w.motion_now_ns()
+        w.motion.sweep(mnow)
+        w.shown_ns = mnow
     }
     w.frames = w.frames + 1
     w.last_step_frames = w.frames
@@ -1621,7 +1669,7 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
     match effect {
         ui.Effect.Send { .. } => ()
         ui.Effect.After { delay_ns, msg } => {
-            let due_ns: u64 = sat_add_u64(w.now_ns, delay_ns)
+            let due_ns: u64 = sat_add_u64(w.motion_now_ns(), delay_ns)
             w.later.push(ui.engine.Later<Msg> { due_ns, msg: move msg })
         }
         ui.Effect.Focus { key } => {
@@ -1650,9 +1698,10 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
             }
         }
         ui.Effect.Animate { key, prop, to, token } => {
-            let from = if w.motion.has_track(key, prop) { w.motion.at(key, prop, w.now_ns) }
+            let mnow = w.motion_now_ns()
+            let from = if w.motion.has_track(key, prop) { w.motion.at(key, prop, mnow) }
                 else { shown_prop_pose(w.slab.shown, key, prop) }
-            w.motion.animate(key, prop, from, to, w.now_ns, .Curve(token.enter))
+            w.motion.animate(key, prop, from, to, mnow, .Curve(token.enter))
             w.pending = w.pending.join(if prop is .Width | .Height { .Relayout } else { .Paint })
         }
         ui.Effect.Quit => { w.quit = true }
@@ -4165,28 +4214,30 @@ fn sat_add_u64(a: u64, b: u64) -> u64 {
 pub fn Scene.rebase_clock<Msg>(mut w: ui.Scene<Msg>, now_ns: u64) {
     w.hover_only_paint = false
     if w.now_ns != 0u64 || now_ns == 0u64 { return }
+    let active_at_ns = w.motion_now_ns()
     for item in mut w.later { item.due_ns = sat_add_u64(item.due_ns, now_ns) }
     for it in mut w.motion.items {
-        if it.s.start_ns == 0u64 && it.s.end_ns > 0u64 && !it.pin.is_settled() {
-            it.s.start_ns = now_ns
+        if it.s.end_ns > active_at_ns && !it.pin.is_settled() {
+            it.s.start_ns = sat_add_u64(it.s.start_ns, now_ns)
             it.s.end_ns = sat_add_u64(it.s.end_ns, now_ns)
         }
     }
-    w.slab.v.springs.rebase(now_ns)
-    w.draft.springs.rebase(now_ns)
+    w.slab.v.springs.rebase(now_ns, active_at_ns)
+    w.draft.springs.rebase(now_ns, active_at_ns)
     for sc in mut w.eph.scroll {
-        if sc.y.start_ns == 0u64 && sc.y.end_ns > 0u64 {
-            sc.y.start_ns = now_ns
+        if sc.y.end_ns > active_at_ns {
+            sc.y.start_ns = sat_add_u64(sc.y.start_ns, now_ns)
             sc.y.end_ns = sat_add_u64(sc.y.end_ns, now_ns)
         }
     }
     w.now_ns = now_ns
+    if w.motion_base_ns is .Some(base) { w.motion_base_ns = .Some(sat_add_u64(base, now_ns)) }
     let was_paused = w.clock.is_paused()
     w.clock.pause()
     let _ = w.clock.advance(now_ns)
     if !was_paused { w.clock.resume() }
-    if w.shown_ns == 0u64 { w.shown_ns = now_ns }
-    if w.staged && w.draft.now_ns == 0u64 { w.draft.now_ns = now_ns }
+    w.shown_ns = sat_add_u64(w.shown_ns, now_ns)
+    if w.staged { w.draft.now_ns = sat_add_u64(w.draft.now_ns, now_ns) }
 }
 
 @budget(max_heap_allocs: 0)
@@ -4218,7 +4269,7 @@ fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameK
     let moved = false
     loop {
         let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
-        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.now_ns) {
+        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.motion_now_ns()) {
             moved = true
             break ()
         }
@@ -4234,7 +4285,7 @@ fn on_pan<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKin
     w.eph.pointer_x = x
     w.eph.pointer_y = y
     let .Some(s) = w.scroll_range(x, y) else { return .Idle }
-    let moved = w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.height, w.now_ns, w.motion.spring(.Scroll))
+    let moved = w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.height, w.motion_now_ns(), w.motion.spring(.Scroll))
     if moved { w.scroll_moved = true }
     paint_if(moved)
 }
@@ -4253,7 +4304,14 @@ fn pop_due_timer<Msg>(mut w: ui.Scene<Msg>, now_ns: u64, mut i: u64, mut rem: u6
     }
 }
 
+/// True when the clock is frozen and the last frame already shows that instant, so another frame
+/// would draw the same motion.
+priv fn shows_frozen_motion<Msg>(w: ui.Scene<Msg>) -> bool {
+    w.clock.is_frozen() && w.motion_now_ns() <= w.shown_ns && w.eph.scroll_clock == w.last_commit_scroll_clock
+}
+
 fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+    if shows_frozen_motion(w) { return ui.engine.FrameKind.Idle }
     if springing(w) { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Motion } }
     else if w.motion.sizing_busy(w.shown_ns) { ui.engine.FrameKind.Relayout }
     else { paint_if(moving(w)) }
@@ -4543,12 +4601,13 @@ fn input_begin_meta<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64, k
         ui.Input.Tick { now_ns } => {
             w.now_ns = now_ns
             let _ = w.clock.advance(now_ns)
+            let mnow = w.motion_now_ns()
             let n = w.later.len()
             let any_due = for i in 0..n {
-                if w.later[i].due_ns <= now_ns { break true }
+                if w.later[i].due_ns <= mnow { break true }
             } else { false }
             if any_due {
-                (ui.engine.FrameKind.Idle, .Tick { now_ns, rem: n })
+                (ui.engine.FrameKind.Idle, .Tick { now_ns: mnow, rem: n })
             } else {
                 (input_tick_need(w), .Done)
             }

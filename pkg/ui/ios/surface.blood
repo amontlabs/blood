@@ -358,7 +358,8 @@ priv fn reveal_focus<Msg>(mut s: Surface<Msg>, pending: Option<ui.authority.Targ
             let inner_y = view.y + 0.5 * ui.nonneg_f32(view.h - view_h)
             let limit = ui.nonneg_f32(ui.engine.content_h_laid(s.window.slab.v.decl, i, s.window.slab.laid.target) - view_h)
             let scroll_id = s.window.slab.v.decl.id[i]
-            let at = s.window.eph.scroll_at(scroll_id, s.window.now_ns).x
+            let now = s.window.motion_now_ns()
+            let at = s.window.eph.scroll_at(scroll_id, now).x
             let margin = std.num.min<f32>(8.0, 0.5 * ui.nonneg_f32(view_h - field.h))
             let rel_y = y - inner_y
             let top = rel_y - margin
@@ -370,10 +371,10 @@ priv fn reveal_focus<Msg>(mut s: Surface<Msg>, pending: Option<ui.authority.Targ
             } else {
                 at
             }
-            if to != at && s.window.eph.scroll_by(scroll_id, to - at, limit, s.window.now_ns) {
+            if to != at && s.window.eph.scroll_by(scroll_id, to - at, limit, now) {
                 moved = true
             }
-            y = y - s.window.eph.scroll_at(scroll_id, s.window.now_ns).x
+            y = y - s.window.eph.scroll_at(scroll_id, now).x
         }
         cur = s.window.slab.v.decl.parent[i]
     }

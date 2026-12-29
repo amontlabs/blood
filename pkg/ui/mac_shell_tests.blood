@@ -2418,3 +2418,20 @@ int main(void) {
         assert out.status is .Code { code: 0 }
     }
 }
+
+test "macOS headless windows each keep their own in-memory clipboard" {
+    provide { ui.WindowHost } {
+        if !ui.host_capabilities().has(ui.CAP_GLASS) { return }
+        let first = ui.Window.open(160.0, 100.0, "clip-1", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        defer first.close()
+        let second = ui.Window.open(160.0, 100.0, "clip-2", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        defer second.close()
+        assert first.is_open() && second.is_open()
+        assert first.clipboard_read() is .None && second.clipboard_read() is .None
+        assert first.clipboard_write("headless-utf8-\u{00E9}")
+        assert first.clipboard_read() == .Some("headless-utf8-\u{00E9}")
+        assert second.clipboard_read() is .None
+        assert first.clipboard_write("")
+        assert first.clipboard_read() is .None
+    }
+}

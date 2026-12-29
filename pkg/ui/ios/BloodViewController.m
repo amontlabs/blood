@@ -220,6 +220,10 @@ uint64_t blood_ui_set_text_context(uint64_t h, const UiTextContext *ctx, uint64_
     return 0;
 }
 
+uint64_t blood_ui_system_dark(void) {
+    return 0uLL;
+}
+
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
 @implementation BloodSurface

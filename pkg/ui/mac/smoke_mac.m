@@ -4466,6 +4466,15 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
     ok = ok && blood_ui_clipboard_read(h, clip_buf, 4uLL) == 0uLL && clip_buf[0] == 0u;
     ok = ok && blood_ui_clipboard_read(h, clip_buf, sizeof(clip_buf)) == clip_len;
     ok = ok && memcmp(clip_buf, clip_msg, (size_t)clip_len) == 0;
+    // The OS appearance is light or dark, and stays the OS's when the app picks its own.
+    uint64_t os_dark = blood_ui_system_dark();
+    ok = ok && (os_dark == 1uLL || os_dark == 2uLL);
+    if (NSApp) {
+        NSAppearance *app_look = NSApp.appearance;
+        NSApp.appearance = [NSAppearance appearanceNamed:os_dark == 2uLL ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+        ok = ok && blood_ui_system_dark() == os_dark;
+        NSApp.appearance = app_look;
+    }
     const uint64_t clip_max = 16uLL * 1024uLL * 1024uLL;
     uint8_t *clip_big = (uint8_t *)calloc((size_t)clip_max + 1u, 1u);
     ok = ok && clip_big && blood_ui_clipboard_write(h, clip_big, clip_max + 1uLL) == 0uLL;

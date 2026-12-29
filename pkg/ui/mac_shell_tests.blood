@@ -2435,3 +2435,24 @@ test "macOS headless windows each keep their own in-memory clipboard" {
         assert first.clipboard_read() is .None
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn system_dark_allocates_nothing() -> Option<ui.tokens.Theme> needs { ui.WindowHost } {
+    ui.system_dark()
+}
+
+test "ui.system_dark reports the macOS appearance without a window, and nothing on other hosts" {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let theme = system_dark_allocates_nothing()
+        if std.os.target_os() != 1u8 {
+            assert theme is .None
+            return
+        }
+        // `defaults` fails when the key is absent, which is what light mode looks like.
+        let cmd = std.sys.command("defaults")
+        for a in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut cmd, a) }
+        let style = std.sys.Process.run_status(cmd)?
+        let dark = style.status is .Code { code: 0 } && style.stdout.contains("Dark")
+        if dark { assert theme is .Some(.Dark) } else { assert theme is .Some(.Light) }
+    }
+}

@@ -1429,6 +1429,10 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_set_text_context(
     return 0uLL;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_system_dark(void) {
+    return 0uLL;
+}
+
 // --- Input translation ---
 
 static bool blood_android_find_pointer(

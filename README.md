@@ -1,5 +1,6 @@
 > [!NOTE]
-> **Ravine fork (`amontlabs/blood`):** This `ravine` branch tracks upstream `v0.0.22` plus Ravine's general-purpose `pkg/ui` and `std/rt` enhancements and fixes, intended for upstream. See [`RAVINE.md`](RAVINE.md) for the change ledger and [`UPSTREAMING.md`](UPSTREAMING.md) for PR rules.
+> **Ravine fork (`amontlabs/blood`)**
+> The `ravine` branch tracks upstream `v0.0.22` with general-purpose changes to `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, `pkg/ui/terminal`, `pkg/vt`, `pkg/quic`, `apps/bterm` and `std/rt`. Tern-only work, including app-specific webviews and private hybrid TLS signature schemes, lives on `tern/parity-fixes`. Never merge it into `ravine` or include it in `pr/*`. See the [change ledger](RAVINE.md) and [PR rules](UPSTREAMING.md).
 
 <div align="center">
 

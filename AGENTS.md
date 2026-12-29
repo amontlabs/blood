@@ -52,8 +52,10 @@ Set `BLOOD_STD_STORE=0` (or empty) to disable mounting the sealed `std-store`; a
 
 Applies only to `amontlabs/blood` on `ravine`. Before cutting a `pr/*` branch, read [which files stay on `ravine`](UPSTREAMING.md#files-that-stay-on-ravine).
 
+- Scope covers general-purpose changes in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, `pkg/ui/terminal`, `pkg/vt`, `pkg/quic`, `apps/bterm` and `std/rt`.
+- Tern-only work, including app-specific webviews and private hybrid TLS signature schemes, lives on `tern/parity-fixes`. Never merge it into `ravine` or include it in `pr/*`.
 - Fast-forward `production` and `dev` from `upstream` only; never commit fork work there.
 - Rebase `ravine` linearly onto upstream release tags (for example, `v0.0.22`); never merge `upstream` into `ravine`.
 - Cut every `pr/<topic>` branch from `upstream/dev` with one coherent change per branch; follow [`UPSTREAMING.md`](UPSTREAMING.md).
 - Update [`RAVINE.md`](RAVINE.md) in its own commit on `ravine` so code commits cherry-pick cleanly to `pr/*`.
-- Run `sh tools/kaizen-check --strict`, `blood check pkg/ui/ pkg/ui/app/ std/rt/`, `blood lint pkg/ui/ pkg/ui/app/ std/rt/`, and affected tests (including `mac_smoke_tests.blood` on macOS changes) before tagging `ravine-v<upstream>-r<N>`.
+- Run `sh tools/kaizen-check --strict`, `blood check pkg/ui/ pkg/ui/desktop/ pkg/ui/app/ pkg/ui/web/ pkg/ui/terminal/ pkg/vt/ pkg/quic/ apps/bterm/ std/rt/`, `blood lint pkg/ui/ pkg/ui/desktop/ pkg/ui/app/ pkg/ui/web/ pkg/ui/terminal/ pkg/vt/ pkg/quic/ apps/bterm/ std/rt/`, and the [release checks](RAVINE.md#rebase-and-release-checklist) before tagging `ravine-v<upstream>-r<N>`.

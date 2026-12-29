@@ -6,8 +6,9 @@ For upstream's own rules, also read [`AGENTS.md`](AGENTS.md), [`docs/blood-style
 
 ## 1. What to upstream vs. keep outside the fork
 
-- **Upstream** general bug fixes, idle/CPU wins, and clean layout-compatible platform parity fixes in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, and `std/rt` (preserving existing wire/binary struct sizes; additive host entrypoints and repurposed struct padding fields are allowed).
-- **Keep outside the fork (in Ravine's own macOS shim)** anything application-specific or macOS-shell opinionated (custom `NSMenu`, `NSStatusItem`, `WKWebView` preview windows, hosted `NSSecureTextField`, `NSTextView` panes, custom Metal material shaders — while generic precompiled `.metallib` registration APIs are allowed).
+- **Upstream** general-purpose fixes and enhancements in `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/app`, `pkg/ui/terminal`, `pkg/vt`, `pkg/quic`, `apps/bterm` and `std/rt`. Preserve existing wire and binary struct sizes. Additive host entrypoints and repurposed padding are allowed.
+- Tern-only work, including app-specific webviews and private hybrid TLS signature schemes, lives on `tern/parity-fixes`. Never merge it into `ravine` or include it in `pr/*`.
+- **Keep in Ravine's own macOS shim** anything application-specific or macOS-shell opinionated (custom `NSMenu`, `NSStatusItem`, `WKWebView` preview windows, hosted `NSSecureTextField`, `NSTextView` panes, custom Metal material shaders — while generic precompiled `.metallib` registration APIs are allowed).
 - **Confront gaps from first principles before patching `pkg/ui`.** Never patch Blood to imitate another toolkit's pattern when an idiomatic Blood solution already exists with zero fork diff.
 - **One coherent change per PR and per commit.** Keep diffs surgical and minimal; update matching `///` doc comments and `pkg/ui/AGENTS.md` in the same commit.
 
@@ -22,12 +23,13 @@ For upstream's own rules, also read [`AGENTS.md`](AGENTS.md), [`docs/blood-style
   - `BASE_REF=upstream/dev sh tools/kaizen-check --strict`
   - `blood check <touched packages>` and `blood lint <touched files>`
   - Headless `FakeShell` / `Tape` unit tests covering the fix (failing before the fix, passing after)
+  - Run the affected suites, including `blood test pkg/vt/ pkg/ui/terminal/ apps/bterm/` for terminal changes and `blood test pkg/quic/ pkg/http/h3/` for QUIC changes.
   - On macOS host changes: `blood test pkg/ui/mac_smoke_tests.blood pkg/ui/window_host_tests.blood pkg/ui/gpu_abi_tests.blood`
   - On `std/rt` changes: `BLOOD_RT_SCRUB=1 blood test std/rt/buf_tests.blood std/rt/buf_realloc_tests.blood` and `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test std/rt/buf_tests.blood std/rt/buf_realloc_tests.blood`
 
 ## 3. Branch and commit hygiene
 
-- Cut every `pr/<topic>` branch from `upstream/dev` (Blood develops on `dev`, never `ravine`).
+- Cut every `pr/<topic>` branch from `upstream/dev` (Blood develops on `dev`, never `ravine`). Skip upstream backports. For changes that require an unmerged commit, record the prerequisite in `RAVINE.md` and cut the branch once it lands.
 - Every commit must compile and pass tests on its own. Squash review fixes back into the relevant commit instead of adding fixup commits.
 - Use Conventional Commits matching `upstream/dev` (`fix(ui): ...`, `perf(ui.app): ...`, `feat(ui/mac): ...`, `fix(std/rt): ...`), subject <= 80 chars (aim <= 72, hard cap 80), body lines <= 80 chars explaining *why* in plain language.
 

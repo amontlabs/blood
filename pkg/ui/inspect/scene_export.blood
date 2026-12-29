@@ -1,0 +1,528 @@
+/// Read-only full-tree `tern.scene/1` JSON exporter over committed `ui.Scene` slabs.
+///
+/// Mirrors the kept-node normalization rule, single-icon ownership, multiplicative paintedOpacity,
+/// ancestor clip intersection, real hit-testing (`Scene.pick`), and GPU draw-band ordering used
+/// for formal 1:1 visual and structural parity verification.
+namespace ui
+
+priv fn se_r2(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.0 }
+    let scaled = (v * 100.0 + (if v >= 0.0 { 0.5 } else { -0.5 })).to_i64()
+    scaled.to_f64().to_f32() / 100.0
+}
+
+priv fn se_push_f2(mut b: std.bytes.Bytes, v: f32) {
+    let clean = if std.f32.is_finite(v) { v } else { 0.0 }
+    let neg = clean < 0.0
+    let mag = if neg { -clean } else { clean }
+    let hundredths = (mag * 100.0 + 0.5).to_u64()
+    if neg && hundredths > 0u64 { b.push_byte('-') }
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    b.push_u64(whole)
+    b.push_byte('.')
+    if frac < 10u64 { b.push_byte('0') }
+    b.push_u64(frac)
+}
+
+priv fn se_push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    let hex: [u8] = "0123456789abcdef"
+    b.push_byte(hex[(v >> 4u8).to_u64()])
+    b.push_byte(hex[(v & 15u8).to_u64()])
+}
+
+priv fn se_u8_chan(v: f32) -> u8 {
+    let c = if !std.f32.is_finite(v) || v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+    (c * 255.0 + 0.5).to_u8()
+}
+
+priv fn se_push_color_hex(mut b: std.bytes.Bytes, c: ui.Color) {
+    b.push_byte('"')
+    b.push_byte('#')
+    se_push_hex_byte(mut b, ui.linear_to_srgb_u8(c.r))
+    se_push_hex_byte(mut b, ui.linear_to_srgb_u8(c.g))
+    se_push_hex_byte(mut b, ui.linear_to_srgb_u8(c.b))
+    se_push_hex_byte(mut b, se_u8_chan(c.a))
+    b.push_byte('"')
+}
+
+priv fn se_push_u64_hex(mut b: std.bytes.Bytes, v: u64) {
+    let hex: [u8] = "0123456789abcdef"
+    let sh: u64 = 60u64
+    loop {
+        let nib = ((v >> sh) & 15u64)
+        b.push_byte(hex[nib])
+        if sh == 0u64 { break () }
+        sh -= 4u64
+    }
+}
+
+priv fn se_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '"' {
+            b.push_str("\\\"")
+        } else if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else if ch == '\t' {
+            b.push_str("\\t")
+        } else if ch < 0x20u8 {
+            b.push_str("\\u00")
+            se_push_hex_byte(mut b, ch)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    b.push_byte('"')
+}
+
+priv fn se_push_rect(mut b: std.bytes.Bytes, r: ui.Rect) {
+    b.push_byte('[')
+    se_push_f2(mut b, r.x)
+    b.push_byte(',')
+    se_push_f2(mut b, r.y)
+    b.push_byte(',')
+    se_push_f2(mut b, r.w)
+    b.push_byte(',')
+    se_push_f2(mut b, r.h)
+    b.push_byte(']')
+}
+
+priv fn se_slice_bytes(bytes: [u8], at: u32, len: u32) -> str {
+    let a = at.to_u64()
+    let l = len.to_u64()
+    if l == 0u64 || a + l > bytes.len() { return "" }
+    std.text.from_utf8_slice(bytes[a..a + l]) catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+priv fn se_intersect(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ax1 = a.x + a.w
+    let bx1 = b.x + b.w
+    let x1 = if ax1 < bx1 { ax1 } else { bx1 }
+    let ay1 = a.y + a.h
+    let by1 = b.y + b.h
+    let y1 = if ay1 < by1 { ay1 } else { by1 }
+    let w = x1 - x0
+    let h = y1 - y0
+    if w <= 0.0 || h <= 0.0 {
+        ui.Rect.zero()
+    } else {
+        ui.Rect { x: x0, y: y0, w, h }
+    }
+}
+
+priv struct SeMarkInfo {
+    id_str: str
+    label: str
+    role: str
+    icon_name: str
+    is_icon: bool
+    decorative: bool
+    interactive: bool
+    selected: bool
+    disabled: bool
+}
+
+priv fn se_role_name(r: ui.engine.Role) -> str {
+    match r {
+        .Group => "group"
+        .Grid => "grid"
+        .ScrollView => "scrollview"
+        .List => "list"
+        .ListItem => "listitem"
+        .Heading => "heading"
+        .Label => "label"
+        .Button => "button"
+        .TextField => "textbox"
+        .Switch => "switch"
+        .Dialog => "dialog"
+        .Embed => "embed"
+        .Slider => "slider"
+        .Splitter => "splitter"
+        .Link => "link"
+        .Image => "img"
+        .Checkbox => "checkbox"
+        .Radio => "radio"
+        .RadioGroup => "radiogroup"
+        _ => "region"
+    }
+}
+
+priv fn se_mark_info(d: ui.engine.Decl, ix: u32) -> SeMarkInfo {
+    let bytes = d.bytes.view_of()
+    let id_str: str = ""
+    let label: str = ""
+    let role: str = ""
+    let icon_name: str = ""
+    let is_icon = false
+    let decorative = false
+    let interactive = false
+    let selected = false
+    let disabled = false
+    let i: u64 = 0u64
+    while i < d.marks.len() {
+        let m = d.marks[i]
+        if m.node == ix {
+            if m.a11y_id_len > 0u16 {
+                id_str = se_slice_bytes(bytes, m.a11y_id_at, m.a11y_id_len.to_u32())
+            }
+            if m.value_len > 0u32 && label.is_empty() {
+                label = se_slice_bytes(bytes, m.value_at, m.value_len)
+            }
+            if m.is_icon {
+                is_icon = true
+                if m.icon_name_len > 0u16 {
+                    icon_name = se_slice_bytes(bytes, m.icon_name_at, m.icon_name_len.to_u32())
+                }
+            }
+            if m.decorative { decorative = true }
+            if m.input_handler || m.draggable || m.is_switch || m.selectable_text { interactive = true }
+            if (m.flags & ui.SELECTED) != 0u8 { selected = true }
+            if (m.flags & ui.DISABLED) != 0u8 { disabled = true }
+            if (m.flags & ui.SELECTABLE) != 0u8 { interactive = true }
+        } else if m.node > ix {
+            break
+        }
+        i += 1u64
+    }
+    SeMarkInfo { id_str, label, role, icon_name, is_icon, decorative, interactive, selected, disabled }
+}
+
+priv fn se_icon_symbol_name(d: ui.engine.Decl, ix: u32) -> str {
+    let bytes = d.bytes.view_of()
+    let i: u64 = 0u64
+    while i < d.icons.len() {
+        if d.icons[i].node == ix {
+            let u = ix.to_u64()
+            return se_slice_bytes(bytes, d.text_at[u], d.text_len[u])
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn se_has_canvas(d: ui.engine.Decl, ix: u32) -> bool {
+    let i: u64 = 0u64
+    while i < d.canvases.len() {
+        if d.canvases[i].node == ix { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn se_has_image(d: ui.engine.Decl, ix: u32) -> bool {
+    let i: u64 = 0u64
+    while i < d.images.len() {
+        if d.images[i].node == ix { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn se_font_weight(face: u8) -> u64 {
+    if face == ui.FACE_BOLD { 700u64 }
+    else if face == ui.FACE_SEMIBOLD { 600u64 }
+    else if face == ui.FACE_MEDIUM { 500u64 }
+    else { 400u64 }
+}
+
+priv fn se_font_family(face: u8) -> str {
+    if face == ui.FACE_MONO { "JetBrains Mono" } else { "SF Pro" }
+}
+
+priv fn se_font_size(f: ui.Font) -> f32 {
+    if f.size_pt > 0.0 { f.size_pt } else { 13.0 * (if f.scale > 0.0 { f.scale } else { 1.0 }) }
+}
+
+priv fn se_is_ancestor_of(d: ui.engine.Decl, anc: u64, node: u64) -> bool {
+    let cur = node
+    let hops: u64 = 0u64
+    while cur < d.parent.len() && hops < 256u64 {
+        if cur == anc { return true }
+        let p = d.parent[cur]
+        if p == std.u32.MAX || p.to_u64() == cur { break }
+        cur = p.to_u64()
+        hops += 1u64
+    }
+    false
+}
+
+/// Exports the full normalized `tern.scene/1` JSON tree from `w`'s last stepped frame.
+pub fn export_scene_json<Msg>(
+    w: ui.Scene<Msg>,
+    scale: f32,
+    inset: f32,
+    fullscreen: bool,
+) -> str {
+    let d = w.slab.v.decl
+    let s = w.slab.shown
+    let n = std.num.min<u64>(d.len(), s.presented.len())
+    let vp = ui.Rect { x: 0.0, y: 0.0, w: w.slab.v.vw, h: w.slab.v.vh }
+    let bytes = d.bytes.view_of()
+
+    // Identify single direct icon children owned by an interactive/semantic parent (PARITY_SPEC.md A2.1).
+    let icon_child_count: Vec<u32> = Vec.filled(n, 0u32)
+    let first_icon_child: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let is_icon_node: Vec<bool> = Vec.filled(n, false)
+    let icon_names: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let mi = se_mark_info(d, i.to_u32())
+        let sym = if d.kind[i] is ui.engine.Kind.Icon { se_icon_symbol_name(d, i.to_u32()) } else { "" }
+        let iname = if !mi.icon_name.is_empty() { mi.icon_name } else { sym }
+        let ic = (d.kind[i] is ui.engine.Kind.Icon) || mi.is_icon
+        is_icon_node[i] = ic
+        icon_names.push(move iname)
+        if ic {
+            let p = d.parent[i]
+            if p != std.u32.MAX && p.to_u64() < n {
+                let pu = p.to_u64()
+                icon_child_count[pu] = icon_child_count[pu] + 1u32
+                if first_icon_child[pu] == std.u32.MAX {
+                    first_icon_child[pu] = i.to_u32()
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Track collapsed owned icon nodes and each node's canonical key (for kept-ancestor parenting).
+    let collapsed_icon: Vec<bool> = Vec.filled(n, false)
+    let kept_keys: Vec<str> = Vec.with_capacity<str>(n)
+    let key_counts: Map<str, u64> = Map.new()
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"schema\":\"tern.scene/1\",\"scale\":")
+    se_push_f2(mut out, scale)
+    out.push_str(",\"window\":[")
+    se_push_f2(mut out, vp.w)
+    out.push_byte(',')
+    se_push_f2(mut out, vp.h)
+    out.push_str("],\"chrome\":{\"inset\":")
+    se_push_f2(mut out, inset)
+    out.push_str(",\"lights\":[],\"fullscreen\":")
+    out.push_str(if fullscreen { "true" } else { "false" })
+    out.push_str("},\"nodes\":[")
+
+    let first_node = true
+    let z_seq: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let parent_key = "root"
+        let p = d.parent[i]
+        if p != std.u32.MAX && p.to_u64() < kept_keys.len() {
+            parent_key = kept_keys[p.to_u64()].clone()
+        }
+
+        if collapsed_icon[i] {
+            kept_keys.push(move parent_key)
+            i += 1u64
+            continue
+        }
+
+        let rect = s.presented[i]
+        let clip_raw = ui.engine.safe_clip(s.clip[i])
+        let clip_vis = if clip_raw.w > 0.0 && clip_raw.h > 0.0 {
+            se_intersect(se_intersect(rect, clip_raw), vp)
+        } else {
+            se_intersect(rect, vp)
+        }
+        let alpha = s.alpha[i]
+        let st = s.style[i]
+        let mi = se_mark_info(d, i.to_u32())
+        let is_btn = d.kind[i] is ui.engine.Kind.Button
+        let is_text = d.kind[i] is ui.engine.Kind.Text
+        let has_msg = d.msg[i].is_some()
+        let interactive = is_btn || has_msg || mi.interactive
+        let text_str = if is_text || is_btn { se_slice_bytes(bytes, d.text_at[i], d.text_len[i]) } else { "" }
+        let has_text = !text_str.trim().is_empty()
+        let has_img = se_has_image(d, i.to_u32())
+        let has_cv = se_has_canvas(d, i.to_u32())
+        let bg_c = match st.bg {
+            .Some(c) => c
+            .None => ui.Color.clear()
+        }
+        let border_c = match st.border {
+            .Some(c) => c
+            .None => ui.Color.clear()
+        }
+        let ink_c = match st.color {
+            .Some(c) => c
+            .None => ui.Color.clear()
+        }
+        let paints_bg = bg_c.a > 0.001
+        let paints_border = st.border_w > 0.0 && border_c.a > 0.001
+        let paints_fx = st.shadow_alpha > 0.001 || st.frost > 0.001 || !(st.glass is ui.Glass.Flat) || st.gradient.is_some()
+        let has_semantic = !mi.label.is_empty() || !mi.id_str.is_empty()
+
+        let keep = alpha > 0.001
+            && clip_vis.w > 0.0
+            && clip_vis.h > 0.0
+            && (interactive || has_semantic || has_text || is_icon_node[i] || has_img || has_cv || paints_bg || paints_border || paints_fx)
+
+        if !keep {
+            kept_keys.push(move parent_key)
+            i += 1u64
+            continue
+        }
+
+        // Single-icon ownership collapse (PARITY_SPEC.md A2.1).
+        let own_icon = if is_icon_node[i] { icon_names[i].clone() } else { "" }
+        let own_icon_box: Option<ui.Rect> = if is_icon_node[i] { .Some(rect) } else { .None }
+        if own_icon.is_empty() && (interactive || has_semantic) && icon_child_count[i] == 1u32 {
+            let ic_idx = first_icon_child[i].to_u64()
+            if ic_idx < n && s.alpha[ic_idx] > 0.001 && s.presented[ic_idx].w > 0.0 && s.presented[ic_idx].h > 0.0 {
+                collapsed_icon[ic_idx] = true
+                own_icon = icon_names[ic_idx].clone()
+                own_icon_box = .Some(s.presented[ic_idx])
+            }
+        }
+
+        // Real hit-testing via Scene.pick(.Control, cx, cy).
+        let hit_rect = ui.Rect.zero()
+        let cx = clip_vis.x + clip_vis.w * 0.5
+        let cy = clip_vis.y + clip_vis.h * 0.5
+        if w.pick(.Control, cx, cy) is .Some(pk) {
+            let hit_id = ui.Id { bits: pk.target.owner.key }
+            if hit_id == s.id[i] {
+                hit_rect = clip_vis
+            } else if d.find(hit_id) is .Some(hix) && se_is_ancestor_of(d, i, hix.to_u64()) {
+                hit_rect = clip_vis
+            }
+        }
+
+        let base_key = if !mi.id_str.is_empty() {
+            mi.id_str.clone()
+        } else {
+            let kb = std.bytes.Bytes.with_capacity(24u64)
+            kb.push_str("node_")
+            se_push_u64_hex(mut kb, s.id[i].bits)
+            kb.to_str() ?? "node"
+        }
+        let prev_cnt = key_counts.lookup(base_key) ?? 0u64
+        key_counts.insert(base_key.clone(), prev_cnt + 1u64)
+        let unique_key = if prev_cnt == 0u64 { base_key } else { "${base_key}[${prev_cnt}]" }
+
+        let role = if !mi.role.is_empty() {
+            mi.role
+        } else if is_btn || has_msg {
+            "button"
+        } else if is_icon_node[i] {
+            "img"
+        } else if is_text {
+            "label"
+        } else {
+            "region"
+        }
+
+        let z_val = (if st.overlay { 100_000u64 } else { 0u64 }) + z_seq
+        z_seq += 1u64
+
+        if !first_node { out.push_byte(',') }
+        first_node = false
+
+        out.push_str("{\"key\":")
+        se_push_json_str(mut out, unique_key)
+        out.push_str(",\"parent\":")
+        se_push_json_str(mut out, parent_key)
+        out.push_str(",\"role\":")
+        se_push_json_str(mut out, role)
+        out.push_str(",\"name\":")
+        se_push_json_str(mut out, mi.label)
+        out.push_str(",\"box\":")
+        se_push_rect(mut out, rect)
+        out.push_str(",\"clip\":")
+        se_push_rect(mut out, clip_vis)
+        out.push_str(",\"hit\":")
+        se_push_rect(mut out, hit_rect)
+        out.push_str(",\"paintedOpacity\":")
+        se_push_f2(mut out, alpha)
+        out.push_str(",\"z\":")
+        out.push_u64(z_val)
+
+        out.push_str(",\"state\":[")
+        let st_first = true
+        let ps = s.state[i]
+        if (ps & ui.engine.HOVER) != 0u8 {
+            out.push_str("\"hovered\"")
+            st_first = false
+        }
+        if (ps & ui.engine.PRESS) != 0u8 {
+            if !st_first { out.push_byte(',') }
+            out.push_str("\"active\"")
+            st_first = false
+        }
+        if (ps & ui.engine.FOCUS) != 0u8 {
+            if !st_first { out.push_byte(',') }
+            out.push_str("\"focused\"")
+            st_first = false
+            if s.focus_visible {
+                out.push_str(",\"focus-visible\"")
+            }
+        }
+        if mi.selected {
+            if !st_first { out.push_byte(',') }
+            out.push_str("\"selected\"")
+            st_first = false
+        }
+        if mi.disabled {
+            if !st_first { out.push_byte(',') }
+            out.push_str("\"disabled\"")
+        }
+        out.push_str("],\"fill\":")
+        se_push_color_hex(mut out, bg_c)
+        out.push_str(",\"ink\":")
+        se_push_color_hex(mut out, ink_c)
+        out.push_str(",\"border\":[")
+        se_push_f2(mut out, st.border_w)
+        out.push_byte(',')
+        se_push_color_hex(mut out, border_c)
+        out.push_str("],\"radius\":")
+        se_push_f2(mut out, st.radius)
+
+        out.push_str(",\"text\":{\"runs\":[")
+        if has_text {
+            se_push_json_str(mut out, text_str.trim())
+            out.push_str("],\"font\":")
+            let f = if i < d.font.len() && (d.font[i].size_pt > 0.0 || d.font[i].explicit_face) { d.font[i] } else { st.font }
+            se_push_json_str(mut out, se_font_family(f.face))
+            out.push_str(",\"size\":")
+            se_push_f2(mut out, se_font_size(f))
+            out.push_str(",\"weight\":")
+            out.push_u64(se_font_weight(f.face))
+            out.push_str(",\"baseline\":")
+            se_push_f2(mut out, se_r2(se_font_size(f) * 0.8))
+            out.push_str(",\"advance\":")
+            se_push_f2(mut out, rect.w)
+            out.push_str(",\"lines\":1}")
+        } else {
+            out.push_str("],\"font\":\"\",\"size\":0.00,\"weight\":0,\"baseline\":0.00,\"advance\":0.00,\"lines\":0}")
+        }
+
+        out.push_str(",\"icon\":")
+        se_push_json_str(mut out, own_icon)
+        out.push_str(",\"iconBox\":")
+        if own_icon_box is .Some(ib) {
+            se_push_rect(mut out, ib)
+        } else {
+            out.push_str("null")
+        }
+        out.push_byte('}')
+
+        kept_keys.push(move unique_key)
+        i += 1u64
+    }
+
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

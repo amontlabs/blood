@@ -3110,6 +3110,9 @@ pub struct Mark {
     a11y_id_at: u32 = 0u32
     a11y_id_len: u16 = 0u16
     first_click: u8 = 0u8
+    is_icon: bool = false
+    icon_name_at: u32 = 0u32
+    icon_name_len: u16 = 0u16
     a11y_label_at: u32 = 0u32
     a11y_label_len: u32 = 0u32
     a11y_role: Option<ui.engine.Role> = Option.None
@@ -3156,6 +3159,23 @@ pub fn View.identify<Msg>(mut v: ui.View<Msg>, id: str) {
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node, flags: 0u8, value_at: 0u32, value_len: 0u32,
         a11y_id_at: at, a11y_id_len: take.to_u16(),
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// Tags the target node (open container, just-closed container, or canvas/leaf) as a vector icon
+/// named `name` so scene inspection (`ui.export_scene_json`) and masked offscreen capture
+/// (`Window.present_offscreen_masked`) treat it uniformly with `View.icon`.
+pub fn View.icon_mark<Msg>(mut v: ui.View<Msg>, name: str) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let take = clamp_a11y_id_len(name)
+    let at = v.decl.bytes.len().to_u32()
+    if take > 0u64 {
+        std.buf.push_str(mut v.decl.bytes.items, name[0u64..take])
+    }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, flags: 0u8, value_at: 0u32, value_len: 0u32,
+        is_icon: true, icon_name_at: at, icon_name_len: take.to_u16(),
     })
     v.memo_edit(node.to_u64())
 }

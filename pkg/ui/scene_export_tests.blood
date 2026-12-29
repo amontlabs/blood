@@ -1,0 +1,98 @@
+/// Tests for read-only `ui.export_scene_json`, `View.icon_mark`, and `Window.present_offscreen_masked`.
+namespace ui.tests
+
+@derive(Copy, Eq, Show)
+priv enum SeMsg { Click }
+
+priv fn draw_se_sample(_s: u64, mut v: ui.View<SeMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+        v.row("bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 40.0 },
+            gap: 8.0,
+            align: .Center,
+            style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x151820u32, 1.0)) }),
+        }) { mut v =>
+            v.identify("chrome/bar")
+            v.row("btn_wrap", ui.Box {
+                w: .Fixed { pt: 28.0 },
+                h: .Fixed { pt: 28.0 },
+                align: .Center,
+                justify: .Center,
+                style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x222630u32, 1.0)), radius: 6.0 }),
+            }) { mut v =>
+                v.identify("chrome/add_btn")
+                v.on_click(SeMsg.Click)
+                v.describe(ui.SELECTABLE, "New tab")
+                v.canvas_static("ic", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+                    c.line(
+                        ui.canvas.Pt.new(2.0, 7.0),
+                        ui.canvas.Pt.new(12.0, 7.0),
+                        ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(0xE0E4ECu32, 1.0) },
+                    )
+                }
+                v.icon_mark("plus")
+            }
+            v.text_box("lbl", "tern", .Hug, .Hug, v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+                color: .Some(ui.Color.from_rgb(0xEEF0F4u32, 1.0)),
+            }))
+            v.identify("chrome/title")
+        }
+    }
+}
+
+priv fn on_se_sample(mut _s: u64, _m: SeMsg, mut _c: ui.Cmds<SeMsg>) {}
+
+test "export_scene_json emits tern.scene/1 with kept-node normalization, single-icon collapse, and hit test" {
+    let w = ui.Scene.open<SeMsg>(512u64, 640.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s: u64 = 0u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_se_sample)
+
+    let js = ui.export_scene_json(w, 2.0, 90.0, false)
+    assert js.contains("\"schema\":\"tern.scene/1\"")
+    assert js.contains("\"inset\":90.00")
+    assert js.contains("\"key\":\"chrome/bar\"")
+    assert js.contains("\"key\":\"chrome/add_btn\"")
+    assert js.contains("\"icon\":\"plus\"")
+    assert js.contains("\"iconBox\":[")
+    assert js.contains("\"key\":\"chrome/title\"")
+    assert js.contains("\"runs\":[\"tern\"]")
+    assert js.contains("\"fill\":\"#151820ff\"")
+}
+
+test "present_offscreen_masked strips icons in NoIcons and runs in NoInk without mutating Scene" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(320.0, 200.0, "mask-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if !sh.is_open() { return }
+        defer sh.close()
+        let w = ui.Scene.open<SeMsg>(512u64, 320.0, 200.0)
+        w.prefer(.Instant)
+        let s: u64 = 0u64
+        let kind = w.step_host_with(s, mut sh, draw_se_sample)
+
+        let before_json = ui.export_scene_json(w, 2.0, 0.0, true)
+        let _ = sh.present_offscreen_masked(mut w, kind, false, ui.PassMask.Full)
+        let full_strokes = sh.core.fb.strokes.len()
+        let full_runs = sh.core.fb.runs.len()
+        assert full_strokes > 0u64
+        assert full_runs > 0u64
+
+        let _ = sh.present_offscreen_masked(mut w, kind, false, ui.PassMask.NoIcons)
+        assert sh.core.fb.icons.is_empty()
+        assert sh.core.fb.strokes.is_empty()
+        assert sh.core.fb.runs.len() == full_runs
+
+        let _ = sh.present_offscreen_masked(mut w, kind, false, ui.PassMask.NoInk)
+        assert sh.core.fb.icons.is_empty()
+        assert sh.core.fb.strokes.is_empty()
+        assert sh.core.fb.runs.is_empty()
+        assert sh.core.fb.glyphs.is_empty()
+
+        let after_json = ui.export_scene_json(w, 2.0, 0.0, true)
+        assert before_json == after_json
+    }
+}

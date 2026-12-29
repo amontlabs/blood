@@ -27,6 +27,28 @@ pub fn Window.present<Msg>(
     present_with_anim(mut sh, mut w, kind, active, active)
 }
 
+/// Offscreen render pass filter for 3-pass visual parity capture (`Window.present_offscreen_masked`).
+@derive(Copy, Eq, Show)
+pub enum PassMask {
+    /// Unmodified frame (surfaces, borders, icons, and text).
+    Full
+    /// Suppresses all icons (`FrameBuffers.icons` and `View.icon_mark`-tagged canvas strokes/tris).
+    NoIcons
+    /// Suppresses all icons AND all text runs/glyphs (`FrameBuffers.runs`/`glyphs`).
+    NoInk
+}
+
+priv fn node_marked_icon(d: ui.engine.Decl, node: u32) -> bool {
+    let i: u64 = 0u64
+    while i < d.marks.len() {
+        let m = d.marks[i]
+        if m.node == node && m.is_icon { return true }
+        if m.node > node { break }
+        i += 1u64
+    }
+    false
+}
+
 /// Submits `sh`'s encoded frame for `w` offscreen (`ui.PRESENT_OFFSCREEN`) without acquiring a
 /// swapchain drawable or setting `ui.PRESENT_SYNC_TX`, forwarding `w.slab.v.decl.bytes` to
 /// `Window.flush_offscreen` and leaving any pending onscreen submission intact.
@@ -38,6 +60,69 @@ pub fn Window.present_offscreen<Msg>(
 ) -> u64 needs { ui.WindowHost } {
     let bytes = w.slab.v.decl.bytes.view_of()
     sh.flush_offscreen(bytes, kind, active)
+}
+
+/// Encodes and submits `w` offscreen under `mask` (`Full`, `NoIcons`, or `NoInk`) without
+/// altering layout or mutating `w`'s committed slabs across calls.
+pub fn Window.present_offscreen_masked<Msg>(
+    mut sh: ui.Window,
+    mut w: ui.Scene<Msg>,
+    kind: ui.engine.FrameKind,
+    active: bool,
+    mask: ui.PassMask,
+) -> u64 needs { ui.WindowHost } {
+    if mask is ui.PassMask.Full {
+        sh.encode(w, kind)
+        return sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), .Paint, active)
+    }
+    // Temporarily mask stroke spans and triangles emitted by `View.icon_mark` canvas nodes.
+    let saved_lives: Vec<(u64, u32, u32)> = []
+    let li: u64 = 0u64
+    while li < w.slab.shown.lives.len() {
+        let rec = w.slab.shown.lives[li]
+        if node_marked_icon(w.slab.v.decl, rec.node) {
+            saved_lives.push((li, rec.from, rec.to))
+            w.slab.shown.lives[li] = ui.canvas.Rec { from: 0u32, to: 0u32, ..rec }
+        }
+        li += 1u64
+    }
+    let orig_tris = std.mem.replace(mut w.slab.shown.tris, [])
+    let orig_tri_nodes = std.mem.replace(mut w.slab.shown.tri_nodes, [])
+    let keep_tris: Vec<ui.engine.TriInst> = []
+    let keep_tri_nodes: Vec<u32> = []
+    let ti: u64 = 0u64
+    while ti < orig_tris.len() {
+        let tn = if ti < orig_tri_nodes.len() { orig_tri_nodes[ti] } else { std.u32.MAX }
+        if tn == std.u32.MAX || !node_marked_icon(w.slab.v.decl, tn) {
+            keep_tris.push(orig_tris[ti])
+            if ti < orig_tri_nodes.len() { keep_tri_nodes.push(tn) }
+        }
+        ti += 1u64
+    }
+    w.slab.shown.tris = move keep_tris
+    w.slab.shown.tri_nodes = move keep_tri_nodes
+
+    sh.encode(w, kind)
+
+    // Restore `w.slab.shown` identically before flushing.
+    let si: u64 = 0u64
+    while si < saved_lives.len() {
+        let (idx, from, to) = saved_lives[si]
+        let rec = w.slab.shown.lives[idx]
+        w.slab.shown.lives[idx] = ui.canvas.Rec { from, to, ..rec }
+        si += 1u64
+    }
+    w.slab.shown.tris = move orig_tris
+    w.slab.shown.tri_nodes = move orig_tri_nodes
+
+    sh.core.fb.icons.clear()
+    if mask is ui.PassMask.NoInk {
+        sh.core.fb.runs.clear()
+        sh.core.fb.glyphs.clear()
+        sh.core.fb.glyph_layers = 0u8
+    }
+    sh.core.plan_frame()
+    sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), .Paint, active)
 }
 
 namespace ui.engine

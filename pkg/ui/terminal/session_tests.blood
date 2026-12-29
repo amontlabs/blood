@@ -2545,3 +2545,79 @@ test "se_refresh_snapshot skips unchanged metadata clones and reuses palette ove
     assert s.snap_cwd == cwd_b
     assert s.snap_palette.overrides[1u64] == .Some(vt.Rgb { r: 0x77u8, g: 0x88u8, b: 0x99u8 })
 }
+
+/// Payloads of the `OSC 99` notifications forwarded for `text`, joined with `|`. Every other action
+/// is a failure.
+priv fn notified_payloads(mut s: PaneState, text: str) -> str {
+    let actions: Vec<PaneAction> = []
+    set_feed_str(mut s, text, 1, mut actions)
+    let out = std.bytes.Bytes.new()
+    for action in actions {
+        let .OscExt(.KittyNotification { notification, .. }) = action else { assert false; return "" }
+        if out.len() > 0 { out.push_byte('|') }
+        out.push_str(notification.payload)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "OSC 99 queries report occasions and the capabilities the host declares" {
+    let s = PaneState.new(4, 20, .Dark)
+    let actions: Vec<PaneAction> = []
+    set_feed_str(mut s, "\x1b]99;i=q1:p=?;\x1b\\\x1b]99;p=?;\x07", 1, mut actions)
+    let occasions = "o=always,unfocused,invisible"
+    assert set_collect_sent(actions)
+        == "\x1b]99;i=q1:p=?;${occasions}:p=title,body,?,close\x1b\\\x1b]99;i=0:p=?;${occasions}:p=title,body,?,close\x07"
+
+    s.notification_capabilities = "a=focus:p=title"
+    actions.clear()
+    set_feed_str(mut s, "\x1b]99;p=?;\x07", 2, mut actions)
+    assert set_collect_sent(actions) == "\x1b]99;i=0:p=?;${occasions}:a=focus:p=title\x07"
+    s.notification_capabilities = ""
+    actions.clear()
+    set_feed_str(mut s, "\x1b]99;p=?;\x07", 3, mut actions)
+    assert set_collect_sent(actions) == "\x1b]99;i=0:p=?;${occasions}\x07"
+}
+
+test "OSC 99 occasions follow pane focus and visibility" {
+    let s = PaneState.new(4, 20, .Dark)
+    let each = "\x1b]99;;always\x07\x1b]99;o=unfocused;unfocused\x07\x1b]99;o=invisible;invisible\x07"
+    let actions: Vec<PaneAction> = []
+    s.handle_input(.Focus(true), 1, mut actions)
+    assert s.is_visible() && notified_payloads(mut s, each) == "always"
+    s.handle_input(.Focus(false), 2, mut actions)
+    assert notified_payloads(mut s, each) == "always|unfocused"
+    s.set_visible(false)
+    assert notified_payloads(mut s, each) == "always|unfocused|invisible"
+}
+
+test "OSC 99 holds chunks and forwards or drops the whole notification" {
+    let s = PaneState.new(4, 20, .Dark)
+    let actions: Vec<PaneAction> = []
+    s.handle_input(.Focus(true), 1, mut actions)
+
+    // Interleaved notifications come out whole, each when its last chunk arrives.
+    assert notified_payloads(mut s, "\x1b]99;i=a:d=0;a1\x07\x1b]99;i=b:d=0;b1\x07") == ""
+    assert notified_payloads(mut s, "\x1b]99;i=a:p=body;a2\x07") == "a1|a2"
+    assert notified_payloads(mut s, "\x1b]99;i=b:p=body;b2\x07") == "b1|b2"
+
+    // The occasion may be on any chunk, and a later chunk without one does not undo it.
+    assert notified_payloads(mut s, "\x1b]99;i=a:d=0:o=unfocused;a1\x07\x1b]99;i=a;a2\x07") == ""
+    assert notified_payloads(mut s, "\x1b]99;i=a:d=0;a1\x07\x1b]99;i=a:o=unfocused;a2\x07") == ""
+    // Nothing of a dropped notification leaks into the next one with the same id.
+    assert notified_payloads(mut s, "\x1b]99;i=a;next\x07") == "next"
+
+    // Closing discards what was held and still reaches the host.
+    assert notified_payloads(mut s, "\x1b]99;i=a:d=0;held\x07\x1b]99;i=a:p=close;\x07") == ""
+    assert notified_payloads(mut s, "\x1b]99;i=a;fresh\x07") == "fresh"
+}
+
+test "OSC 99 drops the oldest unfinished notification at the chunk cap" {
+    let s = PaneState.new(4, 20, .Dark)
+    assert notified_payloads(mut s, "\x1b]99;i=old:d=0;old1\x07\x1b]99;i=new:d=0;new1\x07\x1b]99;i=old:d=0;old2\x07") == ""
+    for _ in 3..MAX_HELD_NOTIFICATION_CHUNKS { assert notified_payloads(mut s, "\x1b]99;i=fill:d=0;x\x07") == "" }
+    assert s.held_notifications.len() == MAX_HELD_NOTIFICATION_CHUNKS
+    assert notified_payloads(mut s, "\x1b]99;i=fill:d=0;x\x07") == ""
+    assert s.held_notifications.len() == MAX_HELD_NOTIFICATION_CHUNKS - 1
+    assert notified_payloads(mut s, "\x1b]99;i=old;old3\x07") == "old3"
+    assert notified_payloads(mut s, "\x1b]99;i=new;new2\x07") == "new1|new2"
+}

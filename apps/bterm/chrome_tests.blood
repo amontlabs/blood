@@ -721,3 +721,25 @@ test "tab strip overflow windows around the active tab with chevron buttons and 
     assert scene.rect_of(prev_id) is .None
     assert scene.rect_of(next_id) is .Some(_)
 }
+
+priv fn visible_panes(m: BtWinModel) -> [bool; 3] {
+    [m.panes[0].state.is_visible(), m.panes[1].state.is_visible(), m.panes[2].state.is_visible()]
+}
+
+test "panes count as visible only in the active tab of a shown window, and alone when zoomed" {
+    let m = cht_model()
+    let back = m.ws.tabs[0].focused
+    let .Some(left) = ly_new_tab(mut m.ws) else { assert false; return }
+    let .Some(right) = ly_split(mut m.ws, .Horizontal) else { assert false; return }
+    for id in [back, left, right] { m.panes.push(cht_pane(id)) }
+    sync_pane_visibility(mut m, true)
+    assert visible_panes(m) == [false, true, true]
+    m.ws.tabs[1].zoomed = .Some(right)
+    sync_pane_visibility(mut m, true)
+    assert visible_panes(m) == [false, false, true]
+    sync_pane_visibility(mut m, false)
+    assert visible_panes(m) == [false, false, false]
+    assert ly_select_tab(mut m.ws, 0)
+    sync_pane_visibility(mut m, true)
+    assert visible_panes(m) == [true, false, false]
+}

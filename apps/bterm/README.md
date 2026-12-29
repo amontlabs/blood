@@ -10,7 +10,7 @@ copy/paste (with configurable terminal-initiated clipboard write policy), IME pr
 flushing and polite overlay announcements, `pkg/ui/desktop` (`ui.desktop.open_url`,
 `ui.desktop.reveal_file` for local `LinkTarget.File` clicks and config reveal, and
 `ui.desktop.notify` / `ui.desktop.dismiss_notification` for `OSC 9`, `OSC 777;notify`, and
-single- and multi-chunk `OSC 99` notifications plus `p=close`), `OSC 9;4` progress strips and
+single- and multi-chunk `OSC 99` notifications, their `o=unfocused` / `o=invisible` occasions, and `p=close`), `OSC 9;4` progress strips and
 `OSC 22` grid pointer shapes, shell integration (`OSC 133` prompt marks and `OSC 7` /
 `9;9` CWD tracking, enabled by default via `shell_integration = true`), Kitty graphics and custom-glyph GPU media sync (`sync_gpu_media` /
 `release_gpu_media`, animation deadline wakeups), double-width IME cursor sizing,

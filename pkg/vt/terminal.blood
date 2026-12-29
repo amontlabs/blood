@@ -70,6 +70,9 @@ pub enum Event {
     PaletteChanged { target: ColorTarget, color: Option<Rgb> },
     OscExt(OscExtEvent),
     TmuxControl(TmuxCcEvent),
+    /// Payload of an APC that is neither Kitty graphics nor a `25a1;` glyph request, for the
+    /// host to interpret. At most `MAX_APC_BYTES`; longer payloads are dropped.
+    Apc(std.bytes.Bytes),
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -96,6 +99,7 @@ impl std.Eq for Event {
             },
             .OscExt(oa) => if b is .OscExt(ob) { oa == ob } else { false },
             .TmuxControl(ta) => if b is .TmuxControl(tb) { ta == tb } else { false },
+            .Apc(ba) => if b is .Apc(bb) { bytes_eq(ba.view_of(), bb.view_of()) } else { false },
         }
     }
 }
@@ -118,6 +122,7 @@ impl std.Show for Event {
             },
             .OscExt(o) => { s.push("OscExt("); std.Show.show(o, mut s); s.push(")") },
             .TmuxControl(tc) => { s.push("TmuxControl("); std.Show.show(tc, mut s); s.push(")") },
+            .Apc(b) => { s.push("Apc(len="); std.Show.show(b.len(), mut s); s.push(")") },
         }
     }
 }

@@ -82,6 +82,7 @@ priv fn vt_event_tag_and_text(ev: Event) -> str {
         .PaletteChanged { .. } => "L:",
         .OscExt(_) => "X:",
         .TmuxControl(_) => "M:",
+        .Apc(_) => "A:",
     }
 }
 

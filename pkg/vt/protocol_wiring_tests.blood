@@ -54,6 +54,12 @@ priv fn pw_assert_events_equal(a: Vec<Event>, b: Vec<Event>) {
     }
 }
 
+priv fn host_apc(payload: str) -> Event {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(payload)
+    .Apc(move bytes)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn pw_zero_alloc_constructors() -> bool {
     let p: Parser = Parser.new()
@@ -254,11 +260,14 @@ test "Custom glyph protocol end-to-end including width=2 PUA advance and RIS res
     assert e_bad.len() == 1u64
     assert pw_reply_at(e_bad, 0u64) == "\x1b_25a1;r;cp=0;status=1;reason=malformed_payload\x1b\\"
 
-    // Unrecognized APC produces zero replies; RIS clears glossary.
+    // Unrecognized APC reaches the host with zero replies; RIS clears glossary.
     t.feed(reg.view_of())
     let _ = pw_drain(mut t)
     t.feed_str("\x1b_XYZignored payload\x1b\\")
-    assert pw_drain(mut t).len() == 0u64 && t.glyph_count() == 1u64
+    let forwarded = pw_drain(mut t)
+    assert forwarded.len() == 1
+    assert forwarded[0] == host_apc("XYZignored payload")
+    assert t.glyph_count() == 1
     t.feed_str("\x1bc")
     assert t.glyph_count() == 0u64
 }
@@ -540,10 +549,10 @@ test "DECDHL/DECDWL/DECSWL: wrap, clamping, EL vs ED/DECALN/RIS, cross-page scro
     assert tr2.row_line_size(1u64) == .DoubleWidth && tr2.row_text(1u64) == "XY"
 }
 
-test "Idle constructors and ignored DCS/APC/ASCII feed allocate zero heap bytes" {
+test "Idle constructors, ignored DCS, empty APC, and ASCII feed allocate zero heap bytes" {
     assert pw_zero_alloc_constructors()
     let t: Terminal = pw_term(4u64, 40u64, .Disabled)
-    let idle: [u8] = b"hello world\r\n\x1bP1;2qignored-dcs\x1b\\\x1b_IGNORED-APC\x1b\\\x1bXsos\x1b\\\x1b^pm\x1b\\ok"
+    let idle: [u8] = b"hello world\r\n\x1bP1;2;3;4qignored-dcs\x1b\\\x1b_\x1b\\\x1bXsos\x1b\\\x1b^pm\x1b\\ok"
     assert pw_zero_alloc_idle_feed(mut t, idle)
     assert pw_drain(mut t).len() == 0u64
     assert t.row_text(0u64) == "hello world"
@@ -1021,4 +1030,48 @@ test "invalid UTF-8 in OSC 0/1/2/7/8/9;9 keeps the prior title, cwd, and open hy
     t.feed_str("\x1b]8;;\x07C\x1b]2;\x07")
     assert t.hyperlink_at(0, 2) is .None
     assert t.title() == ""
+}
+
+test "generic APC payloads reach the host whole or byte by byte, with glyph and Kitty APC still handled" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("\x1b_app;q;{\"q\":\"hello\",\"u\":\"\u{2764}\"}\x1b\\")
+    wire.push_str("\x1b_ext;a\tb\nc\rd\x01e\x7ff\x1b\\")
+    wire.push_str("\x1b_2foo\x1b\\\x1b_25bar\x1b\\\x1b_25a1baz\x1b\\\x1b_25a1\x1b\\\x1b_\x1b\\")
+    wire.push_str("\x1b_25a1;s\x1b\\\x1b_Ga=q,i=7,f=24,s=1,v=1;AAAA\x1b\\")
+    let whole = pw_term(4, 20, .Disabled)
+    whole.feed(wire.view_of())
+    let events = pw_drain(mut whole)
+    assert events.len() == 8
+    assert events[0] == host_apc("app;q;{\"q\":\"hello\",\"u\":\"\u{2764}\"}")
+    assert events[1] == host_apc("ext;a\tb\nc\rdef")
+    assert events[2] == host_apc("2foo")
+    assert events[3] == host_apc("25bar")
+    assert events[4] == host_apc("25a1baz")
+    assert events[5] == host_apc("25a1")
+    assert pw_reply_at(events, 6) == "\x1b_25a1;s;fmt=glyf\x1b\\"
+    assert pw_reply_at(events, 7) == "\x1b_Gi=7;OK\x1b\\"
+
+    let split = pw_term(4, 20, .Disabled)
+    pw_feed_by_one(mut split, wire.view_of())
+    assert pw_drain(mut split) == events
+}
+
+test "a generic APC of exactly 256 KiB is delivered, one byte more is dropped, and parsing recovers" {
+    let t = pw_term(4, 20, .Disabled)
+    for size in [MAX_APC_BYTES, MAX_APC_BYTES + 1] {
+        let wire = std.bytes.Bytes.with_capacity(size + 32)
+        wire.push_str("\x1b_app;")
+        for _ in 4..size { wire.push_byte('x') }
+        wire.push_str("\x1b\\\x1b_app;after\x1b\\")
+        t.feed(wire.view_of())
+        let events = pw_drain(mut t)
+        if size == MAX_APC_BYTES {
+            assert events.len() == 2
+            assert (events[0] is .Apc(payload)) && payload.len() == MAX_APC_BYTES
+            assert events[1] == host_apc("app;after")
+        } else {
+            assert events.len() == 1
+            assert events[0] == host_apc("app;after")
+        }
+    }
 }

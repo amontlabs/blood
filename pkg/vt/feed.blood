@@ -468,23 +468,45 @@ priv fn feed_dispatch_glyph_apc(mut sink: TermSink, payload: [u8]) {
     }
 }
 
+/// Generic APC payloads keep printable bytes, UTF-8, TAB, LF, and CR.
+@inline(always)
+priv fn is_generic_apc_byte(b: u8) -> bool {
+    (b >= 0x20u8 && b != 0x7Fu8) || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Buffers `b` while the payload still matches the `25a1;` glyph prefix (`matched`), and
+/// otherwise turns the bytes seen so far into the start of a generic payload.
+@cold
+priv fn feed_apc_prefix_byte(mut p: Parser, b: u8, matched: bool, next_kind: u8) {
+    p.str_kind = if matched { next_kind } else { 8u8 }
+    if is_generic_apc_byte(b) { p.str_push(b, MAX_APC_BYTES) }
+}
+
 @cold
 priv fn feed_apc_byte(mut p: Parser, b: u8) {
     match p.str_kind {
         1u8 => {
-            if b == 'G' { p.str_kind = 2u8 }
-            else if b == '2' { p.str_kind = 3u8 }
-            else { p.str_kind = 0u8 }
+            if b == 'G' { p.str_kind = 2u8 } else { feed_apc_prefix_byte(mut p, b, b == '2', 3u8) }
         },
         2u8 => {
             if b >= 0x20u8 && b != 0x7Fu8 { p.str_push(b, KITTY_MAX_CHUNK_BYTES) }
         },
-        3u8 => { p.str_kind = if b == '5' { 4u8 } else { 0u8 } },
-        4u8 => { p.str_kind = if b == 'a' { 5u8 } else { 0u8 } },
-        5u8 => { p.str_kind = if b == '1' { 6u8 } else { 0u8 } },
-        6u8 => { p.str_kind = if b == ';' { 7u8 } else { 0u8 } },
+        3u8 => { feed_apc_prefix_byte(mut p, b, b == '5', 4u8) },
+        4u8 => { feed_apc_prefix_byte(mut p, b, b == 'a', 5u8) },
+        5u8 => { feed_apc_prefix_byte(mut p, b, b == '1', 6u8) },
+        6u8 => {
+            if b == ';' {
+                p.str_kind = 7u8
+                p.str_buf.clear()
+            } else {
+                feed_apc_prefix_byte(mut p, b, false, 8u8)
+            }
+        },
         7u8 => {
             if b >= 0x20u8 && b != 0x7Fu8 { p.str_push(b, GLYPH_MAX_APC_BYTES) }
+        },
+        8u8 => {
+            if is_generic_apc_byte(b) { p.str_push(b, MAX_APC_BYTES) }
         },
         _ => { p.str_kind = 0u8 },
     }
@@ -504,6 +526,9 @@ priv fn feed_apc_esc_active(
             feed_dispatch_kitty_apc(mut s, modes, mut sink, pixel_size, p.str_buf.view_of())
         } else if p.str_kind == 7u8 {
             feed_dispatch_glyph_apc(mut sink, p.str_buf.view_of())
+        } else if p.str_buf.len() > 0u64 {
+            // Kinds 3..=6 stopped inside the `25a1;` prefix, so they are generic payloads too.
+            sink.push_event(.Apc(std.mem.replace(mut p.str_buf, std.bytes.Bytes.new())))
         }
     }
     p.str_clear()

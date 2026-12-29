@@ -427,7 +427,7 @@ priv fn dm_dispatch_actions(
                 }
             }
             // `ui.Window` does not yet expose a runtime cwd setter; `bterm` is single-pane.
-            .CwdChanged(_) | .TmuxControl(_) => {}
+            .CwdChanged(_) | .TmuxControl(_) | .Apc(_) => {}
         }
     }
     transport
@@ -2930,7 +2930,7 @@ priv fn bt_dispatch_pane_actions(
                     }
                 }
             }
-            .TmuxControl(_) => {}
+            .TmuxControl(_) | .Apc(_) => {}
         }
     }
 }

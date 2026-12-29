@@ -321,7 +321,7 @@ priv fn dm_action_bytes(act: ui.terminal.PaneAction) -> u64 {
             .KittyNotification { notification, .. } => dm_kitty_notif_bytes(notification),
             _ => 0u64,
         },
-        .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .Bell | .CwdChanged(_) | .TmuxControl(_) => 0u64,
+        .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .Bell | .CwdChanged(_) | .TmuxControl(_) | .Apc(_) => 0u64,
     }
 }
 
@@ -402,7 +402,7 @@ priv fn dm_try_queue_worker_action(
                 .Some(move wrapped)
             }
         }
-        .SendBytes(_) | .ResizePty { .. } | .CopyText(_) | .RequestPaste | .CwdChanged(_) | .TmuxControl(_) => .None,
+        .SendBytes(_) | .ResizePty { .. } | .CopyText(_) | .RequestPaste | .CwdChanged(_) | .TmuxControl(_) | .Apc(_) => .None,
     }
 }
 
@@ -566,7 +566,7 @@ priv fn dm_dispatch_threaded_ui_actions(
                 })
                 })
             }
-            .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .CwdChanged(_) | .TmuxControl(_) => {}
+            .SendBytes(_) | .ResizePty { .. } | .RequestPaste | .CwdChanged(_) | .TmuxControl(_) | .Apc(_) => {}
         }
     }
 }
@@ -638,7 +638,7 @@ priv fn dm_worker_commit(
                     }
                 }
                 .ResizePty { size, pixels } => { resize_out = .Some(DmPendingResize { size, pixels }) }
-                .RequestPaste | .CwdChanged(_) | .TmuxControl(_) => {}
+                .RequestPaste | .CwdChanged(_) | .TmuxControl(_) | .Apc(_) => {}
                 .CopyText(text) => {
                     // Coalesce to the latest clipboard write immediately so overflowed
                     // notifications cannot delay CopyText behind a subsequent host RequestPaste.

@@ -114,6 +114,8 @@ pub enum PaneAction {
     CwdChanged(str),
     OscExt(vt.OscExtEvent),
     TmuxControl(vt.TmuxCcEvent),
+    /// Generic APC payload (at most `vt.MAX_APC_BYTES`) for the host to interpret.
+    Apc(std.bytes.Bytes),
 }
 
 /// Maximum encoded base64 length accepted for iTerm2 OSC 1337 `Copy=` payloads (~768 KiB decoded).
@@ -1153,6 +1155,9 @@ priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
             }
             .TmuxControl(tm) => {
                 actions.push(PaneAction.TmuxControl(move tm))
+            }
+            .Apc(payload) => {
+                actions.push(PaneAction.Apc(move payload))
             }
             .IconTitle(_) | .PromptMark(_) => {}
         }

@@ -271,6 +271,8 @@ pub fn ShellCore.new(handle: u64, theme: ui.tokens.Theme) -> ui.engine.ShellCore
         fb: ui.engine.FrameBuffers.new()
         sidebar_w: 0.0
         presented: 0u64
+        // Most single-line fields fit, so focusing the first one stays off the heap.
+        text_context_bytes: Vec.with_capacity<u8>(64u64)
         a11y_updates: 0u64
         last_kind: ui.engine.FrameKind.Idle
         fullscreen: false

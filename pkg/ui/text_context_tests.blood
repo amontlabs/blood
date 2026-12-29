@@ -303,6 +303,23 @@ test "Scene View.text_field and View.field handle EV_SELECT accents, emoji, dict
     assert app.simple == "é"
 }
 
+test "focusing the first short field of a window allocates nothing" {
+    let app = TcApp {}
+    app.field.set("sixty-four bytes of text fill the buffer reserved for a field...")
+    assert app.field.value.len == 64u64
+    let w = ui.Scene.open<TcMsg>(64, 320.0, 240.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert sh.core.text_context.id == 0u64
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    w.input_with(mut app, ui.Input.Focus { id: main_id() }, tc_draw, tc_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tc_draw)
+    assert std.perf.heap_allocs() == allocs && std.perf.heap_bytes() == bytes
+    assert sh.core.text_context_dirty && sh.core.text_context_bytes.len() == 64u64
+}
+
 test "TextContext syncs only on id, rev, text, selection, rect, or undo/redo flag changes and clears on blur" {
     let app = TcApp {}
     app.locked.set("readonly")

@@ -105,6 +105,24 @@ pub enum PointerCursor {
     ResizeEW
     /// Vertical north-south resize cursor for horizontal splitters (`UI_CURSOR_RESIZE_NS`).
     ResizeNS
+    /// Precision crosshair cursor (`UI_CURSOR_CROSSHAIR`).
+    Crosshair
+    /// Omnidirectional move cursor (`UI_CURSOR_MOVE`).
+    Move
+    /// Open-hand grab cursor (`UI_CURSOR_GRAB`).
+    Grab
+    /// Closed-hand active-grab cursor (`UI_CURSOR_GRABBING`).
+    Grabbing
+    /// Operation-not-allowed / forbidden cursor (`UI_CURSOR_NOT_ALLOWED`).
+    NotAllowed
+    /// Busy / wait cursor (`UI_CURSOR_WAIT`).
+    Wait
+    /// Diagonal northeast-southwest resize cursor (`UI_CURSOR_RESIZE_NESW`).
+    ResizeNESW
+    /// Diagonal northwest-southeast resize cursor (`UI_CURSOR_RESIZE_NWSE`).
+    ResizeNWSE
+    /// Grid/spreadsheet cell selection cursor (`UI_CURSOR_CELL`).
+    Cell
 }
 
 /// Base surface kind discriminants in `WindowHost.open` (`UI_WINDOW_*`, bits 0..6).
@@ -389,6 +407,15 @@ pub fn PointerCursor.raw(c: ui.PointerCursor) -> u32 {
         ui.PointerCursor.Text => 2u32
         ui.PointerCursor.ResizeEW => 3u32
         ui.PointerCursor.ResizeNS => 4u32
+        ui.PointerCursor.Crosshair => 5u32
+        ui.PointerCursor.Move => 6u32
+        ui.PointerCursor.Grab => 7u32
+        ui.PointerCursor.Grabbing => 8u32
+        ui.PointerCursor.NotAllowed => 9u32
+        ui.PointerCursor.Wait => 10u32
+        ui.PointerCursor.ResizeNESW => 11u32
+        ui.PointerCursor.ResizeNWSE => 12u32
+        ui.PointerCursor.Cell => 13u32
     }
 }
 
@@ -401,6 +428,15 @@ pub fn PointerCursor.from_raw(raw: u32) -> Option<ui.PointerCursor> {
         2u32 => Option.Some(ui.PointerCursor.Text)
         3u32 => Option.Some(ui.PointerCursor.ResizeEW)
         4u32 => Option.Some(ui.PointerCursor.ResizeNS)
+        5u32 => Option.Some(ui.PointerCursor.Crosshair)
+        6u32 => Option.Some(ui.PointerCursor.Move)
+        7u32 => Option.Some(ui.PointerCursor.Grab)
+        8u32 => Option.Some(ui.PointerCursor.Grabbing)
+        9u32 => Option.Some(ui.PointerCursor.NotAllowed)
+        10u32 => Option.Some(ui.PointerCursor.Wait)
+        11u32 => Option.Some(ui.PointerCursor.ResizeNESW)
+        12u32 => Option.Some(ui.PointerCursor.ResizeNWSE)
+        13u32 => Option.Some(ui.PointerCursor.Cell)
         _ => Option.None
     }
 }

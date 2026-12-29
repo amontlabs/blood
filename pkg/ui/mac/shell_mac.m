@@ -2141,13 +2141,64 @@ static NSRect shell_text_ctx_rect_for_range(
     return [view.window convertRectToScreen:wr];
 }
 
+// AppKit has no public wait cursor, so this draws a small clock face.
+static NSCursor *ns_wait_cursor(void) {
+    static NSCursor *s_wait_cursor = nil;
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        NSSize sz = NSMakeSize(16.0, 16.0);
+        NSImage *img = [NSImage imageWithSize:sz flipped:NO drawingHandler:^BOOL(NSRect dst) {
+            (void)dst;
+            NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(2.0, 2.0, 12.0, 12.0)];
+            [[NSColor colorWithWhite:1.0 alpha:0.95] setFill];
+            [ring fill];
+            [[NSColor colorWithWhite:0.1 alpha:0.95] setStroke];
+            ring.lineWidth = 1.5;
+            [ring stroke];
+            NSBezierPath *hands = [NSBezierPath bezierPath];
+            [hands moveToPoint:NSMakePoint(8.0, 8.0)];
+            [hands lineToPoint:NSMakePoint(8.0, 11.5)];
+            [hands moveToPoint:NSMakePoint(8.0, 8.0)];
+            [hands lineToPoint:NSMakePoint(10.8, 8.0)];
+            hands.lineWidth = 1.5;
+            [hands stroke];
+            return YES;
+        }];
+        s_wait_cursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(8.0, 8.0)];
+    });
+    return s_wait_cursor;
+}
+
 static NSCursor *ns_cursor_for(uint32_t kind) {
     switch (kind) {
-        case UI_CURSOR_POINTER:   return [NSCursor pointingHandCursor];
-        case UI_CURSOR_TEXT:      return [NSCursor IBeamCursor];
-        case UI_CURSOR_RESIZE_EW: return [NSCursor resizeLeftRightCursor];
-        case UI_CURSOR_RESIZE_NS: return [NSCursor resizeUpDownCursor];
-        default:                  return [NSCursor arrowCursor];
+        case UI_CURSOR_POINTER:     return [NSCursor pointingHandCursor];
+        case UI_CURSOR_TEXT:        return [NSCursor IBeamCursor];
+        case UI_CURSOR_RESIZE_EW:   return [NSCursor resizeLeftRightCursor];
+        case UI_CURSOR_RESIZE_NS:   return [NSCursor resizeUpDownCursor];
+        case UI_CURSOR_CROSSHAIR:   return [NSCursor crosshairCursor];
+        case UI_CURSOR_MOVE:        return [NSCursor openHandCursor];
+        case UI_CURSOR_GRAB:        return [NSCursor openHandCursor];
+        case UI_CURSOR_GRABBING:    return [NSCursor closedHandCursor];
+        case UI_CURSOR_NOT_ALLOWED: return [NSCursor operationNotAllowedCursor];
+        case UI_CURSOR_WAIT:        return ns_wait_cursor();
+        case UI_CURSOR_RESIZE_NESW:
+#if defined(__MAC_15_0)
+            if (@available(macOS 15.0, *)) {
+                return [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
+                                                  inDirections:NSCursorFrameResizeDirectionsAll];
+            }
+#endif
+            return [NSCursor crosshairCursor];
+        case UI_CURSOR_RESIZE_NWSE:
+#if defined(__MAC_15_0)
+            if (@available(macOS 15.0, *)) {
+                return [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
+                                                  inDirections:NSCursorFrameResizeDirectionsAll];
+            }
+#endif
+            return [NSCursor crosshairCursor];
+        case UI_CURSOR_CELL:        return [NSCursor crosshairCursor];
+        default:                    return [NSCursor arrowCursor];
     }
 }
 
@@ -6610,7 +6661,7 @@ static void apply_cursor_invalidation(uint64_t host) {
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+    if (kind > UI_CURSOR_MAX) return 0u;
     bool has_win = false;
     {
         BORROW_SHELL(s, host);

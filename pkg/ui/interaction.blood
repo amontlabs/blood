@@ -798,7 +798,7 @@ pub fn resolve_scroll_offset(current: i64, viewport_len: i64, content_len: i64, 
 
 // --- 4. Cursor intent & pure DnD state machine ---
 
-/// Semantic pointer cursor intent declared by UI nodes (distinct from the 5-variant wire ABI enum
+/// Semantic pointer cursor intent declared by UI nodes (distinct from the wire ABI enum
 /// `ui.PointerCursor` in `pkg/ui/host/abi.blood`).
 @derive(Copy, Eq, Hash, Show)
 pub enum CursorIntent {
@@ -831,8 +831,16 @@ pub fn CursorIntent.to_pointer_cursor(c: ui.CursorIntent) -> ui.PointerCursor {
     match c {
         ui.CursorIntent.Pointer => ui.PointerCursor.Pointer
         ui.CursorIntent.Text => ui.PointerCursor.Text
+        ui.CursorIntent.Crosshair => ui.PointerCursor.Crosshair
+        ui.CursorIntent.Move => ui.PointerCursor.Move
+        ui.CursorIntent.Grab => ui.PointerCursor.Grab
+        ui.CursorIntent.Grabbing => ui.PointerCursor.Grabbing
+        ui.CursorIntent.NotAllowed => ui.PointerCursor.NotAllowed
+        ui.CursorIntent.Wait => ui.PointerCursor.Wait
         ui.CursorIntent.ResizeEW | ui.CursorIntent.ColResize => ui.PointerCursor.ResizeEW
         ui.CursorIntent.ResizeNS | ui.CursorIntent.RowResize => ui.PointerCursor.ResizeNS
+        ui.CursorIntent.ResizeNESW => ui.PointerCursor.ResizeNESW
+        ui.CursorIntent.ResizeNWSE => ui.PointerCursor.ResizeNWSE
         _ => ui.PointerCursor.Default
     }
 }
@@ -846,6 +854,15 @@ pub fn CursorIntent.from_pointer_cursor(p: ui.PointerCursor) -> ui.CursorIntent 
         ui.PointerCursor.Text => ui.CursorIntent.Text
         ui.PointerCursor.ResizeEW => ui.CursorIntent.ResizeEW
         ui.PointerCursor.ResizeNS => ui.CursorIntent.ResizeNS
+        ui.PointerCursor.Crosshair => ui.CursorIntent.Crosshair
+        ui.PointerCursor.Move => ui.CursorIntent.Move
+        ui.PointerCursor.Grab => ui.CursorIntent.Grab
+        ui.PointerCursor.Grabbing => ui.CursorIntent.Grabbing
+        ui.PointerCursor.NotAllowed => ui.CursorIntent.NotAllowed
+        ui.PointerCursor.Wait => ui.CursorIntent.Wait
+        ui.PointerCursor.ResizeNESW => ui.CursorIntent.ResizeNESW
+        ui.PointerCursor.ResizeNWSE => ui.CursorIntent.ResizeNWSE
+        ui.PointerCursor.Cell => ui.CursorIntent.Crosshair
     }
 }
 

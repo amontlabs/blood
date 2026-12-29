@@ -2714,6 +2714,16 @@ static uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
     g_ime_sync_calls++;
     return 1u;
 }
+static uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
+    (void)s; (void)kind;
+    if (g_shell_locked != 0 || g_a11y_locked != 0) g_bad_order = 1;
+    return 1u;
+}
+static uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
+    (void)s; (void)kind;
+    if (g_shell_locked != 0 || g_a11y_locked != 0) g_bad_order = 1;
+    return 1u;
+}
 static void signal_wake(LinuxShell *s) {
     (void)s;
     if (g_shell_locked != 0 || g_a11y_locked != 0) g_bad_order = 1;
@@ -3021,13 +3031,17 @@ int main(void) {
     const uint32_t shapes[] = {
         WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
         WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
-        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB,
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED,
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE,
+        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CELL,
     };
-    for (uint32_t kind = 0; kind <= UI_CURSOR_RESIZE_NS; kind++) {
+    for (uint32_t kind = 0; kind <= UI_CURSOR_MAX; kind++) {
         assert(blood_ui_set_cursor(host, kind) == 1);
         shape(12, shapes[kind]);
     }
-    assert(!blood_ui_set_cursor(host, 5));
+    assert(!blood_ui_set_cursor(host, UI_CURSOR_MAX + 1u));
     quiet();
     ptr_leave(&s, s.wl_ptr, 13, s.wl_surf);
     assert(blood_ui_set_cursor(host, UI_CURSOR_POINTER) == 1);

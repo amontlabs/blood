@@ -4126,7 +4126,17 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
         ok = ok && ui_shell_test_nscursor(UI_CURSOR_TEXT) == (__bridge void *)[NSCursor IBeamCursor];
         ok = ok && ui_shell_test_nscursor(UI_CURSOR_RESIZE_EW) == (__bridge void *)[NSCursor resizeLeftRightCursor];
         ok = ok && ui_shell_test_nscursor(UI_CURSOR_RESIZE_NS) == (__bridge void *)[NSCursor resizeUpDownCursor];
-        ok = ok && ui_shell_test_nscursor(5u) == (__bridge void *)[NSCursor arrowCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_CROSSHAIR) == (__bridge void *)[NSCursor crosshairCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_MOVE) == (__bridge void *)[NSCursor openHandCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_GRAB) == (__bridge void *)[NSCursor openHandCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_GRABBING) == (__bridge void *)[NSCursor closedHandCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_NOT_ALLOWED) == (__bridge void *)[NSCursor operationNotAllowedCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_WAIT) != NULL
+                && ui_shell_test_nscursor(UI_CURSOR_WAIT) != (__bridge void *)[NSCursor arrowCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_RESIZE_NESW) != NULL;
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_RESIZE_NWSE) != NULL;
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_CELL) == (__bridge void *)[NSCursor crosshairCursor];
+        ok = ok && ui_shell_test_nscursor(UI_CURSOR_MAX + 1u) == (__bridge void *)[NSCursor arrowCursor];
         ok = ok && ui_shell_test_nscursor(999u) == (__bridge void *)[NSCursor arrowCursor];
 
         static const char ctitle[] = "Cursor";
@@ -4152,7 +4162,7 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
             // Default -> Default: no-op (0 invalidations); invalid handle / kind rejected without state change.
             ok = ok && blood_ui_set_cursor(0uLL, UI_CURSOR_POINTER) == 0uLL;
             ok = ok && blood_ui_set_cursor(h, UI_CURSOR_DEFAULT) == 1uLL && mwin.invalidations == 0u;
-            ok = ok && blood_ui_set_cursor(h, 5u) == 0uLL && ui_shell_test_cursor_kind(h) == UI_CURSOR_DEFAULT && mwin.invalidations == 0u;
+            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_MAX + 1u) == 0uLL && ui_shell_test_cursor_kind(h) == UI_CURSOR_DEFAULT && mwin.invalidations == 0u;
             ok = ok && blood_ui_set_cursor(h, UINT32_MAX) == 0uLL && mwin.invalidations == 0u;
 
             // Default -> Pointer (1), repeated Pointer (still 1), invalid keeps Pointer (still 1).

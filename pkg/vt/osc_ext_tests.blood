@@ -90,25 +90,25 @@ test "osc_ext idle paths allocate zero heap" {
     assert ox_t_idle_zero_alloc()
 }
 
-test "osc_ext_handles_cmd matches exact 15 extended OSC numbers" {
-    let handled: [u64; 15] = [
-        17, 19, 21, 22, 50, 52, 66, 99,
+test "osc_ext_handles_cmd matches exact 14 extended OSC numbers" {
+    let handled: [u64; 14] = [
+        17, 19, 21, 50, 52, 66, 99,
         117, 119, 777, 1337, 3008, 5522, 7501,
     ]
     assert osc_ext_handles_cmd(21)
     assert !osc_ext_handles_cmd(0)
     let i: u64 = 0
-    while i < 15 {
+    while i < 14 {
         assert osc_ext_handles_cmd(handled[i])
         i += 1
     }
 
-    let skipped: [u64; 16] = [
-        0, 1, 2, 4, 7, 8, 9, 10, 11, 12,
+    let skipped: [u64; 17] = [
+        0, 1, 2, 4, 7, 8, 9, 10, 11, 12, 22,
         104, 110, 111, 112, 133, 99999,
     ]
     let j: u64 = 0
-    while j < 16 {
+    while j < 17 {
         assert !osc_ext_handles_cmd(skipped[j])
         assert osc_ext_parse(skipped[j], b"?", .St) is .None
         j += 1u64
@@ -1221,32 +1221,38 @@ test "osc_ext_decode_base64 accepts padded, unpadded, and spaced payloads only" 
     for encoded in refused { assert osc_ext_decode_base64(encoded) is .None }
 }
 
-test "OSC 22, 777, and 9 validate charsets, safe UTF-8, length caps, and progress edge cases" {
-    // OSC 22 pointer shape: empty resets to .None; ASCII [a-zA-Z0-9_-] up to 64 bytes.
-    assert osc_ext_parse(22, b"", .Bel) == .Some(.PointerShape(.None))
-    assert osc_ext_parse(22, b"pointer", .St) == .Some(.PointerShape(.Some("pointer")))
-    assert osc_ext_parse(22, b"ns-resize_2A", .Bel) == .Some(.PointerShape(.Some("ns-resize_2A")))
-    let shape_64 = std.bytes.Bytes.with_capacity(65)
-    ox_t_repeat_byte(mut shape_64, 'a', 64)
-    assert osc_ext_parse(22, shape_64.view_of(), .Bel) is .Some(.PointerShape(.Some(_)))
-    shape_64.push_byte('a')
-    assert osc_ext_parse(22, shape_64.view_of(), .Bel) is .None
-    assert osc_ext_parse(22, b"../etc", .Bel) is .None
-    assert osc_ext_parse(22, b"a/b", .Bel) is .None
-    assert osc_ext_parse(22, b"a\\b", .Bel) is .None
-    assert osc_ext_parse(22, b"a b", .Bel) is .None
-    assert osc_ext_parse(22, b"a.b", .Bel) is .None
-    assert osc_ext_parse(22, b"a+b", .Bel) is .None
-    assert osc_ext_parse(22, b"?__current__", .Bel) is .None
-    assert osc_ext_parse(22, b">pointer", .Bel) is .None
-    assert osc_ext_parse(22, b"<", .Bel) is .None
-    assert osc_ext_parse(22, b"=pointer", .Bel) is .None
-    assert osc_ext_parse(22, b"ptr\x00", .Bel) is .None
-    assert osc_ext_parse(22, b"ptr\x1b", .Bel) is .None
-    assert osc_ext_parse(22, b"ptr\x7f", .Bel) is .None
-    assert osc_ext_parse(22, b"ptr\xc2\x80", .Bel) is .None
-    assert osc_ext_parse(22, b"caf\xc3\xa9", .Bel) is .None
+test "OSC 22 parses set, push, pop, and query requests with bounded ASCII names" {
+    assert parse_pointer_op(b"") == .Some(.Set(.None))
+    assert parse_pointer_op(b"=") == .Some(.Set(.None))
+    assert parse_pointer_op(b"pointer") == .Some(.Set(.Some("pointer")))
+    assert parse_pointer_op(b"ns-resize_2A") == .Some(.Set(.Some("ns-resize_2A")))
+    assert parse_pointer_op(b"=text,wait") == .Some(.Set(.Some("wait")))
+    assert parse_pointer_op(b"=text,") == .Some(.Set(.None))
+    assert parse_pointer_op(b">pointer,,wait") == .Some(.Push(["pointer", "wait"]))
+    assert parse_pointer_op(b"<") == .Some(.Pop)
+    assert parse_pointer_op(b"?__current__,wait") == .Some(.Query(["__current__", "wait"]))
 
+    let longest = std.bytes.Bytes.new()
+    ox_t_repeat_byte(mut longest, 'p', OSC22_MAX_NAME_BYTES)
+    assert parse_pointer_op(longest.view_of()) is .Some(.Set(.Some(_)))
+    longest.push_byte('p')
+    assert parse_pointer_op(longest.view_of()) is .None
+
+    let query = std.bytes.Bytes.new()
+    query.push_str("?a")
+    for _ in 1..OSC22_MAX_QUERY_NAMES { query.push_str(",a") }
+    assert parse_pointer_op(query.view_of()) is .Some(.Query(_))
+    query.push_str(",a")
+    assert parse_pointer_op(query.view_of()) is .None
+
+    let refused: [str; 14] = [
+        ">", ">,", "<<", "<pointer", "../etc", "a/b", "a\\b", "a b", "a.b", "a+b", "ptr\x00", "ptr\x1b",
+        "ptr\x7f", "=wait,caf\u{e9}",
+    ]
+    for payload in refused { assert parse_pointer_op(std.bytes.of_str(payload).view_of()) is .None }
+}
+
+test "OSC 777 and 9 validate charsets, safe UTF-8, length caps, and progress edge cases" {
     // OSC 777: exact lowercase "notify", rejects all-empty, enforces safe UTF-8 and 2048 B/field.
     assert osc_ext_parse(777, b"notify;Hi;Body", .Bel) == .Some(.Notification { title: "Hi", body: "Body" })
     assert osc_ext_parse(777, b"notify;Hi;", .St) == .Some(.Notification { title: "Hi", body: "" })

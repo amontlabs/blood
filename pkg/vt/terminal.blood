@@ -403,7 +403,9 @@ pub fn Terminal.resize_with_pixels(mut t: Terminal, size: GridSize, pixel_size: 
 }
 
 pub fn Terminal.reset(mut t: Terminal) {
+    let previous_pointer = t.pointer_shape()
     term_hard_reset(mut t)
+    report_pointer_change(mut t, previous_pointer)
 }
 
 pub fn Terminal.clear_scrollback(mut t: Terminal) {
@@ -524,6 +526,14 @@ pub fn Terminal.user_var(t: Terminal, name: str) -> Option<str> {
         if entry.key == name { return .Some(entry.value.clone()) }
     }
     .None
+}
+
+/// Pointer shape the active screen requested with OSC 22, or `.None` for the host default.
+pub fn Terminal.pointer_shape(t: Terminal) -> Option<str> {
+    match t.modes.screen {
+        .Primary => t.primary.pointer_stack.current(),
+        .Alternate => t.alt.pointer_stack.current(),
+    }
 }
 
 /// Number of user variables set, at most `MAX_USER_VARS`.

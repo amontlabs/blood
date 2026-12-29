@@ -3678,6 +3678,8 @@ priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut
         }
     } else if cmd == 10u64 || cmd == 11u64 || cmd == 12u64 {
         if has_rest { op_dispatch_osc_dynamic(mut sink, mut palette, term, cmd, rest) }
+    } else if cmd == 22 {
+        if has_rest { dispatch_osc22(mut s, mut sink, term, rest) }
     } else if cmd == 104u64 {
         op_dispatch_osc104(mut sink, mut palette, has_rest, rest)
     } else if cmd == 110u64 {
@@ -3698,6 +3700,24 @@ priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut
     }
 }
 
+@cold
+priv fn dispatch_osc22(mut s: Screen, mut sink: TermSink, term: OscTerminator, rest: [u8]) {
+    let .Some(op) = parse_pointer_op(rest) else { return }
+    match move op {
+        .Set(shape) => {
+            s.pointer_stack.pop()
+            s.pointer_stack.push(move shape)
+        },
+        .Push(names) => { for name in move names { s.pointer_stack.push(.Some(move name)) } },
+        .Pop => { s.pointer_stack.pop() },
+        .Query(names) => {
+            sink.push_event(.Reply(s.pointer_stack.query_reply(names, term)))
+            return
+        },
+    }
+    report_pointer_shape(mut sink, s.pointer_stack.current())
+}
+
 @inline(always)
 priv fn op_kitty_color_target(key: KittyColorKey) -> Option<ColorTarget> {
     match key {
@@ -3715,7 +3735,7 @@ priv fn op_kitty_color_target(key: KittyColorKey) -> Option<ColorTarget> {
 
 @cold
 priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, term: OscTerminator, rest: [u8]) {
-    if (cmd == 22 || cmd == 52 || cmd == 777) && sink.other_count >= MAX_QUEUED_OTHER {
+    if (cmd == 52 || cmd == 777) && sink.other_count >= MAX_QUEUED_OTHER {
         return
     }
     let .Some(ev) = osc_ext_parse(cmd, rest, term) else { return }
@@ -3798,10 +3818,7 @@ priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, 
         .Notification { title, body } => {
             sink.push_event(.OscExt(.Notification { title, body }))
         },
-        .PointerShape(name) => {
-            sink.has_pointer_shape = name is .Some
-            sink.push_event(.OscExt(.PointerShape(name)))
-        },
+        .PointerShape(name) => { report_pointer_shape(mut sink, move name) },
     }
 }
 
@@ -4143,6 +4160,7 @@ priv fn clear_screen_bce(mut s: Screen) {
 priv fn term_apply_action(mut t: Terminal) {
     let act: ScreenAction = t.sink.action
     t.sink.action = .None
+    let previous_pointer = t.pointer_shape()
     if !(act is .None) && !(act is .HardReset) && t.sink.kitty.placement_count() > 0u64 && t.primary.evicted_rows != t.sink.kitty_last_pruned {
         t.sink.kitty.prune_before_abs_row(t.primary.evicted_rows)
         t.sink.kitty_last_pruned = t.primary.evicted_rows
@@ -4264,6 +4282,19 @@ priv fn term_apply_action(mut t: Terminal) {
         },
         .PauseForKittyTransfer => {},
     }
+    if !(act is .HardReset) { report_pointer_change(mut t, previous_pointer) }
+}
+
+priv fn report_pointer_shape(mut sink: TermSink, move name: Option<str>) {
+    if sink.other_count >= MAX_QUEUED_OTHER { return }
+    sink.has_pointer_shape = name is .Some
+    sink.push_event(.OscExt(.PointerShape(move name)))
+}
+
+/// Tell the host when a screen switch changed the requested pointer shape.
+priv fn report_pointer_change(mut t: Terminal, previous: Option<str>) {
+    let current = t.pointer_shape()
+    if current != previous { report_pointer_shape(mut t.sink, move current) }
 }
 
 /// Apply the pending `ScreenAction` and drain any trailing DEC private modes from a

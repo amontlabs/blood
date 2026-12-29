@@ -478,6 +478,14 @@ pub fn Terminal.cwd(t: Terminal) -> str {
     t.sink.cwd_str.clone()
 }
 
+/// Pointer shape the active screen requested with OSC 22, or `.None` for the host default.
+pub fn Terminal.pointer_shape(t: Terminal) -> Option<str> {
+    match t.modes.screen {
+        .Primary => t.primary.pointer_stack.current(),
+        .Alternate => t.alt.pointer_stack.current(),
+    }
+}
+
 pub fn Terminal.drain_events(mut t: Terminal, mut out: Vec<Event>) {
     out.clear()
     let old: Vec<Event> = std.mem.replace(mut t.sink.events, Vec.new<Event>())

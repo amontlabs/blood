@@ -1,10 +1,10 @@
 /// Extended OSC sequence parsers and reply formatters: OSC 17/19/21/50/66/99/117/119,
 /// 1337, 3008, 5522, 7501, and optional OSC 133 metadata (matching `libghostty-vt` 1.1.0),
-/// plus bounded, validated parsers for OSC 22, 52, 777, and OSC 9 (`9;4` progress and
-/// `9;<body>` notifications).
+/// plus bounded, validated parsers for OSC 52, 777, and OSC 9 (`9;4` progress and
+/// `9;<body>` notifications), and the OSC 22 pointer-shape stack.
 ///
 /// Pure, zero-FFI, zero-`unsafe`, and allocation-free when idle/empty. OSC numbers
-/// dispatched directly by `ops.blood` (0/1/2/4/7/8/9/10/11/12/104/110/111/112/133)
+/// dispatched directly by `ops.blood` (0/1/2/4/7/8/9/10/11/12/22/104/110/111/112/133)
 /// are excluded from `osc_ext_handles_cmd` / `osc_ext_parse`: `ops.blood` keeps `OSC 9;9`
 /// as `Event.Cwd` and delegates remaining `OSC 9` payloads to `parse_osc9` in this file,
 /// and optional OSC 133 metadata parsing is exposed via `osc_ext_parse_133_meta`.
@@ -41,6 +41,12 @@ priv const OSC52_MAX_SELECTION_BYTES: u64 = 12
 
 /// Maximum byte length of an OSC 22 ASCII pointer-shape identifier (`[a-zA-Z0-9_-]`).
 priv const OSC22_MAX_NAME_BYTES: u64 = 64
+
+/// Maximum shapes kept on one screen's OSC 22 stack (the oldest is evicted first).
+priv const OSC22_MAX_STACK_DEPTH: u64 = 15
+
+/// Maximum names answered by one `OSC 22 ; ?` query, which bounds the reply.
+priv const OSC22_MAX_QUERY_NAMES: u64 = 64
 
 /// OSC 7501 support-query response body matching `program_status.zig`.
 priv const OX_PS_QUERY_REPLY: str = "?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
@@ -318,8 +324,9 @@ pub enum OscExtEvent {
     /// `OSC 777 ; notify ; <title> ; <body>`. Each field is control-free UTF-8 up to 2048 bytes,
     /// and all-empty notifications are ignored.
     Notification { title: str, body: str },
-    /// `OSC 22 ; <name>` requested mouse pointer shape: `.None` resets to the host default
-    /// (empty `OSC 22;`), and `.Some(name)` is 1..=64 ASCII `[a-zA-Z0-9_-]` bytes.
+    /// Mouse pointer shape now requested by the active screen (`OSC 22`, a screen switch, or a
+    /// reset): `.None` is the host default, and `.Some(name)` is 1..=64 ASCII `[a-zA-Z0-9_-]`
+    /// bytes. The name is not checked against a list, so a host maps unknown names to its default.
     PointerShape(Option<str>),
 }
 
@@ -1906,11 +1913,107 @@ priv fn is_pointer_shape_name(bytes: [u8]) -> bool {
     true
 }
 
-priv fn parse_osc22(rest: [u8]) -> Option<OscExtEvent> {
-    if rest.len() == 0 { return .Some(.PointerShape(.None)) }
-    if rest.len() > OSC22_MAX_NAME_BYTES || !is_pointer_shape_name(rest) { return .None }
-    let .Some(name) = ox_to_str(rest) else { return .None }
-    .Some(.PointerShape(.Some(name)))
+/// One parsed OSC 22 request.
+@derive(Eq, Show)
+priv enum PointerShapeOp {
+    /// `=<names>` or a bare name: replace the top of the stack; the last name wins and an empty
+    /// one selects the host default.
+    Set(Option<str>),
+    /// `><names>`: push each name in order.
+    Push(Vec<str>),
+    /// `<`: drop the top of the stack.
+    Pop,
+    /// `?<names>`: report each name.
+    Query(Vec<str>),
+}
+
+/// Split a comma-separated shape list, keeping empty names. One invalid name rejects the list.
+priv fn parse_pointer_names(list: [u8]) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let pos: u64 = 0
+    while pos <= list.len() {
+        let end = ox_find_byte(list, pos, ',')
+        let name = list[pos..end]
+        if name.len() > OSC22_MAX_NAME_BYTES || !is_pointer_shape_name(name) { return .None }
+        names.push(ox_to_str(name)?)
+        pos = end + 1
+    }
+    .Some(move names)
+}
+
+/// Parse the OSC 22 payload after `22;`.
+priv fn parse_pointer_op(rest: [u8]) -> Option<PointerShapeOp> {
+    if rest.len() == 0 { return .Some(.Set(.None)) }
+    match rest[0] {
+        '<' => if rest.len() == 1 { .Some(.Pop) } else { .None },
+        '>' => {
+            let names = parse_pointer_names(rest[1..])?
+            names.retain(|name| name.len() > 0)
+            if names.len() == 0 { .None } else { .Some(.Push(move names)) }
+        },
+        '?' => {
+            let names = parse_pointer_names(rest[1..])?
+            if names.len() > OSC22_MAX_QUERY_NAMES { .None } else { .Some(.Query(move names)) }
+        },
+        lead => {
+            let names = parse_pointer_names(if lead == '=' { rest[1..] } else { rest })?
+            let last = names[names.len() - 1].clone()
+            .Some(.Set(if last.len() == 0 { .None } else { .Some(move last) }))
+        },
+    }
+}
+
+/// CSS and Kitty pointer names a query reports as known.
+priv fn is_known_pointer_shape(name: str) -> bool {
+    match name {
+        "default" | "arrow" | "text" | "beam" | "pointer" | "hand" | "help" | "wait" | "progress"
+        | "crosshair" | "cell" | "vertical-text" | "move" | "e-resize" | "ne-resize" | "nw-resize"
+        | "n-resize" | "se-resize" | "sw-resize" | "s-resize" | "w-resize" | "ew-resize"
+        | "ns-resize" | "nesw-resize" | "nwse-resize" | "zoom-in" | "zoom-out" | "alias" | "copy"
+        | "not-allowed" | "no-drop" | "grab" | "grabbing" => true,
+        _ => false,
+    }
+}
+
+/// OSC 22 pointer shapes requested on one screen, newest last. A `.None` entry is the host default.
+@derive(Eq, Show)
+pub struct PointerStack {
+    priv entries: Vec<Option<str>>,
+}
+
+pub fn PointerStack.new() -> PointerStack { PointerStack { entries: [] } }
+
+pub fn PointerStack.current(stack: PointerStack) -> Option<str> {
+    if stack.entries.len() == 0 { return .None }
+    stack.entries[stack.entries.len() - 1].clone()
+}
+
+pub fn PointerStack.pop(mut stack: PointerStack) {
+    if stack.entries.len() > 0 { stack.entries.truncate(stack.entries.len() - 1) }
+}
+
+pub fn PointerStack.push(mut stack: PointerStack, move shape: Option<str>) {
+    if stack.entries.len() >= OSC22_MAX_STACK_DEPTH { stack.entries.drop_front(1) }
+    stack.entries.push(move shape)
+}
+
+/// Reply to an `OSC 22 ; ?` query: `1` or `0` per shape name, and the shape itself for Kitty's
+/// `__current__` (`0` when unset), `__default__`, and `__grabbed__`.
+pub fn PointerStack.query_reply(stack: PointerStack, names: Vec<str>, term: OscTerminator) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("\x1b]22;")
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        let name = names[i]
+        out.push_str(match name {
+            "__current__" => stack.current() ?? "0",
+            "__default__" => "text",
+            "__grabbed__" => "default",
+            _ => if is_known_pointer_shape(name) { "1" } else { "0" },
+        })
+    }
+    op_push_osc_term(mut out, term)
+    out
 }
 
 priv fn parse_osc777(rest: [u8]) -> Option<OscExtEvent> {
@@ -1935,7 +2038,7 @@ priv fn parse_osc777(rest: [u8]) -> Option<OscExtEvent> {
 @inline(always)
 pub fn osc_ext_handles_cmd(cmd: u64) -> bool {
     match cmd {
-        17u64 | 19u64 | 21u64 | 22u64 | 50u64 | 52u64 | 66u64 | 99u64
+        17u64 | 19u64 | 21u64 | 50u64 | 52u64 | 66u64 | 99u64
         | 117u64 | 119u64 | 777u64 | 1337u64 | 3008u64 | 5522u64 | 7501u64 => true,
         _ => false,
     }
@@ -1953,7 +2056,6 @@ pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExt
             let .Some(ops) = osc_ext_parse_kitty_color(rest) else { return .None }
             .Some(.KittyColor { ops: move ops, term })
         },
-        22u64 => parse_osc22(rest),
         50u64 => ox_parse_font(rest, term),
         52u64 => parse_osc52(rest, term),
         66u64 => {

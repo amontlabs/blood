@@ -437,6 +437,75 @@ test "Extended OSCs end-to-end including OSC 52, 9;4, 22, and 777" {
     assert typed[3] == .OscExt(.Notification { title: "hi", body: "there" })
 }
 
+priv fn expect_pointer(mut t: Terminal, move shape: Option<str>, depth: u64) {
+    assert t.pointer_shape() == shape
+    let entries = if t.modes.screen is .Alternate { t.alt.pointer_stack.entries } else { t.primary.pointer_stack.entries }
+    assert entries.len() == depth
+    let events = pw_drain(mut t)
+    assert events.len() == 1 && events[0] == .OscExt(.PointerShape(move shape))
+}
+
+test "OSC 22 keeps a pointer stack per screen and reports every change of shape" {
+    let t = pw_term(4, 20, .Disabled)
+    t.feed_str("\x1b]22;>pointer\x07")
+    expect_pointer(mut t, .Some("pointer"), 1)
+    t.feed_str("\x1b]22;>text,wait\x07")
+    expect_pointer(mut t, .Some("wait"), 3)
+    t.feed_str("\x1b]22;=help\x07")
+    expect_pointer(mut t, .Some("help"), 3)
+
+    // The alternate screen starts empty, and leaving it restores the primary shape.
+    t.feed_str("\x1b[?1049h")
+    expect_pointer(mut t, .None, 0)
+    t.feed_str("\x1b]22;crosshair\x07")
+    expect_pointer(mut t, .Some("crosshair"), 1)
+    t.feed_str("\x1b[?1049l")
+    expect_pointer(mut t, .Some("help"), 3)
+    t.feed_str("\x1b[?1049h")
+    expect_pointer(mut t, .Some("crosshair"), 1)
+    t.feed_str("\x1b]22;help\x07")
+    expect_pointer(mut t, .Some("help"), 1)
+    // Same shape on both screens: nothing for the host to change.
+    t.feed_str("\x1b[?1049l")
+    assert pw_drain(mut t).len() == 0
+
+    t.feed_str("\x1b]22;<\x07")
+    expect_pointer(mut t, .Some("text"), 2)
+    t.feed_str("\x1b]22;<\x07")
+    expect_pointer(mut t, .Some("pointer"), 1)
+    t.feed_str("\x1b]22;<\x07")
+    expect_pointer(mut t, .None, 0)
+    t.feed_str("\x1b]22;<\x07")
+    expect_pointer(mut t, .None, 0)
+
+    // RIS and Terminal.reset empty both stacks and report the default once.
+    for through_escape in [true, false] {
+        t.feed_str("\x1b]22;wait\x07\x1b[?1049h\x1b]22;move\x07")
+        let _ = pw_drain(mut t)
+        if through_escape { t.feed_str("\x1bc") } else { t.reset() }
+        expect_pointer(mut t, .None, 0)
+        assert t.alt.pointer_stack.entries.len() == 0
+    }
+}
+
+test "OSC 22 evicts the oldest of 15 shapes and answers queries" {
+    let t = pw_term(4, 20, .Disabled)
+    t.feed_str("\x1b]22;?__current__,pointer,bogus,,__default__,__grabbed__\x1b\\")
+    let unset = pw_drain(mut t)
+    assert unset.len() == 1 && pw_reply_at(unset, 0) == "\x1b]22;0,1,0,0,text,default\x1b\\"
+
+    t.feed_str("\x1b]22;>oldest,second\x07")
+    for _ in 0..OSC22_MAX_STACK_DEPTH - 1 { t.feed_str("\x1b]22;>grab\x07") }
+    let _ = pw_drain(mut t)
+    let entries = t.primary.pointer_stack.entries
+    assert entries.len() == OSC22_MAX_STACK_DEPTH
+    assert entries[0] == .Some("second") && entries[1] == .Some("grab")
+
+    t.feed_str("\x1b]22;?__current__\x07")
+    let reply = pw_drain(mut t)
+    assert reply.len() == 1 && pw_reply_at(reply, 0) == "\x1b]22;grab\x07"
+}
+
 test "DECDHL/DECDWL/DECSWL: wrap, clamping, EL vs ED/DECALN/RIS, cross-page scroll, format, reflow" {
     let t: Terminal = pw_term(4u64, 10u64, .Disabled)
     assert !t.has_double_width()

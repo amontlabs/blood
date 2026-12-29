@@ -130,6 +130,8 @@ pub struct Screen {
     pub marks: PromptMarks,
     pub selection: Option<Selection>,
     pub in_feed_batch: bool,
+    /// OSC 22 pointer shapes; each screen keeps its own.
+    priv pointer_stack: PointerStack,
     /// Conservative flag set whenever any row is marked double-width/double-height.
     pub has_double_width: bool,
     /// 8-entry direct-mapped cache of non-default styles for `(sc_page_id, sc_page_epoch)`.
@@ -190,6 +192,7 @@ pub fn Screen.new(rows: u64, cols: u64, max_bytes: u64, has_scrollback: bool, in
         marks: PromptMarks.new(),
         selection: .None,
         in_feed_batch: false,
+        pointer_stack: PointerStack.new(),
         has_double_width: false,
         sc_styles: [Style.default(); 8],
         sc_ids: [0u16; 8],

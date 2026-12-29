@@ -78,7 +78,7 @@ priv fn vt_event_tag_and_text(ev: Event) -> str {
             let txt: str = r.to_str() ?? ""
             "R:${txt}"
         },
-        .PromptMark(_) => "P:",
+        .PromptMark { .. } => "P:",
         .PaletteChanged { .. } => "L:",
         .OscExt(_) => "X:",
         .TmuxControl(_) => "M:",

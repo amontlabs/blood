@@ -1225,7 +1225,7 @@ priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
             .Apc(payload) => {
                 actions.push(PaneAction.Apc(move payload))
             }
-            .IconTitle(_) | .PromptMark(_) => {}
+            .IconTitle(_) | .PromptMark { .. } => {}
         }
     }
     let cur_fg: vt.Rgb = state.term.palette.get(.Foreground)

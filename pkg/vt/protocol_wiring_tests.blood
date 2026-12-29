@@ -1153,3 +1153,32 @@ test "legacy DCS = 1 s and = 2 s toggle synchronized output, with leading zeros 
     t.feed_str("\x1bP=3s\x1b\\\x1bP1s\x1b\\\x1bP?1s\x1b\\")
     assert !t.modes().sync_output
 }
+
+test "OSC 133 metadata reaches events and Terminal getters, and RIS clears it" {
+    let t = pw_term(4, 30, .Disabled)
+    t.feed_str("\x1b]133;A;aid=7;k=s;redraw=0;click_events=2\x07$ \x1b]133;B\x07ll\x1b]133;C;cmdline=ls\\ -la;aid=7\x07\r\nout\r\n\x1b]133;D;42;err=boom;aid=7\x07")
+    let prompt = t.prompt_meta()
+    assert prompt.kind == "s"
+    assert prompt.aid == "7"
+    assert prompt.redraw == .Some(.False)
+    assert prompt.click_events == .Some(.Relative)
+    let command = t.command_meta()
+    assert command.cmdline == "ls\\ -la"
+    assert t.last_exit_code() == .Some(42)
+    assert t.last_command_err() == "boom"
+
+    let events = pw_drain(mut t)
+    assert events.len() == 4
+    assert events[0] == .PromptMark { event: .PromptStart, meta: move prompt }
+    assert events[2] == .PromptMark { event: .CommandExecuted, meta: move command }
+    assert (events[3] is .PromptMark { event: .CommandEnd { exit_code: .Some(42) }, meta }) && meta.err == "boom"
+
+    t.feed_str("\x1b]133;D;err=oops\x07")
+    assert t.last_exit_code() is .None
+    assert t.last_command_err() == "oops"
+
+    t.feed_str("\x1bc")
+    assert t.prompt_meta().aid == ""
+    assert t.command_meta().cmdline == ""
+    assert t.last_command_err() == ""
+}

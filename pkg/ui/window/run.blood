@@ -75,7 +75,7 @@ pub fn Window.present_offscreen_masked<Msg>(
         sh.encode(w, kind)
         return sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), .Paint, active)
     }
-    // Temporarily mask stroke spans and triangles emitted by `View.icon_mark` canvas nodes.
+    // Temporarily mask stroke spans, triangles, and direct fills/borders emitted by `View.icon_mark` leaf nodes.
     let saved_lives: Vec<(u64, u32, u32)> = []
     let li: u64 = 0u64
     while li < w.slab.shown.lives.len() {
@@ -85,6 +85,27 @@ pub fn Window.present_offscreen_masked<Msg>(
             w.slab.shown.lives[li] = ui.canvas.Rec { from: 0u32, to: 0u32, ..rec }
         }
         li += 1u64
+    }
+    let saved_styles: Vec<(u64, ui.Style)> = []
+    let st_n = std.num.min<u64>(w.slab.v.decl.len(), w.slab.shown.style.len())
+    let sti: u64 = 0u64
+    while sti < st_n {
+        if node_marked_icon(w.slab.v.decl, sti.to_u32()) {
+            let orig_st = w.slab.shown.style[sti]
+            saved_styles.push((sti, orig_st))
+            w.slab.shown.style[sti] = ui.Style {
+                bg: .None,
+                border: .None,
+                border_w: 0.0,
+                gradient: .None,
+                shadow_alpha: 0.0,
+                frost: 0.0,
+                glass: .Flat,
+                glass_rim: .None,
+                ..orig_st
+            }
+        }
+        sti += 1u64
     }
     let orig_tris = std.mem.replace(mut w.slab.shown.tris, [])
     let orig_tri_nodes = std.mem.replace(mut w.slab.shown.tri_nodes, [])
@@ -111,6 +132,12 @@ pub fn Window.present_offscreen_masked<Msg>(
         let rec = w.slab.shown.lives[idx]
         w.slab.shown.lives[idx] = ui.canvas.Rec { from, to, ..rec }
         si += 1u64
+    }
+    let ssi: u64 = 0u64
+    while ssi < saved_styles.len() {
+        let (idx, orig_st) = saved_styles[ssi]
+        w.slab.shown.style[idx] = orig_st
+        ssi += 1u64
     }
     w.slab.shown.tris = move orig_tris
     w.slab.shown.tri_nodes = move orig_tri_nodes

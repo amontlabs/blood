@@ -100,8 +100,21 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define FACE_USER         16
 #define FACE_SLOTS        256
 // Overlay quads flagged QUAD_FROST that get a frosted backdrop in one frame; the rest draw unfrosted.
-#define MAX_FROSTED      8
-#define QUAD_FROST       16u
+#define MAX_FROSTED       8
+#define QUAD_LIQUID_GLASS 2u
+#define QUAD_LIQUID_DARK  8u
+#define QUAD_FROST        16u
+
+typedef struct {
+    float rect[4];        // x, y, w, h in pt
+    float viewport_pt[2]; // vw, vh in pt
+    float target_px[2];   // target width, height in px
+    float tone[4];        // k, c, alpha, bow
+    float tint[4];        // tint_rgb (straight sRGB), g0
+    float light[4];       // g1, band, bead_strength, lens_strength
+    float params[4];      // scale, cap, squircle, radii_tl
+    float radii[4];       // tl, tr, br, bl
+} LiquidGlassUniforms;
 
 typedef struct {
     uint64_t key;
@@ -244,7 +257,8 @@ typedef struct {
 
 typedef struct {
     CTFontRef       font;
-    CFDictionaryRef attrs; // Lazily allocated { kCTFontAttributeName: font }; render-thread only.
+    CFDictionaryRef attrs;      // Lazily allocated { kCTFontAttributeName: font }; render-thread only.
+    CFDictionaryRef attrs_trak; // Same with kCTTrackingAttributeName for SF Pro optical tracking.
     uint32_t        id;
     uint64_t        last_use;
 } FontIdEntry;
@@ -259,10 +273,11 @@ typedef struct {
 } GlyphBlit;
 
 // A registered face: the descriptor CoreText makes a font of at any size (NULL for the system face),
-// plus optional per-slot OpenType feature settings (guarded by font_mu).
+// plus optional per-slot OpenType feature settings and opt-in SF Pro AAT 'trak' tracking (guarded by font_mu).
 typedef struct {
     CTFontDescriptorRef desc;
     CFArrayRef          features;
+    bool                optical_tracking;
 } FaceSlot;
 
 typedef struct {
@@ -307,6 +322,8 @@ typedef struct {
     uint32_t        frost_n;
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
+    uint8_t         frost_liquid[MAX_FROSTED];
+    LiquidGlassUniforms liquid_u[MAX_FROSTED];
     FrameUniforms   uniforms;
 } UiLastFrame;
 
@@ -413,6 +430,8 @@ struct UiMetal {
     // Frosted backdrops use a separable blur ping-pong at half-point resolution.
     id<MTLTexture>             blur_tex_a;
     id<MTLTexture>             blur_tex_b;
+    id<MTLTexture>             sharp_copy_tex;
+    id<MTLRenderPipelineState> liquid_glass_pso;
     uint32_t                   blur_w;
     uint32_t                   blur_h;
     uint32_t                   blur_idle_frames;
@@ -857,6 +876,105 @@ static CGFloat weight_trait(uint8_t w) {
     return w == 0 ? 0.0 : (w == 1 ? 0.23 : (w == 2 ? 0.30 : 0.40));
 }
 
+// Returns Apple SF Pro's AAT 'trak' table optical tracking in points for private system UI fonts
+// (matching HarfRust/WebKit shaping on macOS), or 0.0f for monospace/non-SF fonts.
+static float sf_trak_pt(CTFontRef font) {
+    if (!font) return 0.0f;
+    CFStringRef ps = CTFontCopyPostScriptName(font);
+    if (!ps) return 0.0f;
+    bool is_sf_ui = CFStringHasPrefix(ps, CFSTR(".SFNS")) &&
+        CFStringFind(ps, CFSTR("Mono"), 0).location == kCFNotFound;
+    CFRelease(ps);
+    if (!is_sf_ui) return 0.0f;
+    CFDataRef trak = CTFontCopyTable(font, (CTFontTableTag)'trak', kCTFontTableOptionNoOptions);
+    if (!trak) return 0.0f;
+    const uint8_t *p = CFDataGetBytePtr(trak);
+    size_t len = (size_t)CFDataGetLength(trak);
+    double pt = (double)CTFontGetSize(font);
+    double out = 0.0;
+    if (len >= 12u) {
+        uint16_t hoff = (uint16_t)(((uint16_t)p[6] << 8u) | (uint16_t)p[7]);
+        if (hoff != 0u && (size_t)hoff + 8u <= len) {
+            const uint8_t *h = p + hoff;
+            uint16_t nTracks = (uint16_t)(((uint16_t)h[0] << 8u) | (uint16_t)h[1]);
+            uint16_t nSizes = (uint16_t)(((uint16_t)h[2] << 8u) | (uint16_t)h[3]);
+            uint32_t sizeOff = ((uint32_t)h[4] << 24u) | ((uint32_t)h[5] << 16u) | ((uint32_t)h[6] << 8u) | (uint32_t)h[7];
+            for (uint16_t t = 0u; t < nTracks; t++) {
+                size_t te_off = (size_t)hoff + 8u + (size_t)t * 8u;
+                if (te_off + 8u > len) break;
+                const uint8_t *te = p + te_off;
+                int32_t track = (int32_t)(((uint32_t)te[0] << 24u) | ((uint32_t)te[1] << 16u) | ((uint32_t)te[2] << 8u) | (uint32_t)te[3]);
+                uint16_t valOff = (uint16_t)(((uint16_t)te[6] << 8u) | (uint16_t)te[7]);
+                if (track == 0 && nSizes > 0u &&
+                    (size_t)sizeOff + (size_t)nSizes * 4u <= len &&
+                    (size_t)valOff + (size_t)nSizes * 2u <= len) {
+                    int ns = nSizes < 64u ? (int)nSizes : 64;
+                    double sizes[64];
+                    int16_t vals[64];
+                    for (int k = 0; k < ns; k++) {
+                        const uint8_t *sp = p + sizeOff + (size_t)k * 4u;
+                        int32_t fix = (int32_t)(((uint32_t)sp[0] << 24u) | ((uint32_t)sp[1] << 16u) | ((uint32_t)sp[2] << 8u) | (uint32_t)sp[3]);
+                        sizes[k] = (double)fix / 65536.0;
+                        const uint8_t *vp = p + valOff + (size_t)k * 2u;
+                        vals[k] = (int16_t)(((uint16_t)vp[0] << 8u) | (uint16_t)vp[1]);
+                    }
+                    double fval = (double)vals[0];
+                    if (pt <= sizes[0]) {
+                        fval = (double)vals[0];
+                    } else if (pt >= sizes[ns - 1]) {
+                        fval = (double)vals[ns - 1];
+                    } else {
+                        for (int k = 0; k < ns - 1; k++) {
+                            if (pt >= sizes[k] && pt <= sizes[k + 1]) {
+                                double span = sizes[k + 1] - sizes[k];
+                                double u = span > 1e-6 ? (pt - sizes[k]) / span : 0.0;
+                                fval = (double)vals[k] + u * ((double)vals[k + 1] - (double)vals[k]);
+                                break;
+                            }
+                        }
+                    }
+                    unsigned upem = CTFontGetUnitsPerEm(font);
+                    if (upem > 0u) out = fval * pt / (double)upem;
+                    break;
+                }
+            }
+        }
+    }
+    CFRelease(trak);
+    return (float)out;
+}
+
+static CFDictionaryRef create_ctfont_attrs(CTFontRef font, bool optical_tracking) {
+    if (!font) return NULL;
+    if (optical_tracking) {
+        float trak = sf_trak_pt(font);
+        if (fabsf(trak) > 1e-5f) {
+            CGFloat t = (CGFloat)trak;
+            CFNumberRef tn = CFNumberCreate(NULL, kCFNumberCGFloatType, &t);
+            if (tn) {
+                const void *keys[2] = { kCTFontAttributeName, kCTTrackingAttributeName };
+                const void *vals[2] = { font, tn };
+                CFDictionaryRef d = CFDictionaryCreate(NULL, keys, vals, 2,
+                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                CFRelease(tn);
+                return d;
+            }
+        }
+    }
+    const void *keys[1] = { kCTFontAttributeName };
+    const void *vals[1] = { font };
+    return CFDictionaryCreate(NULL, keys, vals, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
+
+static bool face_optical_tracking(UiMetal *m, uint8_t face) {
+    if (!m) return false;
+    os_unfair_lock_lock(&m->font_mu);
+    bool on = m->faces[face].optical_tracking;
+    os_unfair_lock_unlock(&m->font_mu);
+    return on;
+}
+
 // `base` at weight w, or `base` itself when CoreText has no such weight of it.
 static CTFontRef with_weight(CTFontRef base, CGFloat pt, uint8_t w) {
     if (!base || w == 0) return base;
@@ -1170,6 +1288,7 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
     while (start < end && is_feature_ws(spec[start])) start++;
     while (end > start && is_feature_ws(spec[end - 1u])) end--;
     CFMutableArrayRef arr = NULL;
+    bool opt_trak = false;
     if (start < end) {
         arr = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
         if (!arr) return false;
@@ -1217,24 +1336,30 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
                 }
                 val = (int)parsed;
             }
-            CFStringRef tag = CFStringCreateWithBytes(NULL, tag_ptr, 4, kCFStringEncodingASCII, false);
-            CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &val);
-            const void *fkeys[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
-            const void *fvals[2] = { tag, num };
-            CFDictionaryRef entry = (tag && num) ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
-            if (entry) CFArrayAppendValue(arr, entry);
-            if (entry) CFRelease(entry);
-            if (num) CFRelease(num);
-            if (tag) CFRelease(tag);
-            if (!entry) { CFRelease(arr); return false; }
+            if (memcmp(tag_ptr, "trak", 4u) == 0) {
+                opt_trak = (val != 0);
+            } else {
+                CFStringRef tag = CFStringCreateWithBytes(NULL, tag_ptr, 4, kCFStringEncodingASCII, false);
+                CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &val);
+                const void *fkeys[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
+                const void *fvals[2] = { tag, num };
+                CFDictionaryRef entry = (tag && num) ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+                if (entry) CFArrayAppendValue(arr, entry);
+                if (entry) CFRelease(entry);
+                if (num) CFRelease(num);
+                if (tag) CFRelease(tag);
+                if (!entry) { CFRelease(arr); return false; }
+            }
             if (comma == end) break;
             pos = comma + 1u;
         }
+        if (CFArrayGetCount(arr) == 0) { CFRelease(arr); arr = NULL; }
     }
     CFArrayRef old_features = NULL;
     os_unfair_lock_lock(&m->font_mu);
     old_features = m->faces[face].features;
     m->faces[face].features = arr;
+    m->faces[face].optical_tracking = opt_trak;
     evict_cached_fonts_locked(m, (uint8_t)face);
     os_unfair_lock_unlock(&m->font_mu);
     if (old_features) CFRelease(old_features);
@@ -1488,8 +1613,10 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
     if (!font) return 0;
     NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!string) { CFRelease(font); return 0; }
-    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:string
-        attributes:@{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font }];
+    CFDictionaryRef cf_attrs = create_ctfont_attrs(font, face_optical_tracking(m, (uint8_t)face));
+    NSAttributedString *attr = cf_attrs ? [[NSAttributedString alloc] initWithString:string
+        attributes:(__bridge NSDictionary *)cf_attrs] : nil;
+    if (cf_attrs) CFRelease(cf_attrs);
     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
     if (!line) { CFRelease(font); return 0; }
 
@@ -1795,9 +1922,7 @@ float ui_metal_measure_text(
         CFRelease(font);
         return 0.0f;
     }
-    const void *keys[1] = { kCTFontAttributeName };
-    const void *vals[1] = { font };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef attrs = create_ctfont_attrs(font, !custom_family && face_optical_tracking(m, face));
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     double tw = line ? CTLineGetTypographicBounds(line, NULL, NULL, NULL) : 0.0;
@@ -2375,9 +2500,7 @@ bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center,
     if (!font) return false;
     CFStringRef str = CFStringCreateWithCString(NULL, "0:", kCFStringEncodingUTF8);
     if (!str) { CFRelease(font); return false; }
-    const void *keys[1] = { kCTFontAttributeName };
-    const void *vals[1] = { font };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef attrs = create_ctfont_attrs(font, false);
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     if (attrs) CFRelease(attrs);
     CFRelease(str);
@@ -2440,6 +2563,7 @@ static void clear_font_ids(UiMetal *m) {
     }
     for (uint32_t i = 0; i < m->font_id_count; i++) {
         if (m->font_ids[i].attrs) CFRelease(m->font_ids[i].attrs);
+        if (m->font_ids[i].attrs_trak) CFRelease(m->font_ids[i].attrs_trak);
         if (m->font_ids[i].font) CFRelease(m->font_ids[i].font);
         m->font_ids[i] = (FontIdEntry){ 0 };
     }
@@ -2485,10 +2609,11 @@ static uint32_t font_id_for_ctfont(UiMetal *m, CTFontRef font) {
             m->last_font_id = 0u;
         }
         if (m->font_ids[slot].attrs) CFRelease(m->font_ids[slot].attrs);
+        if (m->font_ids[slot].attrs_trak) CFRelease(m->font_ids[slot].attrs_trak);
         if (m->font_ids[slot].font) CFRelease(m->font_ids[slot].font);
     }
     CFRetain(font);
-    m->font_ids[slot] = (FontIdEntry){ .font = font, .attrs = NULL, .id = new_id, .last_use = ++m->font_id_clock };
+    m->font_ids[slot] = (FontIdEntry){ .font = font, .attrs = NULL, .attrs_trak = NULL, .id = new_id, .last_use = ++m->font_id_clock };
     m->last_font = font;
     m->last_font_id = new_id;
     return new_id;
@@ -2511,21 +2636,28 @@ static CTFontRef font_for_id(UiMetal *m, uint32_t font_id) {
 
 // Returns a borrowed { kCTFontAttributeName: font } dictionary owned by FontIdEntry (render-thread
 // only; valid until the next font_id_for_ctfont eviction or clear_font_ids). Caller does not release.
-static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
+static CFDictionaryRef font_attrs_for_ctfont_mode(UiMetal *m, CTFontRef font, bool optical_tracking) {
     uint32_t fid = font_id_for_ctfont(m, font);
     if (fid == 0u) return NULL;
     for (uint32_t i = 0; i < m->font_id_count; i++) {
         if (m->font_ids[i].id == fid) {
+            if (optical_tracking) {
+                if (!m->font_ids[i].attrs_trak) {
+                    m->font_ids[i].attrs_trak = create_ctfont_attrs(m->font_ids[i].font, true);
+                }
+                return m->font_ids[i].attrs_trak;
+            }
             if (!m->font_ids[i].attrs) {
-                const void *keys[1] = { kCTFontAttributeName };
-                const void *vals[1] = { m->font_ids[i].font };
-                m->font_ids[i].attrs = CFDictionaryCreate(NULL, keys, vals, 1,
-                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                m->font_ids[i].attrs = create_ctfont_attrs(m->font_ids[i].font, false);
             }
             return m->font_ids[i].attrs;
         }
     }
     return NULL;
+}
+
+static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
+    return font_attrs_for_ctfont_mode(m, font, false);
 }
 
 // No atlas allocation in windows without text. The private texture is cleared
@@ -3403,7 +3535,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
         ? CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false)
         : CFStringCreateWithBytesNoCopy(NULL, text, len, kCFStringEncodingUTF8, false, kCFAllocatorNull);
     if (!str) return NULL;
-    CFDictionaryRef attrs = font_attrs_for_ctfont(m, font);
+    CFDictionaryRef attrs = font_attrs_for_ctfont_mode(m, font, face_optical_tracking(m, run->face));
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     if (line && __builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
@@ -4774,6 +4906,239 @@ static bool ensure_offscreen_texture(UiMetal *m) {
     return m->offscreen_tex != nil;
 }
 
+static float lin_to_srgb_f(float c) {
+    if (c <= 0.0f) return 0.0f;
+    if (c >= 1.0f) return 1.0f;
+    return c <= 0.0031308f ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+}
+
+static float lg_smoothstep(float a, float b, float x) {
+    float t = (x - a) / (b - a);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float lg_lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+// Matches `lib/gfx/src/glass.rs` (`Glass::face`) and `shaders/glass.wgsl` equation-for-equation.
+static LiquidGlassUniforms build_liquid_glass_uniforms(
+    const QuadInst *q, float vw, float vh, float scale,
+    float frost_in, bool dark, float tint_r, float tint_g, float tint_b, float tint_a, bool has_tint
+) {
+    static const float DARK_ALPHA[3]  = { 0.2875f, 0.3985f, 0.737f };
+    static const float DARK_TINT[3]   = { 0.34f,   0.311f,  0.186f };
+    static const float LIGHT_ALPHA[3] = { 0.325f,  0.5f,    0.733f };
+    static const float LIGHT_TINT[3]  = { 0.86f,   1.04f,   0.945f };
+    static const float DETAIL[3]      = { 0.78f,   0.275f,  0.0f   };
+    float short_side = fminf(q->rect[2], q->rect[3]);
+    float thick = lg_smoothstep(64.0f, 160.0f, short_side);
+    float frost = isfinite(frost_in) ? fminf(fmaxf(frost_in, 0.0f), 1.0f) : 0.5f;
+    float depth = frost * (1.0f + thick);
+    float t = fminf(depth, 1.0f);
+    float lab = 1.0f - fabsf(t - 0.5f) * 2.0f;
+    float alpha = dark
+        ? (t <= 0.5f ? lg_lerp(DARK_ALPHA[0], DARK_ALPHA[1], t * 2.0f) : lg_lerp(DARK_ALPHA[1], DARK_ALPHA[2], t * 2.0f - 1.0f))
+        : (t <= 0.5f ? lg_lerp(LIGHT_ALPHA[0], LIGHT_ALPHA[1], t * 2.0f) : lg_lerp(LIGHT_ALPHA[1], LIGHT_ALPHA[2], t * 2.0f - 1.0f));
+    float neutral = dark
+        ? (t <= 0.5f ? lg_lerp(DARK_TINT[0], DARK_TINT[1], t * 2.0f) : lg_lerp(DARK_TINT[1], DARK_TINT[2], t * 2.0f - 1.0f))
+        : (t <= 0.5f ? lg_lerp(LIGHT_TINT[0], LIGHT_TINT[1], t * 2.0f) : lg_lerp(LIGHT_TINT[1], LIGHT_TINT[2], t * 2.0f - 1.0f));
+    float detail_k = (t <= 0.5f ? lg_lerp(DETAIL[0], DETAIL[1], t * 2.0f) : lg_lerp(DETAIL[1], DETAIL[2], t * 2.0f - 1.0f));
+    float sided = dark ? -0.22f : 0.22f;
+    float bow = dark ? 0.396f : 0.0f;
+    float g0 = dark ? 2.161f : 1.94f;
+    float g1 = dark ? -0.665f : 0.0f;
+    float tr = has_tint ? tint_r : neutral;
+    float tg = has_tint ? tint_g : neutral;
+    float tb = has_tint ? tint_b : neutral;
+    if (has_tint) alpha *= fminf(fmaxf(tint_a, 0.0f), 1.0f);
+    alpha = 1.0f - (1.0f - alpha) * powf(0.125f, depth - t);
+    float c = sided * lab;
+    float g0_eff = lg_lerp(1.0f, g0, lab);
+    float cap = dark ? lg_lerp(0.6f, 0.35f, thick) : 1.0f;
+    float bead = dark ? 0.35f : 1.0f;
+    float r0 = (float)q->radii[0], r1 = (float)q->radii[1], r2 = (float)q->radii[2], r3 = (float)q->radii[3];
+    float max_r = fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+    float band = 0.6f * fmaxf(max_r, 0.0f);
+    LiquidGlassUniforms u = {
+        .rect = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] },
+        .viewport_pt = { vw, vh },
+        .target_px = { vw * scale, vh * scale },
+        .tone = { detail_k, c, alpha, bow * lab },
+        .tint = { tr, tg, tb, g0_eff },
+        .light = { g1 * lab, band, bead, 1.0f },
+        .params = { scale, cap, (float)(q->flags & 1u), max_r },
+        .radii = { r0, r1, r2, r3 },
+    };
+    return u;
+}
+
+static const char kLiquidGlassMSL[] =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct LGUniforms {\n"
+"    float4 rect;\n"
+"    float2 viewport_pt;\n"
+"    float2 target_px;\n"
+"    float4 tone;\n"
+"    float4 tint;\n"
+"    float4 light;\n"
+"    float4 params;\n"
+"    float4 radii;\n"
+"};\n"
+"struct LGClipRect { float4 rect; float4 radii; };\n"
+"struct LGQuadInst { float4 rect; float4 clip; uint kind; uint flags; half4 radii; half4 border; half4 fill; half4 second_ink; half4 shadow; };\n"
+"struct LGVOut { float4 pos [[position]]; float2 pt; };\n"
+"static inline float3 lg_lin_to_srgb(float3 c) {\n"
+"    float3 lo = 12.92f * c;\n"
+"    float3 hi = 1.055f * pow(max(c, float3(0.0f)), float3(1.0f / 2.4f)) - 0.055f;\n"
+"    return select(hi, lo, c <= float3(0.0031308f));\n"
+"}\n"
+"static inline float3 lg_srgb_to_lin(float3 c) {\n"
+"    float3 lo = c / 12.92f;\n"
+"    float3 hi = pow(max((c + 0.055f) / 1.055f, float3(0.0f)), float3(2.4f));\n"
+"    return select(hi, lo, c <= float3(0.04045f));\n"
+"}\n"
+"static inline float lg_corner_r(float2 p, float4 rad) {\n"
+"    return (p.y < 0.0f) ? ((p.x < 0.0f) ? rad.x : rad.y) : ((p.x >= 0.0f) ? rad.z : rad.w);\n"
+"}\n"
+"static inline float lg_sdf_rrect(float2 p, float2 b, float r) {\n"
+"    float rc = min(r, min(b.x, b.y));\n"
+"    float2 q = abs(p) - b + float2(rc);\n"
+"    return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f))) - rc;\n"
+"}\n"
+"static inline float2 lg_sdf_normal(float2 p, float2 b, float r) {\n"
+"    float eps = 0.25f;\n"
+"    float gx = lg_sdf_rrect(p + float2(eps, 0.0f), b, r) - lg_sdf_rrect(p - float2(eps, 0.0f), b, r);\n"
+"    float gy = lg_sdf_rrect(p + float2(0.0f, eps), b, r) - lg_sdf_rrect(p - float2(0.0f, eps), b, r);\n"
+"    float2 g = float2(gx, gy);\n"
+"    float len = length(g);\n"
+"    return (len > 1e-5f) ? (g / len) : float2(0.0f);\n"
+"}\n"
+"static inline float lg_glass_depth(float u) {\n"
+"    if (u < 0.38f) { float rim = max(1.0f - u / 0.14f, 0.0f); return 0.55f + 0.1f * rim * rim; }\n"
+"    return u + (0.55f - u) * (1.0f - smoothstep(0.38f, 0.76f, u));\n"
+"}\n"
+"static inline float lg_glass_bead(float d) {\n"
+"    float x = (d - 0.9f) / 0.85f;\n"
+"    return 0.14f * exp(-x * x) + 0.03f * exp(-max(d - 2.0f, 0.0f) / 1.2f);\n"
+"}\n"
+"vertex LGVOut lg_vs(uint vid [[vertex_id]], constant LGUniforms &u [[buffer(0)]]) {\n"
+"    float2 lo = u.rect.xy - 1.0f;\n"
+"    float2 hi = u.rect.xy + u.rect.zw + 1.0f;\n"
+"    float2 c[6] = { float2(lo.x,lo.y), float2(hi.x,lo.y), float2(lo.x,hi.y), float2(hi.x,lo.y), float2(hi.x,hi.y), float2(lo.x,hi.y) };\n"
+"    float2 pt = c[vid];\n"
+"    float2 ndc = float2((pt.x / max(u.viewport_pt.x, 1.0f)) * 2.0f - 1.0f, 1.0f - (pt.y / max(u.viewport_pt.y, 1.0f)) * 2.0f);\n"
+"    LGVOut o; o.pos = float4(ndc, 0.0f, 1.0f); o.pt = pt; return o;\n"
+"}\n"
+"fragment float4 lg_fs(\n"
+"    LGVOut in [[stage_in]],\n"
+"    constant LGUniforms &u [[buffer(0)]],\n"
+"    device const LGQuadInst *quads [[buffer(1)]],\n"
+"    device const LGClipRect *clips [[buffer(2)]],\n"
+"    constant uint &quad_ix [[buffer(3)]],\n"
+"    constant float2 &target_px [[buffer(4)]],\n"
+"    texture2d<float> sharp_tex [[texture(0)]],\n"
+"    texture2d<float> blur_tex [[texture(1)]]\n"
+") {\n"
+"    device const LGQuadInst &q = quads[quad_ix];\n"
+"    float2 pt = in.pos.xy * (u.viewport_pt / max(target_px, float2(1.0f)));\n"
+"    float aa = 0.5f / max(u.params.x, 1.0f);\n"
+"    float clip_cov = 1.0f;\n"
+"    if ((q.flags & 32u) != 0u) {\n"
+"        uint cslot = q.flags >> 16u;\n"
+"        if (cslot >= 16384u) discard_fragment();\n"
+"        LGClipRect cr = clips[cslot];\n"
+"        float2 ch = cr.rect.zw * 0.5f;\n"
+"        float2 cp = pt - (cr.rect.xy + ch);\n"
+"        float cd = lg_sdf_rrect(cp, ch, lg_corner_r(cp, cr.radii));\n"
+"        clip_cov = clamp(0.5f - cd / (2.0f * aa), 0.0f, 1.0f);\n"
+"        if (clip_cov <= 0.0005f) discard_fragment();\n"
+"    } else if (q.clip.x != 0.0f || q.clip.y != 0.0f || q.clip.z != 0.0f || q.clip.w != 0.0f) {\n"
+"        if (pt.x < q.clip.x || pt.x >= q.clip.x + q.clip.z || pt.y < q.clip.y || pt.y >= q.clip.y + q.clip.w) discard_fragment();\n"
+"    }\n"
+"    float2 half_sz = u.rect.zw * 0.5f;\n"
+"    float2 p = pt - (u.rect.xy + half_sz);\n"
+"    float rad = lg_corner_r(p, u.radii);\n"
+"    float d = lg_sdf_rrect(p, half_sz, rad);\n"
+"    float cov = (u.params.w <= 0.01f)\n"
+"        ? ((pt.x >= u.rect.x && pt.x < u.rect.x + u.rect.z && pt.y >= u.rect.y && pt.y < u.rect.y + u.rect.w) ? 1.0f : 0.0f)\n"
+"        : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);\n"
+"    float k_cov = cov * clip_cov;\n"
+"    if (k_cov <= 0.0005f) discard_fragment();\n"
+"    float depth = max(-d, 0.0f);\n"
+"    float2 normal = float2(0.0f);\n"
+"    float2 sample_pt = pt;\n"
+"    float band = u.light.y;\n"
+"    if (depth < max(band, 16.0f)) {\n"
+"        normal = lg_sdf_normal(p, half_sz, rad);\n"
+"        if (depth < band && band > 1e-4f) {\n"
+"            float uu = depth / band;\n"
+"            float shift = (lg_glass_depth(uu) - uu) * band * u.light.w;\n"
+"            sample_pt = pt - normal * shift;\n"
+"        }\n"
+"    }\n"
+"    float2 uv = clamp(sample_pt / max(u.viewport_pt, float2(1.0f)), float2(0.001f), float2(0.999f));\n"
+"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+"    float4 sh_lin = sharp_tex.sample(s, uv);\n"
+"    float4 wd_lin = blur_tex.sample(s, uv);\n"
+"    float3 sh_srgb = lg_lin_to_srgb(sh_lin.a > 1e-5f ? (sh_lin.rgb / sh_lin.a) : float3(0.0f));\n"
+"    float3 wd_srgb = lg_lin_to_srgb(wd_lin.a > 1e-5f ? (wd_lin.rgb / wd_lin.a) : float3(0.0f));\n"
+"    float k = u.tone.x;\n"
+"    float alpha = u.tone.z;\n"
+"    float3 detail = sh_srgb - wd_srgb;\n"
+"    float3 backdrop = wd_srgb + k * detail + u.tone.y * abs(detail);\n"
+"    float a = mix(wd_lin.a, sh_lin.a, k);\n"
+"    float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);\n"
+"    float y = dot(backdrop, LUMA);\n"
+"    float3 chroma = float3(y) + (u.tint.w + u.light.x * y) * (backdrop - float3(y));\n"
+"    float3 face = (chroma * (1.0f - alpha) + u.tone.w * y * (1.0f - y)) * a;\n"
+"    float4 out_s = float4(face + u.tint.xyz * alpha, a * (1.0f - alpha) + alpha);\n"
+"    float luma = dot(out_s.rgb, LUMA);\n"
+"    float cap = u.params.y * out_s.a;\n"
+"    if (luma > cap && luma > 1e-5f) { out_s.rgb *= (cap / luma); }\n"
+"    if (depth < 16.0f) {\n"
+"        float up = normal.y * normal.y;\n"
+"        float facing = up * up * (normal.y < 0.0f ? 1.0f : 0.55f);\n"
+"        float bead = u.light.z * lg_glass_bead(depth) * facing;\n"
+"        out_s = min(out_s + float4(bead), float4(1.0f));\n"
+"    }\n"
+"    out_s.rgb = clamp(out_s.rgb, float3(0.0f), float3(out_s.a));\n"
+"    float3 straight = out_s.a > 1e-5f ? (out_s.rgb / out_s.a) : float3(0.0f);\n"
+"    float3 out_lin = lg_srgb_to_lin(straight) * out_s.a;\n"
+"    return float4(out_lin * k_cov, out_s.a * k_cov);\n"
+"}\n";
+
+static bool ensure_liquid_glass_pipeline(UiMetal *m, id<MTLTexture> target_tex) {
+    if (!m->liquid_glass_pso) {
+        NSString *src = [NSString stringWithUTF8String:kLiquidGlassMSL];
+        NSError *err = nil;
+        id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
+        if (!lib) return false;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"lg_vs"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"lg_fs"];
+        if (!pd.vertexFunction || !pd.fragmentFunction) return false;
+        MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
+        c.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        c.blendingEnabled = YES;
+        c.sourceRGBBlendFactor = MTLBlendFactorOne;
+        c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        m->liquid_glass_pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!m->liquid_glass_pso) return false;
+    }
+    if (!m->sharp_copy_tex || m->sharp_copy_tex.width != target_tex.width || m->sharp_copy_tex.height != target_tex.height) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+            width:target_tex.width height:target_tex.height mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        m->sharp_copy_tex = [m->device newTextureWithDescriptor:td];
+    }
+    return m->sharp_copy_tex != nil;
+}
+
 // The blur ping-pong targets at half-point resolution (a quarter of a Retina display's pixels).
 static bool ensure_blur_textures(UiMetal *m) {
     uint32_t w = m->width_pt > 1 ? (m->width_pt / 2u) : 1u;
@@ -5502,6 +5867,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     m->offscreen_tex = nil;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
+    m->sharp_copy_tex = nil;
     m->blur_w = 0u;
     m->blur_h = 0u;
     m->blur_idle_frames = 0u;
@@ -5774,6 +6140,23 @@ static bool encode_frame_passes(
         // then reopen the target and lay the blur inside each frosted quad before the overlay draws.
         [enc endEncoding];
         enc = nil;
+        bool has_liquid = false;
+        for (uint32_t i = 0; i < f->frost_n; i++) {
+            if (f->frost_liquid[i]) { has_liquid = true; break; }
+        }
+        bool liquid_ready = false;
+        if (has_liquid && ensure_liquid_glass_pipeline(m, target_tex)) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (blit) {
+                [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(target_tex.width, target_tex.height, 1)
+                    toTexture:m->sharp_copy_tex destinationSlice:0 destinationLevel:0
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+                liquid_ready = true;
+            }
+        }
         float sx = 1.0f / (float)m->blur_w;
         float sy = 1.0f / (float)m->blur_h;
         bool blurred = encode_blur_pass(psos.state[PIPE_BLUR], cb, target_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
@@ -5790,16 +6173,26 @@ static bool encode_frame_passes(
         if (!enc) return false;
         bind_target_px(enc, target_tex);
         if (blurred && m->slots[ri].quads.buffer && m->slots[ri].clips.buffer) {
-            [enc setRenderPipelineState:psos.state[PIPE_FROST]];
-            [enc setFragmentTexture:m->blur_tex_b atIndex:0];
             [enc setFragmentBuffer:m->slots[ri].quads.buffer offset:0 atIndex:1];
             [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
             for (uint32_t i = 0; i < f->frost_n; i++) {
                 uint32_t quad_ix = f->frost_quad[i];
-                [enc setVertexBytes:&f->frost[i] length:sizeof(f->frost[i]) atIndex:0];
-                [enc setFragmentBytes:&f->frost[i] length:sizeof(f->frost[i]) atIndex:0];
-                [enc setFragmentBytes:&quad_ix length:sizeof(quad_ix) atIndex:3];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                if (f->frost_liquid[i] && liquid_ready) {
+                    [enc setRenderPipelineState:m->liquid_glass_pso];
+                    [enc setFragmentTexture:m->sharp_copy_tex atIndex:0];
+                    [enc setFragmentTexture:m->blur_tex_b atIndex:1];
+                    [enc setVertexBytes:&f->liquid_u[i] length:sizeof(f->liquid_u[i]) atIndex:0];
+                    [enc setFragmentBytes:&f->liquid_u[i] length:sizeof(f->liquid_u[i]) atIndex:0];
+                    [enc setFragmentBytes:&quad_ix length:sizeof(quad_ix) atIndex:3];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                } else {
+                    [enc setRenderPipelineState:psos.state[PIPE_FROST]];
+                    [enc setFragmentTexture:m->blur_tex_b atIndex:0];
+                    [enc setVertexBytes:&f->frost[i] length:sizeof(f->frost[i]) atIndex:0];
+                    [enc setFragmentBytes:&f->frost[i] length:sizeof(f->frost[i]) atIndex:0];
+                    [enc setFragmentBytes:&quad_ix length:sizeof(quad_ix) atIndex:3];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                }
             }
         }
     }
@@ -6288,12 +6681,30 @@ uint64_t ui_metal_render_frame(
         // Overlay quads flagged QUAD_FROST frost what the base layer drew under them (border.w the opacity).
         FrostUniforms frost[MAX_FROSTED];
         uint32_t frost_quad[MAX_FROSTED];
+        uint8_t frost_liquid[MAX_FROSTED];
+        LiquidGlassUniforms liquid_u[MAX_FROSTED];
         uint32_t frost_n = 0;
         for (uint32_t i = ov_q_start; i < ov_q_start + ov_q_count && frost_n < MAX_FROSTED; i++) {
-            const QuadInst *q = &qdst[i];
+            QuadInst *q = &qdst[i];
             float fa = (float)q->border[3];
-            if ((q->flags & QUAD_FROST) == 0u || q->kind == 1u || (q->kind == 0u && (float)q->fill[3] >= 0.996f) || !(fa > 0.004f) || !(q->rect[2] >= 1.0f) || !(q->rect[3] >= 1.0f)) continue;
+            bool is_liq = (q->flags & QUAD_LIQUID_GLASS) != 0u;
+            if ((q->flags & QUAD_FROST) == 0u || q->kind == 1u || (!is_liq && q->kind == 0u && (float)q->fill[3] >= 0.996f) || !(fa > 0.004f) || !(q->rect[2] >= 1.0f) || !(q->rect[3] >= 1.0f)) continue;
             frost_quad[frost_n] = i;
+            frost_liquid[frost_n] = is_liq ? 1u : 0u;
+            if (is_liq) {
+                float ta = (float)q->fill[3];
+                bool has_tint = ta > 0.001f;
+                float tr = has_tint ? lin_to_srgb_f((float)q->fill[0] / ta) : 0.0f;
+                float tg = has_tint ? lin_to_srgb_f((float)q->fill[1] / ta) : 0.0f;
+                float tb = has_tint ? lin_to_srgb_f((float)q->fill[2] / ta) : 0.0f;
+                bool dark = (q->flags & QUAD_LIQUID_DARK) != 0u;
+                liquid_u[frost_n] = build_liquid_glass_uniforms(
+                    q, (float)m->width_pt, (float)m->height_pt, m->scale,
+                    fa, dark, tr, tg, tb, ta, has_tint
+                );
+                // Clear quad fill so the overlay quad_fs pass draws only border & shadow over the liquid glass.
+                q->fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f };
+            }
             frost[frost_n++] = (FrostUniforms){
                 .rect = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] },
                 .viewport_pt = { (float)m->width_pt, (float)m->height_pt },
@@ -6711,6 +7122,8 @@ uint64_t ui_metal_render_frame(
         if (frost_n > 0) {
             memcpy(lf.frost, frost, (size_t)frost_n * sizeof(FrostUniforms));
             memcpy(lf.frost_quad, frost_quad, (size_t)frost_n * sizeof(uint32_t));
+            memcpy(lf.frost_liquid, frost_liquid, (size_t)frost_n * sizeof(uint8_t));
+            memcpy(lf.liquid_u, liquid_u, (size_t)frost_n * sizeof(LiquidGlassUniforms));
         }
         m->encode_ri = ri;
         m->encode_pending = true;
@@ -6759,6 +7172,7 @@ uint64_t ui_metal_render_frame(
             } else {
                 m->blur_tex_a = nil;
                 m->blur_tex_b = nil;
+                m->sharp_copy_tex = nil;
                 m->blur_w = 0u;
                 m->blur_h = 0u;
             }
@@ -7171,6 +7585,8 @@ void ui_metal_destroy(UiMetal *m) {
     m->materials.cached_valid = false;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
+    m->sharp_copy_tex = nil;
+    m->liquid_glass_pso = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
     m->overlay_layer = nil;
     m->overlay_dirty = false;

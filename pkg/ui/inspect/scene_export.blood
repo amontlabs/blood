@@ -1,20 +1,29 @@
 /// Read-only full-tree `tern.scene/1` JSON exporter over committed `ui.Scene` slabs.
 ///
 /// Mirrors the kept-node normalization rule, single-icon ownership, multiplicative paintedOpacity,
-/// ancestor clip intersection, real hit-testing (`Scene.pick`), and GPU draw-band ordering used
-/// for formal 1:1 visual and structural parity verification.
+/// ancestor clip intersection (`ui.engine.clip_to`), real hit-testing (`Scene.pick`), real CoreText
+/// text metrics (`Window.font_metrics` + `measure_host_text`), `chrome.lights`, `hasBackdropFilter`,
+/// and strict fail-closed `NaN`/`Inf` refusal (`ERR_NON_FINITE_GEOMETRY`).
 namespace ui
 
-priv fn se_r2(v: f32) -> f32 {
-    if !std.f32.is_finite(v) { return 0.0 }
-    let scaled = (v * 100.0 + (if v >= 0.0 { 0.5 } else { -0.5 })).to_i64()
-    scaled.to_f64().to_f32() / 100.0
+priv fn se_check_finite(v: f32, field: str) -> Result<(), str> {
+    if !std.f32.is_finite(v) {
+        return .Err("ERR_NON_FINITE_GEOMETRY: non-finite float in ${field}")
+    }
+    .Ok(())
+}
+
+priv fn se_check_finite_rect(r: ui.Rect, field: str) -> Result<(), str> {
+    se_check_finite(r.x, "${field}.x")?
+    se_check_finite(r.y, "${field}.y")?
+    se_check_finite(r.w, "${field}.w")?
+    se_check_finite(r.h, "${field}.h")?
+    .Ok(())
 }
 
 priv fn se_push_f2(mut b: std.bytes.Bytes, v: f32) {
-    let clean = if std.f32.is_finite(v) { v } else { 0.0 }
-    let neg = clean < 0.0
-    let mag = if neg { -clean } else { clean }
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
     let hundredths = (mag * 100.0 + 0.5).to_u64()
     if neg && hundredths > 0u64 { b.push_byte('-') }
     let whole = hundredths / 100u64
@@ -32,7 +41,7 @@ priv fn se_push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
 }
 
 priv fn se_u8_chan(v: f32) -> u8 {
-    let c = if !std.f32.is_finite(v) || v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+    let c = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
     (c * 255.0 + 0.5).to_u8()
 }
 
@@ -104,6 +113,9 @@ priv fn se_slice_bytes(bytes: [u8], at: u32, len: u32) -> str {
 }
 
 priv fn se_intersect(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    if a.w <= 0.0 || a.h <= 0.0 || b.w <= 0.0 || b.h <= 0.0 {
+        return ui.Rect.zero()
+    }
     let x0 = if a.x > b.x { a.x } else { b.x }
     let y0 = if a.y > b.y { a.y } else { b.y }
     let ax1 = a.x + a.w
@@ -137,7 +149,7 @@ priv fn se_role_name(r: ui.engine.Role) -> str {
     match r {
         .Group => "group"
         .Grid => "grid"
-        .ScrollView => "scrollview"
+        .ScrollView => "region"
         .List => "list"
         .ListItem => "listitem"
         .Heading => "heading"
@@ -146,7 +158,7 @@ priv fn se_role_name(r: ui.engine.Role) -> str {
         .TextField => "textbox"
         .Switch => "switch"
         .Dialog => "dialog"
-        .Embed => "embed"
+        .Embed => "region"
         .Slider => "slider"
         .Splitter => "splitter"
         .Link => "link"
@@ -155,6 +167,19 @@ priv fn se_role_name(r: ui.engine.Role) -> str {
         .Radio => "radio"
         .RadioGroup => "radiogroup"
         _ => "region"
+    }
+}
+
+priv fn se_landmark_role(lm: ui.Landmark) -> str {
+    match lm {
+        .Navigation => "navigation"
+        .Main => "main"
+        .Search => "search"
+        .Complementary => "complementary"
+        .ContentInfo => "contentinfo"
+        .Banner => "banner"
+        .Region => "region"
+        .None => ""
     }
 }
 
@@ -176,8 +201,24 @@ priv fn se_mark_info(d: ui.engine.Decl, ix: u32) -> SeMarkInfo {
             if m.a11y_id_len > 0u16 {
                 id_str = se_slice_bytes(bytes, m.a11y_id_at, m.a11y_id_len.to_u32())
             }
-            if m.value_len > 0u32 && label.is_empty() {
+            if m.a11y_label_len > 0u32 {
+                label = se_slice_bytes(bytes, m.a11y_label_at, m.a11y_label_len)
+            } else if m.value_len > 0u32 && label.is_empty() {
                 label = se_slice_bytes(bytes, m.value_at, m.value_len)
+            }
+            if m.a11y_role is .Some(r) {
+                role = se_role_name(r)
+            } else {
+                let lmr = se_landmark_role(m.landmark_kind)
+                if !lmr.is_empty() && role.is_empty() {
+                    role = lmr
+                }
+            }
+            if m.is_dialog && role.is_empty() {
+                role = "dialog"
+            }
+            if m.is_switch && role.is_empty() {
+                role = "switch"
             }
             if m.is_icon {
                 is_icon = true
@@ -211,6 +252,45 @@ priv fn se_icon_symbol_name(d: ui.engine.Decl, ix: u32) -> str {
     ""
 }
 
+priv fn se_canvas_stroke_ink(d: ui.engine.Decl, s: ui.engine.Shown, node: u32) -> Option<ui.Color> {
+    // Check live projected strokes first, then static declared strokes.
+    let li: u64 = 0u64
+    while li < s.lives.len() {
+        let rec = s.lives[li]
+        if rec.node == node && rec.from < rec.to && rec.from.to_u64() < s.live.len() {
+            let arr = s.live[rec.from.to_u64()].ink.to_array()
+            let a = arr[3u64].to_f32()
+            if a > 0.001 {
+                return .Some(ui.Color {
+                    r: arr[0u64].to_f32() / a,
+                    g: arr[1u64].to_f32() / a,
+                    b: arr[2u64].to_f32() / a,
+                    a,
+                })
+            }
+        }
+        li += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < d.canvases.len() {
+        let rec = d.canvases[ci]
+        if rec.node == node && rec.from < rec.to && rec.from.to_u64() < d.strokes.len() {
+            let arr = d.strokes[rec.from.to_u64()].ink.to_array()
+            let a = arr[3u64].to_f32()
+            if a > 0.001 {
+                return .Some(ui.Color {
+                    r: arr[0u64].to_f32() / a,
+                    g: arr[1u64].to_f32() / a,
+                    b: arr[2u64].to_f32() / a,
+                    a,
+                })
+            }
+        }
+        ci += 1u64
+    }
+    .None
+}
+
 priv fn se_has_canvas(d: ui.engine.Decl, ix: u32) -> bool {
     let i: u64 = 0u64
     while i < d.canvases.len() {
@@ -233,11 +313,12 @@ priv fn se_font_weight(face: u8) -> u64 {
     if face == ui.FACE_BOLD { 700u64 }
     else if face == ui.FACE_SEMIBOLD { 600u64 }
     else if face == ui.FACE_MEDIUM { 500u64 }
+    else if face == ui.FACE_LIGHT { 300u64 }
     else { 400u64 }
 }
 
 priv fn se_font_family(face: u8) -> str {
-    if face == ui.FACE_MONO { "JetBrains Mono" } else { "SF Pro" }
+    if face == ui.FACE_MONO { "monospace" } else { "system-ui" }
 }
 
 priv fn se_font_size(f: ui.Font) -> f32 {
@@ -257,17 +338,74 @@ priv fn se_is_ancestor_of(d: ui.engine.Decl, anc: u64, node: u64) -> bool {
     false
 }
 
-/// Exports the full normalized `tern.scene/1` JSON tree from `w`'s last stepped frame.
-pub fn export_scene_json<Msg>(
+priv fn se_line_breaks_of(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            out.push(i + 1u64)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv service SeTextMetrics {
+    fn measure(text: [u8], size_pt: f32, face: u8) -> f32
+    fn metrics(size_pt: f32, face: u8) -> Option<ui.FontMetrics>
+}
+
+priv layer SeTextMetrics.Offline: SeTextMetrics {
+    fn measure(_text: [u8], _size_pt: f32, _face: u8) -> f32 { 0.0 }
+    fn metrics(_size_pt: f32, _face: u8) -> Option<ui.FontMetrics> { .None }
+}
+
+priv layer SeTextMetrics.Live(handle: u64): SeTextMetrics needs { ui.WindowHost } {
+    fn measure(text: [u8], size_pt: f32, face: u8) -> f32 {
+        let empty: [u8] = text[0u64..0u64]
+        ui.WindowHost.measure_text(handle, text, size_pt, face.to_u64(), empty)
+    }
+    fn metrics(size_pt: f32, face: u8) -> Option<ui.FontMetrics> {
+        let slots: [f32; 4] = [0.0; 4]
+        let got = ui.WindowHost.font_metrics(handle, size_pt, face.to_u64(), mut slots)
+        if got == ui.FONT_METRICS_LEN {
+            let m = ui.FontMetrics {
+                ascent: slots[0u64],
+                descent: slots[1u64],
+                leading: slots[2u64],
+                cap_height: slots[3u64],
+            }
+            if m.valid() { .Some(m) } else { .None }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn se_export_impl<Msg>(
     w: ui.Scene<Msg>,
+    live_host: bool,
     scale: f32,
     inset: f32,
     fullscreen: bool,
-) -> str {
+    lights: [ui.Rect],
+) -> Result<str, str> needs { SeTextMetrics } {
+    se_check_finite(scale, "scale")?
+    se_check_finite(inset, "chrome.inset")?
+    if scale <= 0.0 {
+        return .Err("ERR_NON_FINITE_GEOMETRY: non-positive scale")
+    }
+
     let d = w.slab.v.decl
     let s = w.slab.shown
     let n = std.num.min<u64>(d.len(), s.presented.len())
     let vp = ui.Rect { x: 0.0, y: 0.0, w: w.slab.v.vw, h: w.slab.v.vh }
+    se_check_finite_rect(vp, "window")?
+    let li_chk: u64 = 0u64
+    while li_chk < lights.len() {
+        se_check_finite_rect(lights[li_chk], "chrome.lights")?
+        li_chk += 1u64
+    }
     let bytes = d.bytes.view_of()
 
     // Identify single direct icon children owned by an interactive/semantic parent (PARITY_SPEC.md A2.1).
@@ -283,7 +421,7 @@ pub fn export_scene_json<Msg>(
         let ic = (d.kind[i] is ui.engine.Kind.Icon) || mi.is_icon
         is_icon_node[i] = ic
         icon_names.push(move iname)
-        if ic {
+        if ic && !mi.interactive && s.alpha[i] > 0.001 && s.presented[i].w > 0.0 && s.presented[i].h > 0.0 {
             let p = d.parent[i]
             if p != std.u32.MAX && p.to_u64() < n {
                 let pu = p.to_u64()
@@ -296,7 +434,6 @@ pub fn export_scene_json<Msg>(
         i += 1u64
     }
 
-    // Track collapsed owned icon nodes and each node's canonical key (for kept-ancestor parenting).
     let collapsed_icon: Vec<bool> = Vec.filled(n, false)
     let kept_keys: Vec<str> = Vec.with_capacity<str>(n)
     let key_counts: Map<str, u64> = Map.new()
@@ -310,7 +447,14 @@ pub fn export_scene_json<Msg>(
     se_push_f2(mut out, vp.h)
     out.push_str("],\"chrome\":{\"inset\":")
     se_push_f2(mut out, inset)
-    out.push_str(",\"lights\":[],\"fullscreen\":")
+    out.push_str(",\"lights\":[")
+    let lk: u64 = 0u64
+    while lk < lights.len() {
+        if lk > 0u64 { out.push_byte(',') }
+        se_push_rect(mut out, lights[lk])
+        lk += 1u64
+    }
+    out.push_str("],\"fullscreen\":")
     out.push_str(if fullscreen { "true" } else { "false" })
     out.push_str("},\"nodes\":[")
 
@@ -331,21 +475,27 @@ pub fn export_scene_json<Msg>(
         }
 
         let rect = s.presented[i]
-        let clip_raw = ui.engine.safe_clip(s.clip[i])
-        let clip_vis = if clip_raw.w > 0.0 && clip_raw.h > 0.0 {
-            se_intersect(se_intersect(rect, clip_raw), vp)
-        } else {
-            se_intersect(rect, vp)
-        }
         let alpha = s.alpha[i]
         let st = s.style[i]
+        se_check_finite_rect(rect, "node[${i}].box")?
+        se_check_finite(alpha, "node[${i}].paintedOpacity")?
+        se_check_finite(st.radius, "node[${i}].radius")?
+        se_check_finite(st.border_w, "node[${i}].border_w")?
+
+        let clip_raw = s.clip[i]
+        se_check_finite_rect(clip_raw, "node[${i}].clip")?
+        // Correctly distinguish `is_no_clip` ({0,0,0,0}) from `empty_clip()` ({-1,-1,0,0}) via `clip_to`.
+        let clip_in_anc = ui.engine.clip_to(clip_raw, rect)
+        let clip_vis = se_intersect(clip_in_anc, vp)
+
         let mi = se_mark_info(d, i.to_u32())
         let is_btn = d.kind[i] is ui.engine.Kind.Button
         let is_text = d.kind[i] is ui.engine.Kind.Text
         let has_msg = d.msg[i].is_some()
         let interactive = is_btn || has_msg || mi.interactive
         let text_str = if is_text || is_btn { se_slice_bytes(bytes, d.text_at[i], d.text_len[i]) } else { "" }
-        let has_text = !text_str.trim().is_empty()
+        let trimmed_text = text_str.trim()
+        let has_text = !trimmed_text.is_empty()
         let has_img = se_has_image(d, i.to_u32())
         let has_cv = se_has_canvas(d, i.to_u32())
         let bg_c = match st.bg {
@@ -356,14 +506,12 @@ pub fn export_scene_json<Msg>(
             .Some(c) => c
             .None => ui.Color.clear()
         }
-        let ink_c = match st.color {
-            .Some(c) => c
-            .None => ui.Color.clear()
-        }
+        let has_backdrop_filter = (st.overlay && (st.frost > 0.001 || (st.glass is ui.Glass.LiquidDark) || (st.glass is ui.Glass.LiquidLight)))
+            || st.frost > 0.001
         let paints_bg = bg_c.a > 0.001
         let paints_border = st.border_w > 0.0 && border_c.a > 0.001
-        let paints_fx = st.shadow_alpha > 0.001 || st.frost > 0.001 || !(st.glass is ui.Glass.Flat) || st.gradient.is_some()
-        let has_semantic = !mi.label.is_empty() || !mi.id_str.is_empty()
+        let paints_fx = st.shadow_alpha > 0.001 || has_backdrop_filter || !(st.glass is ui.Glass.Flat) || st.gradient.is_some()
+        let has_semantic = !mi.label.is_empty() || !mi.id_str.is_empty() || !mi.role.is_empty()
 
         let keep = alpha > 0.001
             && clip_vis.w > 0.0
@@ -379,25 +527,53 @@ pub fn export_scene_json<Msg>(
         // Single-icon ownership collapse (PARITY_SPEC.md A2.1).
         let own_icon = if is_icon_node[i] { icon_names[i].clone() } else { "" }
         let own_icon_box: Option<ui.Rect> = if is_icon_node[i] { .Some(rect) } else { .None }
+        let icon_owner_node = if is_icon_node[i] { i.to_u32() } else { std.u32.MAX }
         if own_icon.is_empty() && (interactive || has_semantic) && icon_child_count[i] == 1u32 {
             let ic_idx = first_icon_child[i].to_u64()
             if ic_idx < n && s.alpha[ic_idx] > 0.001 && s.presented[ic_idx].w > 0.0 && s.presented[ic_idx].h > 0.0 {
-                collapsed_icon[ic_idx] = true
-                own_icon = icon_names[ic_idx].clone()
-                own_icon_box = .Some(s.presented[ic_idx])
+                let ic_clip = se_intersect(ui.engine.clip_to(s.clip[ic_idx], s.presented[ic_idx]), vp)
+                if ic_clip.w > 0.0 && ic_clip.h > 0.0 {
+                    collapsed_icon[ic_idx] = true
+                    own_icon = icon_names[ic_idx].clone()
+                    own_icon_box = .Some(s.presented[ic_idx])
+                    icon_owner_node = ic_idx.to_u32()
+                }
             }
         }
+        if own_icon_box is .Some(ib) {
+            se_check_finite_rect(ib, "node[${i}].iconBox")?
+        }
 
-        // Real hit-testing via Scene.pick(.Control, cx, cy).
+        // Harmonized ink: emitted ONLY on text or icon nodes (reads canvas stroke ink for icon_mark leaves).
+        let ink_c = if has_text {
+            match st.color {
+                .Some(c) => c
+                .None => ui.Color.clear()
+            }
+        } else if !own_icon.is_empty() {
+            match st.color {
+                .Some(c) if c.a > 0.001 => c
+                _ => match se_canvas_stroke_ink(d, s, icon_owner_node) {
+                    .Some(sc) => sc
+                    .None => ui.Color.clear()
+                }
+            }
+        } else {
+            ui.Color.clear()
+        }
+
+        // Harmonized hit: verified via Scene.pick(.Control, cx, cy) ONLY on interactive nodes.
         let hit_rect = ui.Rect.zero()
-        let cx = clip_vis.x + clip_vis.w * 0.5
-        let cy = clip_vis.y + clip_vis.h * 0.5
-        if w.pick(.Control, cx, cy) is .Some(pk) {
-            let hit_id = ui.Id { bits: pk.target.owner.key }
-            if hit_id == s.id[i] {
-                hit_rect = clip_vis
-            } else if d.find(hit_id) is .Some(hix) && se_is_ancestor_of(d, i, hix.to_u64()) {
-                hit_rect = clip_vis
+        if interactive {
+            let cx = clip_vis.x + clip_vis.w * 0.5
+            let cy = clip_vis.y + clip_vis.h * 0.5
+            if w.pick(.Control, cx, cy) is .Some(pk) {
+                let hit_id = ui.Id { bits: pk.target.owner.key }
+                if hit_id == s.id[i] {
+                    hit_rect = clip_vis
+                } else if d.find(hit_id) is .Some(hix) && se_is_ancestor_of(d, i, hix.to_u64()) {
+                    hit_rect = clip_vis
+                }
             }
         }
 
@@ -480,7 +656,13 @@ pub fn export_scene_json<Msg>(
             out.push_str("\"disabled\"")
         }
         out.push_str("],\"fill\":")
-        se_push_color_hex(mut out, bg_c)
+        // Liquid glass nodes have transparent CSS background (their tint lives in the backdrop filter).
+        let emitted_fill = if (st.glass is ui.Glass.LiquidDark) || (st.glass is ui.Glass.LiquidLight) {
+            ui.Color.clear()
+        } else {
+            bg_c
+        }
+        se_push_color_hex(mut out, emitted_fill)
         out.push_str(",\"ink\":")
         se_push_color_hex(mut out, ink_c)
         out.push_str(",\"border\":[")
@@ -489,24 +671,60 @@ pub fn export_scene_json<Msg>(
         se_push_color_hex(mut out, border_c)
         out.push_str("],\"radius\":")
         se_push_f2(mut out, st.radius)
+        out.push_str(",\"hasBackdropFilter\":")
+        out.push_str(if has_backdrop_filter { "true" } else { "false" })
 
         out.push_str(",\"text\":{\"runs\":[")
         if has_text {
-            se_push_json_str(mut out, text_str.trim())
+            se_push_json_str(mut out, trimmed_text)
             out.push_str("],\"font\":")
             let f = if i < d.font.len() && (d.font[i].size_pt > 0.0 || d.font[i].explicit_face) { d.font[i] } else { st.font }
+            let sz = se_font_size(f)
+            se_check_finite(sz, "node[${i}].text.size")?
             se_push_json_str(mut out, se_font_family(f.face))
             out.push_str(",\"size\":")
-            se_push_f2(mut out, se_font_size(f))
+            se_push_f2(mut out, sz)
             out.push_str(",\"weight\":")
             out.push_u64(se_font_weight(f.face))
+
+            let lbreaks = se_line_breaks_of(trimmed_text)
+            let nlines = lbreaks.len() + 1u64
+            let baseline = if live_host {
+                match SeTextMetrics.metrics(sz, f.face) {
+                    .Some(fm) => fm.base()
+                    .None => return .Err("ERR_MISSING_TEXT_METRICS: host font_metrics unavailable for ${unique_key}")
+                }
+            } else {
+                ui.FontMetrics.fallback(sz / 13.0).base()
+            }
+            let advance = if live_host {
+                let raw_bytes = std.bytes.of_str(trimmed_text)
+                SeTextMetrics.measure(raw_bytes.view_of(), sz, f.face)
+            } else {
+                rect.w
+            }
+            se_check_finite(baseline, "node[${i}].text.baseline")?
+            se_check_finite(advance, "node[${i}].text.advance")?
+            if baseline <= 0.0 || advance <= 0.0 {
+                return .Err("ERR_MISSING_TEXT_METRICS: zero baseline/advance on ${unique_key}")
+            }
+
             out.push_str(",\"baseline\":")
-            se_push_f2(mut out, se_r2(se_font_size(f) * 0.8))
+            se_push_f2(mut out, baseline)
             out.push_str(",\"advance\":")
-            se_push_f2(mut out, rect.w)
-            out.push_str(",\"lines\":1}")
+            se_push_f2(mut out, advance)
+            out.push_str(",\"lines\":")
+            out.push_u64(nlines)
+            out.push_str(",\"lineBreaks\":[")
+            let bi: u64 = 0u64
+            while bi < lbreaks.len() {
+                if bi > 0u64 { out.push_byte(',') }
+                out.push_u64(lbreaks[bi])
+                bi += 1u64
+            }
+            out.push_str("]}")
         } else {
-            out.push_str("],\"font\":\"\",\"size\":0.00,\"weight\":0,\"baseline\":0.00,\"advance\":0.00,\"lines\":0}")
+            out.push_str("],\"font\":\"\",\"size\":0.00,\"weight\":0,\"baseline\":0.00,\"advance\":0.00,\"lines\":0,\"lineBreaks\":[]}")
         }
 
         out.push_str(",\"icon\":")
@@ -524,5 +742,41 @@ pub fn export_scene_json<Msg>(
     }
 
     out.push_str("]}")
-    out.to_str() ?? "{}"
+    match (try out.to_str()) {
+        .Ok(s_out) => .Ok(s_out)
+        .Err(_) => .Err("ERR_PROVENANCE_OR_SCHEMA: invalid UTF-8 in exported scene JSON")
+    }
+}
+
+/// Exports `tern.scene/1` JSON from `w` without a live host (for headless outline-text tests).
+/// Returns `.Err("ERR_NON_FINITE_GEOMETRY: ...")` on any NaN/Inf field.
+pub fn export_scene_json<Msg>(
+    w: ui.Scene<Msg>,
+    scale: f32,
+    inset: f32,
+    fullscreen: bool,
+) -> Result<str, str> {
+    let no_lights: [ui.Rect] = []
+    provide { SeTextMetrics.Offline } {
+        se_export_impl(w, false, scale, inset, fullscreen, no_lights)
+    }
+}
+
+/// Exports `tern.scene/1` JSON from `w` backed by real live CoreText host metrics (`Window.font_metrics`,
+/// `WindowHost.measure_text`) and explicit `chrome.lights`. Fails closed on NaN/Inf or unavailable host metrics.
+pub fn export_scene_json_with_host<Msg>(
+    w: ui.Scene<Msg>,
+    sh: ui.Window,
+    scale: f32,
+    inset: f32,
+    fullscreen: bool,
+    lights: [ui.Rect],
+) -> Result<str, str> needs { ui.WindowHost } {
+    let handle = sh.core.host_handle()
+    if handle == 0u64 {
+        return .Err("ERR_MISSING_TEXT_METRICS: WindowHost handle is closed")
+    }
+    provide { SeTextMetrics.Live(handle) } {
+        se_export_impl(w, true, scale, inset, fullscreen, lights)
+    }
 }

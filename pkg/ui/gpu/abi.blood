@@ -212,7 +212,9 @@ pub const MAX_MATERIALS: u32 = 8u32
 /// inside its rounded rect, at the opacity in `border.w`; a base-layer quad has nothing under it
 /// to blur, so the flag does nothing there.
 pub const QUAD_SQUIRCLE: u32 = 1u32
+pub const QUAD_LIQUID_GLASS: u32 = 2u32
 pub const QUAD_OVERLAY: u32 = 4u32
+pub const QUAD_LIQUID_DARK: u32 = 8u32
 pub const QUAD_FROST: u32 = 16u32
 /// Bit 5 in `QuadInst.flags` and `ImageInst.flags`: bits 16..31 select `FrameBuffers.clips[slot]`
 /// (supporting per-corner rounded clipping); `clip` retains the inline AABB for CPU readers.
@@ -266,9 +268,10 @@ pub const ICON_CLIP_INDEX: u8 = 64u8
 
 namespace ui
 
-/// How a box's surface is shaded: flat, a glass surface, or a glass pill (`QUAD_GLASS*`).
+/// How a box's surface is shaded: flat, a glass surface, a glass pill (`QUAD_GLASS*`),
+/// or optically matched liquid glass (`QUAD_LIQUID_GLASS`, dark/light).
 @derive(Show, Hash, Copy)
-pub enum Glass { Flat, Surface, Pill }
+pub enum Glass { Flat, Surface, Pill, LiquidDark, LiquidLight }
 
 impl std.Eq for Glass {
     @inline(always)
@@ -277,6 +280,8 @@ impl std.Eq for Glass {
             .Flat => b is .Flat
             .Surface => b is .Surface
             .Pill => b is .Pill
+            .LiquidDark => b is .LiquidDark
+            .LiquidLight => b is .LiquidLight
         }
     }
 }

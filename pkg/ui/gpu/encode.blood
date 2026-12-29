@@ -992,8 +992,13 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             .Some(bc) => bc
             .None => if border_w > 0.0 { theme_palette(theme).border } else { clear }
         }
+        let is_liquid = (shown.style[i].glass is ui.Glass.LiquidDark) || (shown.style[i].glass is ui.Glass.LiquidLight)
         let q = if !is_glass {
             ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, border_w, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
+        } else if is_liquid {
+            let lflags = flags | ui.engine.QUAD_LIQUID_GLASS
+                | (if shown.style[i].glass is ui.Glass.LiquidDark { ui.engine.QUAD_LIQUID_DARK } else { 0u32 })
+            ui.engine.quad(at, clip, ui.engine.QUAD_RECT, lflags, eff_radius, border_w, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
         } else {
             let kind: u32 = if shown.style[i].glass is ui.Glass.Pill { ui.engine.QUAD_GLASS_PILL } else { ui.engine.QUAD_GLASS }
             let rim_ink = if state_border is .Some(_) || border_w > 0.0 { b_col } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) }
@@ -1004,8 +1009,13 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             ui.engine.glass_quad(at, clip, kind, flags, eff_radius, fill, rim_ink, rim, alpha)
         }
         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
-        if frost > 0.0 {
-            fb.quads.push(apply_quad_clip(ui.engine.frosted(q2, frost), clip, clip_r, mut fb))
+        let eff_frost: f32 = if is_liquid && overlay {
+            if frost > 0.0 { frost } else { 0.5 * alpha }
+        } else {
+            frost
+        }
+        if eff_frost > 0.0 {
+            fb.quads.push(apply_quad_clip(ui.engine.frosted(q2, eff_frost), clip, clip_r, mut fb))
         } else {
             fb.quads.push(apply_quad_clip(q2, clip, clip_r, mut fb))
         }

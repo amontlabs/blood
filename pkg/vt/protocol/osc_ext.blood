@@ -42,6 +42,11 @@ priv const OSC52_MAX_SELECTION_BYTES: u64 = 12
 /// Maximum byte length of an OSC 22 ASCII pointer-shape identifier (`[a-zA-Z0-9_-]`).
 priv const OSC22_MAX_NAME_BYTES: u64 = 64
 
+/// Maximum `OSC 1337;SetUserVar` entries kept per terminal (the oldest is evicted first).
+pub const MAX_USER_VARS: u64 = 64
+priv const USER_VAR_MAX_NAME_BYTES: u64 = 256
+priv const USER_VAR_MAX_VALUE_BYTES: u64 = 4096
+
 /// OSC 7501 support-query response body matching `program_status.zig`.
 priv const OX_PS_QUERY_REPLY: str = "?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
 
@@ -140,14 +145,23 @@ pub struct KittyNotification {
     pub extras: Vec<KittyKv>,
 }
 
+/// One `SetUserVar` record: `.Some(value)` sets the decoded value, `.None` removes the variable.
+@derive(Eq, Show)
+pub struct UserVarUpdate {
+    pub name: str,
+    pub value: Option<str>,
+}
+
 /// Parsed OSC 1337 (iTerm2 proprietary extension) command matching `iterm2.zig`.
 ///
 /// `Copy` stores the raw base64 payload following `:` (for clipboard selection `'c'`).
+/// `SetUserVar` holds every record of the sequence, which `Terminal` has already applied.
 /// Unimplemented keys return `.None` from `osc_ext_parse_iterm2`.
 @derive(Eq, Show)
 pub enum Iterm2Command {
     Copy(str),
     CurrentDir(str),
+    SetUserVar(Vec<UserVarUpdate>),
 }
 
 /// Reported program state for OSC 7501 (`blocked` -> `Waiting`, `error` -> `Failed`,
@@ -1270,7 +1284,8 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
 ///
 /// Command names are matched ASCII case-insensitively (matching `iterm2.zig`).
 /// Only `Copy=:<b64>` (colon-prefixed, non-empty, not `?`) and non-empty
-/// `CurrentDir=<value>` (at most `MAX_OSC_BYTES`) are accepted; all other keys return `.None`.
+/// `CurrentDir=<value>` and `SetUserVar=<name>[=<b64>]` (each at most `MAX_OSC_BYTES`) are
+/// accepted; all other keys return `.None`.
 pub fn osc_ext_parse_iterm2(rest: [u8]) -> Option<Iterm2Command> {
     let n: u64 = rest.len()
     if n == 0u64 { return .None }
@@ -1292,7 +1307,66 @@ pub fn osc_ext_parse_iterm2(rest: [u8]) -> Option<Iterm2Command> {
         let .Some(s) = ox_to_str_opt(val) else { return .None }
         return .Some(.CurrentDir(move s))
     }
+    if ox_eq_ascii_ci(key, b"SetUserVar") {
+        if n > MAX_OSC_BYTES { return .None }
+        let .Some(updates) = parse_user_vars(rest) else { return .None }
+        return .Some(.SetUserVar(move updates))
+    }
     .None
+}
+
+/// Text safe to show in a title or status line: LF becomes a space and other controls are dropped.
+priv fn user_var_text(raw: [u8]) -> Option<str> {
+    let .Some(text) = ox_to_str_opt(raw) else { return .None }
+    if ox_is_safe_utf8(raw) { return .Some(move text) }
+    let clean = str.with_capacity(text.len())
+    for scalar in text.chars() {
+        if scalar == 0x0A {
+            clean.push(" ")
+        } else if scalar >= 0x20 && (scalar < 0x7F || scalar > 0x9F) {
+            clean.push_char(scalar)
+        }
+    }
+    .Some(move clean)
+}
+
+priv fn parse_user_var(record: [u8]) -> Option<UserVarUpdate> {
+    let eq = ox_find_byte(record, 0, '=')
+    if eq == 0 || eq > USER_VAR_MAX_NAME_BYTES { return .None }
+    let name = user_var_text(record[..eq])?
+    if name.len() == 0 { return .None }
+    if eq == record.len() { return .Some(UserVarUpdate { name, value: .None }) }
+    let decoded = osc_ext_decode_base64(record[eq + 1..])?
+    if decoded.len() > USER_VAR_MAX_VALUE_BYTES { return .None }
+    let value = user_var_text(decoded.view_of())?
+    .Some(UserVarUpdate { name, value: .Some(move value) })
+}
+
+/// Reads the `;`-separated `SetUserVar=` records of one sequence, skipping other keys as Kitty
+/// does. One malformed record refuses the whole sequence, so it is never half applied.
+priv fn parse_user_vars(rest: [u8]) -> Option<Vec<UserVarUpdate>> {
+    let updates: Vec<UserVarUpdate> = []
+    let at: u64 = 0
+    while at < rest.len() {
+        let end = ox_find_byte(rest, at, ';')
+        let segment = rest[at..end]
+        at = end + 1
+        let eq = ox_find_byte(segment, 0, '=')
+        if eq < segment.len() && ox_eq_ascii_ci(segment[..eq], b"SetUserVar") {
+            updates.push(parse_user_var(segment[eq + 1..])?)
+        }
+    }
+    .Some(move updates)
+}
+
+/// Applies one record, keeping `vars` in update order and at most `MAX_USER_VARS` long. Only a
+/// new name at capacity evicts the oldest entry; updates and removals never do.
+priv fn apply_user_var(mut vars: Vec<KittyKv>, update: UserVarUpdate) {
+    ox_kv_remove(mut vars, update.name)
+    if update.value is .Some(value) {
+        if vars.len() >= MAX_USER_VARS { vars.drop_front(1) }
+        vars.push(KittyKv { key: update.name.clone(), value: value.clone() })
+    }
 }
 
 // ============================================================================

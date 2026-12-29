@@ -3674,6 +3674,10 @@ priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, 
                     sink.cwd_str = dir.clone()
                     sink.push_event(.OscExt(.Iterm2(.CurrentDir(dir))))
                 },
+                .SetUserVar(updates) => {
+                    for update in updates { apply_user_var(mut sink.user_vars, update) }
+                    sink.push_event(.OscExt(.Iterm2(.SetUserVar(move updates))))
+                },
                 other => { sink.push_event(.OscExt(.Iterm2(move other))) },
             }
         },
@@ -4207,6 +4211,7 @@ priv fn term_hard_reset(mut t: Terminal) {
     t.sink.command_meta = ox_empty_133_meta()
     t.sink.last_exit_code = .None
     t.sink.last_command_err = ""
+    t.sink.user_vars.clear()
     t.sink.action = .None
     t.sink.pending_dec_len = 0u8
     term_clear_kitty_pending(mut t.sink)

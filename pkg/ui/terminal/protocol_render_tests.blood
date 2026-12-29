@@ -875,3 +875,12 @@ test "OSC 52 and OSC 1337 Copy decode unpadded, spaced, and larger than 16 KiB p
         assert (actions[0] is .CopyText(text)) && text.len() == 24_576
     }
 }
+
+test "PaneState forwards SetUserVar and keeps the value on its terminal" {
+    let pane = PaneState.new(4, 30, .Dark)
+    let actions: Vec<PaneAction> = []
+    prt_feed_str(mut pane, "\x1b]1337;SetUserVar=host=Ym94\x07", 1, mut actions)
+    assert actions.len() == 1
+    assert (actions[0] is .OscExt(.Iterm2(.SetUserVar(updates)))) && updates.len() == 1
+    assert pane.term.user_var("host") == .Some("box")
+}

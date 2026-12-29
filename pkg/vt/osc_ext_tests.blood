@@ -498,7 +498,7 @@ test "OSC 99 parses defaults, fields, repeated keys, limits, and safe UTF-8" {
 // OSC 1337 — iTerm2 Extensions
 // ============================================================================
 
-test "OSC 1337 matches iterm2.zig Copy and CurrentDir only" {
+test "OSC 1337 parses Copy, CurrentDir, and SetUserVar only" {
     assert osc_ext_parse_iterm2(b"") is .None
     assert osc_ext_parse_iterm2(b"UnknownCmd=1") is .None
 
@@ -522,12 +522,34 @@ test "OSC 1337 matches iterm2.zig Copy and CurrentDir only" {
     assert osc_ext_parse_iterm2(b"CurrentDir") is .None
     assert osc_ext_parse_iterm2(b"CurrentDir=\xff") is .None
 
+    // SetUserVar decodes base64 values; a missing `=` removes and an empty value sets "".
+    let accepted: [(str, str, Option<str>); 6] = [
+        ("SetUserVar=foo=YmFy", "foo", .Some("bar")),
+        ("setuservar=foo=aGVsbG8", "foo", .Some("hello")),
+        ("SetUserVar=foo=", "foo", .Some("")),
+        ("SetUserVar=foo", "foo", .None),
+        ("SetUserVar=foo=YQpiB8KFYw==", "foo", .Some("a bc")),
+        ("SetUserVar=caf\u{e9}=YQ==", "caf\u{e9}", .Some("a")),
+    ]
+    for (sent, name, value) in accepted {
+        let .Some(.SetUserVar(updates)) = osc_ext_parse_iterm2(sent) else { assert false; return }
+        assert updates.len() == 1
+        assert updates[0].name == name
+        assert updates[0].value == value
+    }
+    let .Some(.SetUserVar(several)) = osc_ext_parse_iterm2(b"SetUserVar=a=Yg==;Other=1;SetUserVar=b") else { assert false; return }
+    assert several.len() == 2
+    assert several[1] == UserVarUpdate { name: "b", value: .None }
+    assert osc_ext_parse_iterm2(b"SetUserVar=foo=%%%") is .None
+    assert osc_ext_parse_iterm2(b"SetUserVar==YmFy") is .None
+    assert osc_ext_parse_iterm2(b"SetUserVar=foo=/w==") is .None
+    assert osc_ext_parse_iterm2(b"SetUserVar=a=Yg==;SetUserVar=b=%%%") is .None
+
     // Unimplemented iTerm2 keys return .None matching iterm2.zig.
     assert osc_ext_parse_iterm2(b"SetBadgeFormat") is .None
     assert osc_ext_parse_iterm2(b"SetBadgeFormat=") is .None
     assert osc_ext_parse_iterm2(b"SetBadgeFormat=abc123") is .None
     assert osc_ext_parse_iterm2(b"setbadgeformat=abc123") is .None
-    assert osc_ext_parse_iterm2(b"SetUserVar=foo=YmFy") is .None
     assert osc_ext_parse_iterm2(b"SetMark") is .None
     assert osc_ext_parse_iterm2(b"RequestAttention=fireworks") is .None
     assert osc_ext_parse_iterm2(b"SetProfile=Dark") is .None

@@ -1387,6 +1387,9 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                         actions.push(PaneAction.CopyText(move text))
                     }
                 }
+                .SetUserVar(updates) => {
+                    actions.push(PaneAction.OscExt(.Iterm2(.SetUserVar(move updates))))
+                }
             }
         }
         .Clipboard { selection, data, term } => {

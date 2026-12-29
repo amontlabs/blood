@@ -1182,3 +1182,52 @@ test "OSC 133 metadata reaches events and Terminal getters, and RIS clears it" {
     assert t.command_meta().cmdline == ""
     assert t.last_command_err() == ""
 }
+
+test "SetUserVar keeps at most 64 variables, evicting only for a new name, and RIS clears them" {
+    let t = pw_term(4, 20, .Disabled)
+    t.feed_str("\x1b]1337;SetUserVar=a=Yg==;SetUserVar=b=\x07")
+    assert t.user_var("a") == .Some("b")
+    assert t.user_var("b") == .Some("")
+    let events = pw_drain(mut t)
+    assert events.len() == 1
+    assert (events[0] is .OscExt(.Iterm2(.SetUserVar(updates)))) && updates.len() == 2
+    t.feed_str("\x1bc")
+    assert t.user_vars_len() == 0
+
+    for i in 0..MAX_USER_VARS { t.feed_str("\x1b]1337;SetUserVar=k${i}=YQ==\x07") }
+    assert t.user_vars_len() == MAX_USER_VARS
+    // Removing an unknown name and updating a known one leave the oldest entry alone.
+    t.feed_str("\x1b]1337;SetUserVar=missing\x07\x1b]1337;SetUserVar=k1=Yg==\x07")
+    assert t.user_vars_len() == MAX_USER_VARS
+    assert t.user_var("k0") == .Some("a")
+    assert t.user_var("k1") == .Some("b")
+
+    t.feed_str("\x1b]1337;SetUserVar=k64=Yw==\x07")
+    assert t.user_vars_len() == MAX_USER_VARS
+    assert t.user_var("k0") is .None
+    assert t.user_var_at(MAX_USER_VARS - 1) == .Some(KittyKv { key: "k64", value: "c" })
+
+    t.feed_str("\x1b]1337;SetUserVar=k2\x07")
+    assert t.user_vars_len() == MAX_USER_VARS - 1
+    assert t.user_var("k2") is .None
+    assert t.user_var("k3") == .Some("a")
+}
+
+test "SetUserVar refuses values above 4 KiB and names above 256 bytes" {
+    let t = pw_term(4, 20, .Disabled)
+    let name = std.bytes.Bytes.new()
+    for _ in 0..257 { name.push_byte('n') }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("\x1b]1337;SetUserVar=")
+    wire.push_bytes(name.view_of())
+    wire.push_str("=YQ==\x07")
+    for digits in [5464u64, 5463] {
+        wire.push_str("\x1b]1337;SetUserVar=v${digits}=")
+        for _ in 0..digits { wire.push_byte('Y') }
+        wire.push_byte(0x07)
+    }
+    t.feed(wire.view_of())
+    assert pw_drain(mut t).len() == 0
+    t.feed_str("\x1b]1337;SetUserVar=ok=YQ==\x07")
+    assert t.user_vars_len() == 1
+}

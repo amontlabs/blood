@@ -161,6 +161,7 @@ pub struct TermSink {
     pub command_meta: Osc133Meta,
     pub last_exit_code: Option<i32>,
     pub last_command_err: str,
+    pub user_vars: Vec<KittyKv>,
     pub events: Vec<Event>,
     pub reply_count: u64,
     pub other_count: u64,
@@ -187,6 +188,7 @@ pub fn TermSink.new() -> TermSink {
         command_meta: ox_empty_133_meta(),
         last_exit_code: .None,
         last_command_err: "",
+        user_vars: Vec.new<KittyKv>(),
         events: Vec.new<Event>(),
         reply_count: 0u64,
         other_count: 0u64,
@@ -514,6 +516,24 @@ pub fn Terminal.last_exit_code(t: Terminal) -> Option<i32> {
 /// `err=` text of the latest finished command (`OSC 133;D`).
 pub fn Terminal.last_command_err(t: Terminal) -> str {
     t.sink.last_command_err.clone()
+}
+
+/// Value of the user variable `name` set through `OSC 1337;SetUserVar`.
+pub fn Terminal.user_var(t: Terminal, name: str) -> Option<str> {
+    for entry in t.sink.user_vars {
+        if entry.key == name { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+/// Number of user variables set, at most `MAX_USER_VARS`.
+pub fn Terminal.user_vars_len(t: Terminal) -> u64 {
+    t.sink.user_vars.len()
+}
+
+/// User variable at `idx`, ordered from the least to the most recently updated.
+pub fn Terminal.user_var_at(t: Terminal, idx: u64) -> Option<KittyKv> {
+    t.sink.user_vars.get_cloned(idx)
 }
 
 pub fn Terminal.drain_events(mut t: Terminal, mut out: Vec<Event>) {

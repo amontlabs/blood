@@ -214,6 +214,26 @@ pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.remote }
 /// Returns the ALPN protocol negotiated during the TLS 1.3 handshake.
 pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { Native } { c.conn.negotiated_alpn() }
 
+/// Exports `out_len` bytes of RFC 8446 §7.5 TLS 1.3 keying material from the completed handshake.
+pub fn Client.export_keying_material(
+    c: Client,
+    label: str,
+    context: [u8],
+    use_context: bool,
+    out_len: u64,
+) -> Vec<u8> needs { Native } fails { Error } {
+    c.conn.export_keying_material(label, context, use_context, out_len)?
+}
+
+/// Returns the DER-encoded SubjectPublicKeyInfo (SPKI) of the server's leaf X.509 certificate,
+/// or an empty vector when no peer certificate is present.
+///
+/// The handshake proves the server holds this key. Under `VerifyMode.InsecureSkipVerify`, comparing
+/// it with a pinned key is the only server authentication.
+pub fn Client.peer_spki_der(c: Client) -> Vec<u8> needs { Native } fails { Error } {
+    c.conn.peer_spki_der()?
+}
+
 /// Returns a snapshot of RFC 9002 transport statistics.
 pub fn Client.stats(c: Client) -> ConnStats needs { Native } { c.conn.stats() }
 
@@ -1245,6 +1265,26 @@ pub fn Server.recv_datagram(
 pub fn Server.negotiated_alpn(s: Server, conn_id: u64) -> Option<str> needs { Native } fails { Error } {
     let slot = s.slot_for(conn_id)?
     s.peers[slot].conn.negotiated_alpn()
+}
+
+/// Exports `out_len` bytes of RFC 8446 §7.5 TLS 1.3 keying material on `conn_id`.
+pub fn Server.export_keying_material(
+    s: Server,
+    conn_id: u64,
+    label: str,
+    context: [u8],
+    use_context: bool,
+    out_len: u64,
+) -> Vec<u8> needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.export_keying_material(label, context, use_context, out_len)?
+}
+
+/// Returns the DER-encoded SubjectPublicKeyInfo (SPKI) of the peer's leaf X.509 certificate
+/// on `conn_id`, or an empty vector when the peer presented no certificate.
+pub fn Server.peer_spki_der(s: Server, conn_id: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let slot = s.slot_for(conn_id)?
+    s.peers[slot].conn.peer_spki_der()?
 }
 
 /// Returns RFC 9002 transport statistics for `conn_id`.

@@ -741,3 +741,87 @@ test "live Server enforces max_connections cap and accepts a new client after on
         }
     }
 }
+
+test "live Client and Server expose matching export_keying_material and server peer_spki_der" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig {}
+        let port_ready = std.sync.Atomic.new(0u64)
+        let ready_latch = std.sync.Latch.new(1u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                match move (try Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))) {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        ready_latch.count_down()
+                        (Vec.new<u8>(), false)
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        port_ready.store(s.local_addr().port().to_u64(), .Release)
+                        ready_latch.count_down()
+                        let srv_ekm: Vec<u8> = []
+                        let srv_spki_empty = false
+                        let unknown_rejected = (try s.export_keying_material(999_999u64, "EXPORTER-example-auth", b"", true, 32u64)) is .Err(Error.InvalidState { .. })
+                            && (try s.peer_spki_der(999_999u64)) is .Err(Error.InvalidState { .. })
+                        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                        while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+                            let _ = try s.drive_once(5)
+                            while s.next_event() is .Some(ev) {
+                                match ev {
+                                    .PeerConnected { conn_id, .. } => {
+                                        if (try s.export_keying_material(conn_id, "EXPORTER-example-auth", b"", true, 32u64)) is .Ok(k) {
+                                            srv_ekm = move k
+                                        }
+                                        if (try s.peer_spki_der(conn_id)) is .Ok(p) {
+                                            srv_spki_empty = p.len() == 0u64
+                                        }
+                                    }
+                                    .StreamReadable { conn_id, stream_id, .. } => {
+                                        let buf = std.bytes.Bytes.new()
+                                        if (try s.stream_read(conn_id, stream_id, mut buf, 64)) is .Ok(r) && r.fin {
+                                            let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            let _ = try s.flush_all()
+                        }
+                        (move srv_ekm, srv_spki_empty && unknown_rejected)
+                    }
+                }
+            }
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+
+            ready_latch.wait()
+            let srv_port = port_ready.load(.Acquire)
+            assert srv_port != 0u64 && srv_port != std.u64.MAX
+            let addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let cli = Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))?
+            errdefer cli.destroy()
+
+            let cli_ekm = cli.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)?
+            let cli_spki = cli.peer_spki_der()?
+            assert cli_ekm.len() == 32u64
+            assert cli_spki.len() == 91u64
+            assert cli_spki.view_of().eq(TEST_SERVER_SPKI_DER)
+
+            // Round-trip one stream so server deterministically processes PeerConnected before shutdown.
+            let sid = cli.open_bidi_stream()?
+            cli.stream_write_all(sid, b"ok", true)?
+            let rx = std.bytes.Bytes.new()
+            let _ = cli.stream_read_to_end(sid, mut rx, 64, 5000)?
+            assert rx.view_of().eq(b"ok")
+            cli.close(ERR_NO_ERROR, "done")
+            done.store(1u64, .Release)
+
+            let (srv_ekm, srv_checks_ok) = srv_task.join_ok()
+            assert srv_checks_ok
+            assert srv_ekm.len() == 32u64
+            assert srv_ekm.view_of().eq(cli_ekm.view_of())
+        }
+    }
+}

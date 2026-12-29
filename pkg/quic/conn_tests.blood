@@ -771,3 +771,107 @@ test "invalid PEM and NUL server_name return typed errors instead of trapping on
         }
     }
 }
+
+/// Expected DER-encoded SubjectPublicKeyInfo (91 bytes, ECDSA P-256) of `TEST_SERVER_CERT_PEM`.
+priv const TEST_SERVER_SPKI_DER: [u8; 91] = [
+    0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8, 0x86u8,
+    0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8, 0x06u8, 0x08u8, 0x2au8,
+    0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8, 0x03u8,
+    0x42u8, 0x00u8, 0x04u8, 0xd4u8, 0xa7u8, 0x58u8, 0x6eu8, 0xe1u8,
+    0xa1u8, 0x2bu8, 0x1cu8, 0x05u8, 0x49u8, 0xe0u8, 0x63u8, 0xbau8,
+    0xcbu8, 0xb9u8, 0xaeu8, 0x82u8, 0x4cu8, 0xc0u8, 0x68u8, 0xd2u8,
+    0xfeu8, 0x71u8, 0x86u8, 0x49u8, 0x9eu8, 0x47u8, 0x25u8, 0x13u8,
+    0xc3u8, 0xebu8, 0xa2u8, 0x6fu8, 0xbau8, 0x44u8, 0x62u8, 0xf7u8,
+    0x02u8, 0xa7u8, 0x30u8, 0x01u8, 0xf4u8, 0x5au8, 0x0bu8, 0x34u8,
+    0x75u8, 0xc7u8, 0x47u8, 0xf7u8, 0xd3u8, 0x8au8, 0xebu8, 0x13u8,
+    0xfcu8, 0xc6u8, 0x05u8, 0x3du8, 0xabu8, 0x01u8, 0xceu8, 0x18u8,
+    0xacu8, 0x66u8, 0x86u8,
+]
+
+test "RFC 8446 TLS 1.3 export_keying_material and peer_spki_der enforce handshake state and match across peers" {
+    provide { Native } {
+        let tr = TransportConfig {}
+        let cli_tls = ClientTlsCtx.new(test_client_cfg(tr.clone(), ["h3"]))?
+        defer cli_tls.close()
+        let srv_tls = ServerTlsCtx.new(test_server_cfg(tr.clone(), ["h3"]))?
+        defer srv_tls.close()
+
+        let ca = test_client_addr()
+        let sa = test_server_addr()
+        let now: u64 = 1_000_000_000u64
+
+        // 1. Before handshake completion, export_keying_material and peer_spki_der fail with InvalidState.
+        let cli = Connection.client_with_tls(cli_tls, "localhost", tr.clone(), ca, sa, now)?
+        defer cli.destroy()
+        assert !cli.is_handshake_completed()
+        assert (try cli.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)) is .Err(Error.InvalidState { .. })
+        assert (try cli.peer_spki_der()) is .Err(Error.InvalidState { .. })
+
+        let init_pkt = std.bytes.Bytes.new()
+        let init_len = cli.write_packet(mut init_pkt, now)?
+        assert init_len >= MIN_INITIAL_UDP_PAYLOAD
+
+        now += 100_000u64
+        let srv = Connection.server_with_tls(srv_tls, init_pkt.view_of()[0..init_len], tr.clone(), sa, ca, now)?
+        defer srv.destroy()
+        assert !srv.is_handshake_completed()
+        assert (try srv.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)) is .Err(Error.InvalidState { .. })
+
+        assert (try srv.peer_spki_der()) is .Err(Error.InvalidState { .. })
+
+        // The client holds the server's certificate from its first flight on, but reports its key only
+        // once the server has proven possession of it.
+        let flight = std.bytes.Bytes.new()
+        let flight_len = srv.write_packet(mut flight, now)?
+        assert flight_len > 0u64
+        cli.read_packet(flight.view_of()[0..flight_len], ca, sa, now)?
+        if !cli.is_handshake_completed() {
+            assert (try cli.peer_spki_der()) is .Err(Error.InvalidState { .. })
+        }
+
+        // 2. Complete the TLS 1.3 + QUIC handshake.
+        pump_pair(mut cli, mut srv, mut now, 32)?
+        assert cli.is_handshake_completed() && srv.is_handshake_completed()
+
+        // 3. Lengths outside RFC 8446 s.7.1 bounds are rejected with InvalidArgument; the bounds themselves work.
+        assert (try cli.export_keying_material("EXPORTER-example-auth", b"", true, 0u64)) is .Err(Error.InvalidArgument { .. })
+        assert (try cli.export_keying_material("EXPORTER-example-auth", b"", true, 8161u64)) is .Err(Error.InvalidArgument { .. })
+        assert cli.export_keying_material("EXPORTER-example-auth", b"", true, 8160u64)?.len() == 8160u64
+        let longest_label = std.text.repeat("x", 249u64)
+        assert cli.export_keying_material(longest_label, b"", true, 32u64)?.len() == 32u64
+        assert (try cli.export_keying_material("${longest_label}x", b"", true, 32u64)) is .Err(Error.InvalidArgument { .. })
+
+        // 4. Client and server derive identical 32-byte keying material for "EXPORTER-example-auth" with empty context.
+        let cli_ekm = cli.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)?
+        let srv_ekm = srv.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)?
+        assert cli_ekm.len() == 32u64 && srv_ekm.len() == 32u64
+        assert cli_ekm.view_of().eq(srv_ekm.view_of())
+        let any_nonzero = false
+        for b in cli_ekm.view_of() {
+            if b != 0u8 { any_nonzero = true }
+        }
+        assert any_nonzero
+
+        // RFC 8446 s.7.5: absent context (use_context = false) equals empty context (b"", use_context = true).
+        let cli_no_ctx = cli.export_keying_material("EXPORTER-example-auth", b"", false, 32u64)?
+        assert cli_no_ctx.view_of().eq(cli_ekm.view_of())
+
+        // Non-empty context matches across peers and differs from empty context.
+        let cli_ctx = cli.export_keying_material("EXPORTER-example-auth", b"session-binding", true, 32u64)?
+        let srv_ctx = srv.export_keying_material("EXPORTER-example-auth", b"session-binding", true, 32u64)?
+        assert cli_ctx.len() == 32u64 && cli_ctx.view_of().eq(srv_ctx.view_of())
+        assert !cli_ctx.view_of().eq(cli_ekm.view_of())
+
+        // Different labels produce distinct 32-byte outputs that still match across client and server.
+        let cli_other = cli.export_keying_material("EXPORTER-example-auth-bound", b"", true, 32u64)?
+        let srv_other = srv.export_keying_material("EXPORTER-example-auth-bound", b"", true, 32u64)?
+        assert cli_other.len() == 32u64 && cli_other.view_of().eq(srv_other.view_of())
+        assert !cli_other.view_of().eq(cli_ekm.view_of())
+
+        // 5. Client peer_spki_der returns the exact DER SPKI of TEST_SERVER_CERT_PEM; server sees none without mTLS.
+        let spki = cli.peer_spki_der()?
+        assert spki.len() == 91u64
+        assert spki.view_of().eq(TEST_SERVER_SPKI_DER)
+        assert srv.peer_spki_der()?.len() == 0u64
+    }
+}

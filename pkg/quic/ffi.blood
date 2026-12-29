@@ -139,7 +139,7 @@ priv struct RawEvent {
     code: u64,
 }
 
-/// Narrow `extern service` binding the exact 36 `blood_quic_*` C symbols exported by `quic_shim.c`.
+/// Narrow `extern service` binding the exact 38 `blood_quic_*` C symbols exported by `quic_shim.c`.
 ///
 /// Wire `provide { quic.Native }` at a program root or test. Marked `shareable` because each
 /// connection handle is owned exclusively (`linear`) and TLS contexts are immutable once built.
@@ -229,6 +229,19 @@ pub shareable extern service Native {
     priv fn conn_status(conn: std.ffi.MutPtr<u8>, mut out: RawConnStatus) = "blood_quic_conn_status"
 
     priv fn conn_alpn(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "blood_quic_conn_alpn"
+
+    priv fn conn_export_keying_material(
+        conn: std.ffi.MutPtr<u8>,
+        label: [u8],
+        ctx: [u8],
+        use_ctx: u32,
+        mut out: [u8],
+    ) -> i32 = "blood_quic_conn_export_keying_material"
+
+    priv fn conn_peer_spki_der(
+        conn: std.ffi.MutPtr<u8>,
+        mut out: [u8],
+    ) -> i32 = "blood_quic_conn_peer_spki_der"
 
     priv fn conn_close_reason(conn: std.ffi.MutPtr<u8>, mut out: [u8]) -> std.ffi.CSize = "blood_quic_conn_close_reason"
 

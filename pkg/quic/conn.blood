@@ -504,6 +504,70 @@ pub fn Connection.negotiated_alpn(c: Connection) -> Option<str> needs { Native }
     .None
 }
 
+/// Longest RFC 8446 exporter label: `HkdfLabel` holds 255 bytes, 6 of them `"tls13 "`.
+priv const MAX_EXPORT_LABEL: u64 = 249u64
+/// Longest exporter output every TLS 1.3 cipher suite can produce: 255 SHA-256 blocks.
+priv const MAX_EXPORT_LEN: u64 = 8160u64
+
+/// Exports `out_len` bytes of RFC 8446 §7.5 TLS 1.3 keying material from the completed handshake.
+///
+/// Fails with `Error.InvalidArgument` when `out_len` is not in `1..=8160` or `label` is longer than
+/// `249` bytes, and with `Error.InvalidState` before the handshake completes.
+pub fn Connection.export_keying_material(
+    c: Connection,
+    label: str,
+    context: [u8],
+    use_context: bool,
+    out_len: u64,
+) -> Vec<u8> needs { Native } fails { Error } {
+    if out_len == 0u64 || out_len > MAX_EXPORT_LEN {
+        fail Error.InvalidArgument { detail: "export_keying_material out_len must be in 1..=8160" }
+    }
+    if label.len > MAX_EXPORT_LABEL {
+        fail Error.InvalidArgument { detail: "export_keying_material label must be at most 249 bytes" }
+    }
+    let label_bytes = bytes_from_str(label)
+    let out = std.bytes.Bytes.zeroed(out_len)
+    let use_ctx_u32: u32 = if use_context { 1u32 } else { 0u32 }
+    let rc = Native.conn_export_keying_material(
+        c.ptr,
+        label_bytes.view_of(),
+        context,
+        use_ctx_u32,
+        mut out.slice_mut(0, out_len),
+    )
+    if rc != BQ_OK {
+        fail map_ffi_err(rc, 0)
+    }
+    out.into_vec()
+}
+
+/// Returns the DER-encoded SubjectPublicKeyInfo (SPKI) of the peer's leaf X.509 certificate,
+/// or an empty vector when the peer presented no certificate.
+///
+/// Fails with `Error.InvalidState` before the handshake completes, when the peer has not yet proven
+/// that it holds the certificate's key.
+pub fn Connection.peer_spki_der(c: Connection) -> Vec<u8> needs { Native } fails { Error } {
+    let cap: u64 = 4096u64
+    loop {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let n = Native.conn_peer_spki_der(c.ptr, mut buf.slice_mut(0, cap))
+        if n == 0i32 {
+            return []
+        }
+        if n > 0i32 {
+            let len = n.to_u64()
+            buf.truncate(len)
+            return buf.into_vec()
+        }
+        if n == BQ_ERR_BUF_TOO_SMALL && cap < 65_536u64 {
+            cap *= 2u64
+            continue
+        }
+        fail map_ffi_err(n, 0)
+    }
+}
+
 /// Returns details of the local or peer `CONNECTION_CLOSE` error if the connection has closed.
 pub fn Connection.close_info(c: Connection) -> Option<CloseInfo> needs { Native } {
     let st = raw_status_zero()

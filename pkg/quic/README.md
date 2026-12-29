@@ -41,6 +41,13 @@ Zero bespoke cryptography and zero `std.Unsafe` in Blood code: TLS 1.3 handshake
   - Reuse `quic.encode_varint`, `quic.decode_varint`, and `quic.varint_len` for HTTP/3 frame headers and QPACK integer prefixes.
   - Enable `TransportConfig { enable_datagrams: true, .. }` for HTTP/3 datagrams (RFC 9297 / WebTransport).
 
+## Channel binding and key pinning
+
+Both calls exist on `Connection` and `Client`, and on `Server` with a `conn_id` first. Before the handshake completes they fail with `Error.InvalidState`.
+
+- **`export_keying_material(label, context, use_context, out_len)`** derives RFC 8446 §7.5 keying material. Both peers get the same bytes for the same label and context, so signing or comparing them ties an application login to this one TLS session. `label` is at most 249 bytes and `out_len` is `1..=8160`; anything else fails with `Error.InvalidArgument`.
+- **`peer_spki_der()`** returns the DER SubjectPublicKeyInfo of the peer's leaf certificate, whose private key the handshake proved the peer holds, or an empty vector when the peer sent no certificate (servers do not ask clients for one). To pin a self-signed server, use `VerifyMode.InsecureSkipVerify` and compare this value with the pin before sending anything.
+
 ## Native dependency setup
 
 `pkg/quic/package.blood` compiles `quic_shim.c` (`-std=c11 -Wall -Wextra -O2`) and links:
@@ -61,7 +68,7 @@ BLOOD_JOBS=2 blood --db /tmp/blood-quic-db test --release pkg/quic/
 
 ## Trust boundaries & limitations
 
-- **Trusted native FFI (`allow_ffi: true`):** `quic_shim.c`, `libngtcp2`, `libngtcp2_crypto_ossl`, and OpenSSL run as native C code with host process privileges; Blood does not sandbox foreign C libraries. `package.blood` explicitly enumerates all 36 `blood_quic_*` symbols (no wildcards), all `Native` extern ops are `priv`, and Blood code uses zero `std.Unsafe`.
+- **Trusted native FFI (`allow_ffi: true`):** `quic_shim.c`, `libngtcp2`, `libngtcp2_crypto_ossl`, and OpenSSL run as native C code with host process privileges; Blood does not sandbox foreign C libraries. `package.blood` explicitly enumerates all 38 `blood_quic_*` symbols (no wildcards), all `Native` extern ops are `priv`, and Blood code uses zero `std.Unsafe`.
 - **Safe defaults:** `ClientConfig.verify` defaults to `VerifyMode.VerifyPeer` and refuses empty `server_name`. `VerifyMode.InsecureSkipVerify` is an explicit opt-in for local test harnesses only. `ServerConfig.max_connections` defaults to `1024` (must be `>= 1`), `Server` advertises `disable_active_migration`, and unread server events drop oldest once `65_536` are queued.
 - **Current scope & limitations:**
   - Targets QUIC v1 (`0x00000001`) over macOS and Linux (Windows `Link` block and Wasm are not supported).

@@ -92,6 +92,11 @@
 #define BQ_MAX_TX_BUF_PER_STREAM  (8u * 1024u * 1024u)
 #define BQ_MAX_DGRAM_QUEUE        256u
 
+/* HKDF-Expand-Label prefixes labels with "tls13 " in a 255-byte field (RFC 8446 s.7.1). */
+#define BQ_MAX_EXPORT_LABEL       249u
+/* HKDF-Expand yields at most 255 hash blocks; SHA-256 is TLS 1.3's shortest hash. */
+#define BQ_MAX_EXPORT_LEN         8160u
+
 /* -------------------------------------------------------------------------- */
 /* Flat C-ABI data structs                                                    */
 /* -------------------------------------------------------------------------- */
@@ -2339,6 +2344,80 @@ int32_t blood_quic_conn_alpn(void *ptr, uint8_t *out, size_t out_cap) {
     if (alpn_len > out_cap) return BQ_ERR_BUF_TOO_SMALL;
     if (out) memcpy(out, alpn, alpn_len);
     return (int32_t)alpn_len;
+}
+
+int32_t blood_quic_conn_export_keying_material(
+    void *ptr,
+    const uint8_t *label,
+    size_t label_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    uint32_t use_ctx,
+    uint8_t *out,
+    size_t out_len
+) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !c->conn || !c->ssl) return BQ_ERR_INVALID_ARG;
+    if (label_len > BQ_MAX_EXPORT_LABEL || (label_len > 0 && !label)) return BQ_ERR_INVALID_ARG;
+    if (ctx_len > 0 && !ctx) return BQ_ERR_INVALID_ARG;
+    if (!out || out_len == 0 || out_len > BQ_MAX_EXPORT_LEN) return BQ_ERR_INVALID_ARG;
+    if (!ngtcp2_conn_get_handshake_completed2(c->conn)) {
+        return BQ_ERR_INVALID_STATE;
+    }
+    static const uint8_t empty_byte = 0;
+    const char *label_ptr = label ? (const char *)label : "";
+    const unsigned char *ctx_ptr = ctx ? (const unsigned char *)ctx : (const unsigned char *)&empty_byte;
+    int ok = SSL_export_keying_material(
+        c->ssl,
+        (unsigned char *)out,
+        out_len,
+        label_ptr,
+        label_len,
+        ctx_ptr,
+        ctx_len,
+        use_ctx ? 1 : 0
+    );
+    if (ok != 1) {
+        /* A queued error would be blamed on the next OpenSSL call on this thread. */
+        ERR_clear_error();
+        return BQ_ERR_TLS;
+    }
+    return BQ_OK;
+}
+
+/* Fails before handshake completion: until then the peer has not proven it holds the key. */
+int32_t blood_quic_conn_peer_spki_der(void *ptr, uint8_t *out, size_t out_cap) {
+    bq_conn *c = (bq_conn *)ptr;
+    if (!c || !c->conn || !c->ssl) return BQ_ERR_INVALID_ARG;
+    if (out_cap > 0 && !out) return BQ_ERR_INVALID_ARG;
+    if (!ngtcp2_conn_get_handshake_completed2(c->conn)) {
+        return BQ_ERR_INVALID_STATE;
+    }
+    X509 *cert = SSL_get1_peer_certificate(c->ssl);
+    if (!cert) return 0;
+    const X509_PUBKEY *pk = X509_get_X509_PUBKEY(cert);
+    if (!pk) {
+        X509_free(cert);
+        return BQ_ERR_TLS;
+    }
+    int len = i2d_X509_PUBKEY(pk, NULL);
+    if (len <= 0) {
+        X509_free(cert);
+        ERR_clear_error();
+        return BQ_ERR_TLS;
+    }
+    if ((size_t)len > out_cap) {
+        X509_free(cert);
+        return BQ_ERR_BUF_TOO_SMALL;
+    }
+    unsigned char *p = (unsigned char *)out;
+    int written = i2d_X509_PUBKEY(pk, &p);
+    X509_free(cert);
+    if (written <= 0 || written != len) {
+        ERR_clear_error();
+        return BQ_ERR_TLS;
+    }
+    return (int32_t)written;
 }
 
 size_t blood_quic_conn_close_reason(void *ptr, uint8_t *out, size_t out_cap) {

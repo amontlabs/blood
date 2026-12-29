@@ -560,6 +560,7 @@ static void pointer_left(LinuxShell *s) {
     bool dragging = s->ptr_down;
     s->ptr_inside = false;
     s->ptr_down = false;
+    s->ptr_buttons = 0u;
     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
@@ -581,10 +582,24 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     (void)p; (void)t;
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
+    uint32_t btn = 0u;
     if (button == 0x110u) {
-        s->ptr_down = state == WL_POINTER_BUTTON_STATE_PRESSED;
-        push_point(s, s->ptr_down ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
+        btn = UI_BUTTON_LEFT;
+    } else if (button == 0x111u) {
+        btn = UI_BUTTON_RIGHT;
+    } else if (button == 0x112u) {
+        btn = UI_BUTTON_MIDDLE;
+    } else {
+        return;
     }
+    bool pressed = (state == WL_POINTER_BUTTON_STATE_PRESSED);
+    uint8_t mask = (uint8_t)(1u << btn);
+    if (pressed) s->ptr_buttons |= mask;
+    else s->ptr_buttons &= (uint8_t)~mask;
+    s->ptr_down = (s->ptr_buttons != 0u);
+    push_point(s, pressed ? EV_DOWN : EV_UP,
+               xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT),
+               s->ptr_x, s->ptr_y);
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {

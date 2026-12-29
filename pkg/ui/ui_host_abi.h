@@ -207,6 +207,9 @@
 // bit 18 (EV_DOWN only) is set when the window or app was inactive at mouse-down;
 // bits 19..22 (EV_DOWN only) carry the host click count clamped to 0..15 (0 = unspecified).
 // Matches ui.engine.{BUTTON_*,MOD_INACTIVE,MOD_CLICK_COUNT_*} in pkg/ui/window/core.blood.
+#define UI_BUTTON_LEFT            0u
+#define UI_BUTTON_RIGHT           1u
+#define UI_BUTTON_MIDDLE          2u
 #define UI_BUTTON_SHIFT           16u
 #define UI_BUTTON_MASK            (0x3u << UI_BUTTON_SHIFT)
 #define UI_MOD_INACTIVE           (1u << 18)

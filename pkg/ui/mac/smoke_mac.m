@@ -3668,6 +3668,7 @@ extern bool ui_shell_test_menu_key_repeat(void);
 extern bool ui_shell_test_full_keyboard_access(void);
 extern bool ui_shell_test_pointer_down_info(void);
 extern bool ui_shell_test_secondary_click(void);
+extern bool ui_shell_test_pointer_buttons(void);
 extern bool ui_shell_test_selectable_context_menu(void);
 extern bool ui_shell_test_wheel_phase(void);
 extern bool ui_shell_test_modal_present_no_glyph_budget(void);
@@ -7170,6 +7171,7 @@ int main(int argc, char **argv) {
             bool full_keyboard_access = ui_shell_test_full_keyboard_access();
             bool pointer_down_info = ui_shell_test_pointer_down_info();
             bool secondary_click = ui_shell_test_secondary_click();
+            bool pointer_buttons = ui_shell_test_pointer_buttons();
             bool selectable_menu = ui_shell_test_selectable_context_menu();
             bool wheel_phase = ui_shell_test_wheel_phase();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
@@ -7178,7 +7180,7 @@ int main(int argc, char **argv) {
             bool a11y_text = verify_a11y_text();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s selectable_menu=%s wheel_phase=%s modal_budget=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s modal_budget=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
@@ -7189,6 +7191,7 @@ int main(int argc, char **argv) {
                    full_keyboard_access ? "ok" : "FAILED",
                    pointer_down_info ? "ok" : "FAILED",
                    secondary_click ? "ok" : "FAILED",
+                   pointer_buttons ? "ok" : "FAILED",
                    selectable_menu ? "ok" : "FAILED",
                    wheel_phase ? "ok" : "FAILED",
                    modal_budget ? "ok" : "FAILED",
@@ -7196,7 +7199,7 @@ int main(int argc, char **argv) {
                    text_context ? "ok" : "FAILED",
                    a11y_text ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && selectable_menu && wheel_phase && modal_budget && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && modal_budget && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
         }
     }
 #endif

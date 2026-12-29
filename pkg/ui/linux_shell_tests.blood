@@ -4059,6 +4059,14 @@ static void hover(LinuxShell *s) {
     ptr_l.frame(s, s->wl_ptr);
 }
 
+static void click(LinuxShell *s, uint32_t code, bool press, uint32_t button) {
+    HostEvent ev;
+    ptr_l.button(s, s->wl_ptr, 7, 0, code, press ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+    assert(drain_inbox(s, &ev, 1uLL) == 1uLL);
+    assert(ev.kind == (press ? EV_DOWN : EV_UP) && ev.mods == (MOD_SHIFT | (button << UI_BUTTON_SHIFT)));
+    assert(s->head == s->tail);
+}
+
 static void expect_move(LinuxShell *s, uint32_t mods, int32_t x, int32_t y) {
     HostEvent ev;
     assert(drain_inbox(s, &ev, 1uLL) == 1uLL);
@@ -4110,6 +4118,20 @@ int main(void) {
     assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
     ptr_l.leave(&s, s.wl_ptr, 6, s.wl_surf);
     assert(!s.ptr_inside && !s.ptr_down && s.head == s.tail);
+
+    // Each button names itself, and a drag lasts until the last one is up. Side buttons say nothing.
+    hover(&s);
+    expect_move(&s, MOD_SHIFT, 7, 8);
+    click(&s, 0x110u, true, UI_BUTTON_LEFT);
+    click(&s, 0x111u, true, UI_BUTTON_RIGHT);
+    click(&s, 0x110u, false, UI_BUTTON_LEFT);
+    assert(s.ptr_down);
+    click(&s, 0x111u, false, UI_BUTTON_RIGHT);
+    assert(!s.ptr_down);
+    click(&s, 0x112u, true, UI_BUTTON_MIDDLE);
+    click(&s, 0x112u, false, UI_BUTTON_MIDDLE);
+    ptr_l.button(&s, s.wl_ptr, 8, 0, 0x113u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(!s.ptr_down && s.head == s.tail);
 
     // Hiding the window need not wait for the compositor's leave.
     hover(&s);

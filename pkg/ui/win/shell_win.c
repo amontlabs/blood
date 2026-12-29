@@ -282,6 +282,7 @@ typedef struct WinShell {
     bool              in_fullscreen_toggle;
     bool              screen_share_private;
     bool              mouse_tracked;
+    uint8_t           mouse_buttons_down;
     bool              focused;
     bool              has_origin;
     bool              theme_light;
@@ -1204,10 +1205,15 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_KILLFOCUS:
             s->pending_high_surrogate = 0u;
+            s->mouse_buttons_down = 0u;
             if (s->focused) {
                 s->focused = false;
                 (void)push_event_shell(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = mono_ns() });
             }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            s->mouse_buttons_down = 0u;
             return 0;
 
         case WM_MOUSEMOVE: {
@@ -1237,15 +1243,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             s->mouse_tracked = false;
             return 0;
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
-        case WM_LBUTTONDOWN: {
-            SetCapture(hwnd);
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            uint32_t btn = (msg == WM_LBUTTONDOWN) ? UI_BUTTON_LEFT
+                         : (msg == WM_RBUTTONDOWN) ? UI_BUTTON_RIGHT
+                         : UI_BUTTON_MIDDLE;
+            if (s->mouse_buttons_down == 0u || GetCapture() != hwnd) SetCapture(hwnd);
+            s->mouse_buttons_down |= (uint8_t)(1u << btn);
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_DOWN,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -1253,14 +1264,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            uint32_t btn = (msg == WM_LBUTTONUP) ? UI_BUTTON_LEFT
+                         : (msg == WM_RBUTTONUP) ? UI_BUTTON_RIGHT
+                         : UI_BUTTON_MIDDLE;
+            s->mouse_buttons_down &= (uint8_t)~(1u << btn);
+            if (s->mouse_buttons_down == 0u && GetCapture() == hwnd) ReleaseCapture();
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_UP,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -2209,6 +2226,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
     HCURSOR prev_cursor = s->hcursor;
     s->hcursor = arrow;
+    s->mouse_buttons_down = 0u;
     if (!s->headless && s->hwnd && s->hcursor != prev_cursor) SetCursor(arrow);
     UiWinA11y *fresh_a11y = ui_win_a11y_create(s->title, on_a11y_action, s);
     AcquireSRWLockExclusive(&s->a11y_mu);

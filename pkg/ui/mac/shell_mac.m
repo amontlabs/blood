@@ -137,6 +137,8 @@ typedef struct MacShell {
     NSView            *left_drag_sibling;
     // Right-button owner latched at RightMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling, 3 context menu.
     uint8_t            right_mouse_owner;
+    // Middle-button drag owner latched at OtherMouseDown (buttonNumber == 2, main thread only): 0 none, 1 Blood, 2 hosted sibling.
+    uint8_t            middle_drag_owner;
     // Pre-sendEvent inactive state latched for standard-window -[UiMetalView mouseDown:] so
     // AppKit activating the window inside sendEvent: cannot hide an inactive first click.
     bool               has_pending_mouse_down_inactive;
@@ -2253,6 +2255,7 @@ static inline void shell_clear_pointer_latch(MacShell *s) {
     s->left_drag_owner = 0u;
     s->left_drag_sibling = nil;
     s->right_mouse_owner = 0u;
+    s->middle_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->has_pending_mouse_down_inactive = false;
     s->pending_mouse_down_inactive = false;
@@ -2930,7 +2933,8 @@ static bool shell_hit_is_window_chrome(const MacShell *s, NSView *hit_v) {
     (void)e;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
-    if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
+    if (s->left_drag_owner != 0u || s->right_mouse_owner != 0u || s->middle_drag_owner != 0u
+        || ([NSEvent pressedMouseButtons] & 7u) != 0u) return;
     inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
     post_wakeup_event();
 }
@@ -5431,6 +5435,7 @@ static uint64_t blood_ui_poll_impl(
                             dst->left_drag_owner = 0u;
                             dst->left_drag_sibling = nil;
                             dst->right_mouse_owner = 0u;
+                            dst->middle_drag_owner = 0u;
                         }
                         if (t == NSEventTypeLeftMouseDragged && dst->left_drag_owner == 3u) {
                             // Swallowed Ctrl+left-click context menu gesture on a Blood text field.
@@ -5468,7 +5473,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view && !sibling_drag) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             // Forward standard-window motion to AppKit (matching LeftMouseDown/Up and
                             // RightMouse*) so native resize-edge tracking, titlebar hover, and cursor
@@ -5634,7 +5639,7 @@ static uint64_t blood_ui_poll_impl(
                             // drag that ended somewhere else.
                             if (dst->metal_view) {
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 5u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 5u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                                 if (!NSPointInRect(pt, dst->metal_view.bounds)) {
                                     inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
                                 } else {
@@ -5662,7 +5667,7 @@ static uint64_t blood_ui_poll_impl(
                             if (dst->metal_view) {
                                 dst->pointer_on_sibling = false;
                                 NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .mods = translate_mods(e.modifierFlags), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
@@ -5724,7 +5729,7 @@ static uint64_t blood_ui_poll_impl(
                                 // Secondary clicks do not activate the window, so never set UI_MOD_INACTIVE.
                                 inbox_push(dst, (HostEvent){
                                     .kind = 4u,
-                                    .mods = pack_down_mods(e.modifierFlags, 1u, false, e.clickCount),
+                                    .mods = pack_down_mods(e.modifierFlags, UI_BUTTON_RIGHT, false, e.clickCount),
                                     .a = (int32_t)lround(pt.x * inv_ui * 16.0),
                                     .b = (int32_t)lround(pt.y * inv_ui * 16.0),
                                     .t_ns = ts,
@@ -5739,9 +5744,11 @@ static uint64_t blood_ui_poll_impl(
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
                         } else if (dst->right_mouse_owner == 1u && dst->metal_view) {
+                            dst->pointer_on_sibling = false;
                             NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                             inbox_push(dst, (HostEvent){
                                 .kind = 3u,
+                                .mods = translate_mods(e.modifierFlags),
                                 .a = (int32_t)lround(pt.x * inv_ui * 16.0),
                                 .b = (int32_t)lround(pt.y * inv_ui * 16.0),
                                 .t_ns = ts,
@@ -5760,11 +5767,94 @@ static uint64_t blood_ui_poll_impl(
                             NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
                             inbox_push(dst, (HostEvent){
                                 .kind = 5u,
-                                .mods = translate_mods(e.modifierFlags) | (1u << UI_BUTTON_SHIFT),
+                                .mods = translate_mods(e.modifierFlags) | (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT),
                                 .a = (int32_t)lround(pt.x * inv_ui * 16.0),
                                 .b = (int32_t)lround(pt.y * inv_ui * 16.0),
                                 .t_ns = ts,
                             });
+                            if (!NSPointInRect(pt, dst->metal_view.bounds)) {
+                                inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
+                            } else {
+                                dst->pointer_on_sibling = false;
+                            }
+                        }
+                    } else if (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged) {
+                        if (e.buttonNumber != 2) {
+                            bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
+                            if (!over_overlay) {
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                tl_live_poll.in_appkit_send = true;
+                                [NSApp sendEvent:e];
+                                tl_live_poll.in_appkit_send = false;
+                            }
+                        } else if (t == NSEventTypeOtherMouseDown) {
+                            NSView *hit_v = (overlay_active || has_sibling || !dst->is_panel)
+                                ? shell_hit_view(dst, e.locationInWindow) : nil;
+                            bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                            bool hit_sibling = !over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v);
+                            bool hit_chrome = !over_overlay && !hit_sibling && shell_hit_is_window_chrome(dst, hit_v);
+                            if (hit_sibling || hit_chrome) {
+                                dst->middle_drag_owner = 2u;
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                tl_live_poll.in_appkit_send = true;
+                                [NSApp sendEvent:e];
+                                tl_live_poll.in_appkit_send = false;
+                            } else if (dst->metal_view) {
+                                dst->middle_drag_owner = 1u;
+                                dst->pointer_on_sibling = false;
+                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 4u,
+                                    .mods = pack_down_mods(e.modifierFlags, UI_BUTTON_MIDDLE, false, e.clickCount),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
+                            }
+                        } else if (t == NSEventTypeOtherMouseDragged) {
+                            if (dst->middle_drag_owner == 2u) {
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                tl_live_poll.in_appkit_send = true;
+                                [NSApp sendEvent:e];
+                                tl_live_poll.in_appkit_send = false;
+                            } else if (dst->middle_drag_owner == 1u && dst->metal_view) {
+                                dst->pointer_on_sibling = false;
+                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 3u,
+                                    .mods = translate_mods(e.modifierFlags),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
+                            }
+                        } else {
+                            uint8_t owner = dst->middle_drag_owner;
+                            dst->middle_drag_owner = 0u;
+                            if (owner == 2u) {
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                tl_live_poll.in_appkit_send = true;
+                                [NSApp sendEvent:e];
+                                tl_live_poll.in_appkit_send = false;
+                            } else if (owner == 1u && dst->metal_view) {
+                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 5u,
+                                    .mods = translate_mods(e.modifierFlags) | (UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
+                                if (!NSPointInRect(pt, dst->metal_view.bounds)) {
+                                    inbox_push(dst, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = ts });
+                                } else {
+                                    dst->pointer_on_sibling = false;
+                                }
+                            }
                         }
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;
@@ -7732,6 +7822,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->overlay_hits_explicit = false;
     s->left_drag_owner = 0u;
     s->right_mouse_owner = 0u;
+    s->middle_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->has_pending_mouse_down_inactive = false;
     s->pending_mouse_down_inactive = false;
@@ -7803,6 +7894,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 }
 
 #ifdef UI_METAL_TEST
+#include <objc/runtime.h>
 void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_resize, bool sync_next, bool shadow_dirty);
 uint32_t ui_shell_test_flags(uint64_t host);
 uint32_t ui_shell_test_pack_wheel_mods(uint64_t flags, uint64_t phase, uint64_t momentum_phase, bool precise);
@@ -11100,6 +11192,169 @@ bool ui_shell_test_secondary_click(void) {
 
 // Posts one secondary click (right button, or Ctrl+left-click) at view-local `(vx, vy)` and
 // returns the events it leaves for Blood.
+// Real NSEvents handed to blood_ui_poll in place of the AppKit queue. Posting them would lose a
+// CGEvent-backed event's window, position and button number.
+static NSMutableArray<NSEvent *> *g_test_event_feed;
+
+@interface NSApplication (UiTestEventFeed)
+@end
+@implementation NSApplication (UiTestEventFeed)
+- (NSEvent *)uiTest_nextEventMatchingMask:(NSEventMask)mask untilDate:(NSDate *)until
+                                   inMode:(NSRunLoopMode)mode dequeue:(BOOL)dequeue {
+    if (g_test_event_feed.count == 0u) {
+        return [self uiTest_nextEventMatchingMask:mask untilDate:until inMode:mode dequeue:dequeue];
+    }
+    NSEvent *e = g_test_event_feed.firstObject;
+    if (dequeue) [g_test_event_feed removeObjectAtIndex:0u];
+    return e;
+}
+@end
+
+static void test_swap_event_feed(void) {
+    method_exchangeImplementations(
+        class_getInstanceMethod([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:)),
+        class_getInstanceMethod([NSApplication class], @selector(uiTest_nextEventMatchingMask:untilDate:inMode:dequeue:)));
+}
+
+// Polls h once over events alone and keeps what the pointer did: EV_MOVE, EV_DOWN, EV_UP, EV_SCROLL.
+static size_t test_feed_pointer(uint64_t h, NSArray<NSEvent *> *events, HostEvent *out, size_t cap) {
+    HostEvent got[16];
+    g_test_event_feed = [events mutableCopy];
+    test_swap_event_feed();
+    uint64_t n = blood_ui_poll(h, 0uLL, got, 16uLL);
+    test_swap_event_feed();
+    bool consumed = g_test_event_feed.count == 0u;
+    g_test_event_feed = nil;
+    size_t kept = 0u;
+    for (uint64_t i = 0uLL; consumed && i < n && kept < cap; i++) {
+        if (got[i].kind >= 3u && got[i].kind <= 6u) out[kept++] = got[i];
+    }
+    return kept;
+}
+
+static NSEvent *test_button_event(NSWindow *win, NSEventType type, int64_t button, NSPoint at, NSEventModifierFlags flags) {
+    NSEvent *e = [NSEvent mouseEventWithType:type location:at modifierFlags:flags timestamp:0.0
+                                windowNumber:win.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1.0];
+    // Only the CGEvent can name a button past the right one.
+    CGEventRef cg = e.CGEvent ? CGEventCreateCopy(e.CGEvent) : NULL;
+    if (!cg) return nil;
+    CGEventSetIntegerValueField(cg, kCGMouseEventButtonNumber, button);
+    NSEvent *made = [NSEvent eventWithCGEvent:cg];
+    CFRelease(cg);
+    return (made.window == win && made.buttonNumber == button) ? made : nil;
+}
+
+static NSWindow *test_open_pointer_window(uint64_t *host, NSView **view) {
+    static const char title[] = "pointer-events";
+    uint64_t h = blood_ui_open(320, 200, (const uint8_t *)title, sizeof(title) - 1,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+    *host = h;
+    BORROW_SHELL(s, h);
+    if (!s || !s->window || !s->metal_view) return nil;
+    s->window.alphaValue = 0.0;
+    [s->window setFrameOrigin:NSMakePoint(-20000.0, -20000.0)];
+    [s->window orderBack:nil];
+    *view = s->metal_view;
+    return s->window;
+}
+
+@interface UiMiddleClickSiblingProbe : NSView
+@property (nonatomic, assign) int seen;
+@end
+@implementation UiMiddleClickSiblingProbe
+- (void)otherMouseDown:(NSEvent *)event { (void)event; self.seen += 1; }
+- (void)otherMouseDragged:(NSEvent *)event { (void)event; self.seen += 10; }
+- (void)otherMouseUp:(NSEvent *)event { (void)event; self.seen += 100; }
+@end
+
+// Presses, drags and releases each button with modifiers held, inside and outside the view.
+bool ui_shell_test_pointer_buttons(void) {
+    if (![NSThread isMainThread]) return false;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        uint64_t h = 0uLL;
+        NSView *mv = nil;
+        NSWindow *win = test_open_pointer_window(&h, &mv);
+        bool ok = win != nil && async_wake_clear_inbox(h);
+        NSPoint (^winPt)(CGFloat, CGFloat) = ^NSPoint(CGFloat vx, CGFloat vy) {
+            return [mv convertPoint:NSMakePoint(vx, vy) toView:nil];
+        };
+        const NSEventModifierFlags held = NSEventModifierFlagShift | NSEventModifierFlagOption;
+        const uint32_t held_mods = UI_MOD_SHIFT | UI_MOD_OPT;
+        const struct { NSEventType down, drag, up; uint32_t button; } gestures[] = {
+            { NSEventTypeRightMouseDown, NSEventTypeRightMouseDragged, NSEventTypeRightMouseUp, UI_BUTTON_RIGHT },
+            { NSEventTypeOtherMouseDown, NSEventTypeOtherMouseDragged, NSEventTypeOtherMouseUp, UI_BUTTON_MIDDLE },
+        };
+        HostEvent got[8] = { 0 };
+        for (size_t g = 0u; ok && g < 2u; g++) {
+            uint32_t button = gestures[g].button;
+            uint32_t button_bits = button << UI_BUTTON_SHIFT;
+            NSEvent *down = test_button_event(win, gestures[g].down, button, winPt(40.0, 60.0), held);
+            NSEvent *drag = test_button_event(win, gestures[g].drag, button, winPt(70.0, 90.0), held);
+            NSEvent *up = test_button_event(win, gestures[g].up, button, winPt(70.0, 90.0), held);
+            NSEvent *up_outside = test_button_event(win, gestures[g].up, button, winPt(-30.0, 90.0), held);
+            if (!down || !drag || !up || !up_outside) { ok = false; break; }
+            size_t n = test_feed_pointer(h, @[down, drag, up], got, 8u);
+            ok = n == 3u
+                && got[0].kind == 4u && (got[0].mods & UI_BUTTON_MASK) == button_bits && (got[0].mods & 0xFu) == held_mods
+                && got[0].a == 40 * 16 && got[0].b == 60 * 16
+                && got[1].kind == 3u && got[1].mods == held_mods && got[1].a == 70 * 16 && got[1].b == 90 * 16
+                && got[2].kind == 5u && got[2].mods == (held_mods | button_bits) && got[2].a == 70 * 16;
+            // A release outside the view also moves the pointer off everything.
+            n = ok ? test_feed_pointer(h, @[down, up_outside], got, 8u) : 0u;
+            ok = n == 3u && got[1].kind == 5u && got[1].mods == (held_mods | button_bits) && got[1].a == -30 * 16
+                && got[2].kind == 3u && got[2].a == -16 && got[2].b == -16;
+            // A drag or release with no press here belongs to someone else.
+            ok = ok && test_feed_pointer(h, @[drag, up], got, 8u) == 0u;
+            if (!ok) fprintf(stderr, "pointer_buttons failed: button %u n=%zu\n", button, n);
+        }
+        if (ok) {
+            NSEvent *move = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:winPt(20.0, 70.0)
+                modifierFlags:held timestamp:0.0 windowNumber:win.windowNumber context:nil eventNumber:2 clickCount:0 pressure:0.0];
+            NSEvent *up = test_button_event(win, NSEventTypeLeftMouseUp, 0, winPt(20.0, 70.0), held);
+            size_t n = up ? test_feed_pointer(h, @[move, up], got, 8u) : 0u;
+            ok = n == 2u && got[0].kind == 3u && got[0].mods == held_mods && got[1].kind == 5u && got[1].mods == held_mods;
+            if (!ok) fprintf(stderr, "pointer_buttons failed: left move/up modifiers n=%zu\n", n);
+        }
+        if (ok) {
+            NSEvent *back = test_button_event(win, NSEventTypeOtherMouseDown, 3, winPt(40.0, 60.0), 0);
+            ok = back && test_feed_pointer(h, @[back], got, 8u) == 0u;
+            if (!ok) fprintf(stderr, "pointer_buttons failed: a side button reached the inbox\n");
+        }
+        if (ok) {
+            // A hosted sibling keeps its whole middle-button gesture, even once dragged off it.
+            UiMiddleClickSiblingProbe *sib = [[UiMiddleClickSiblingProbe alloc]
+                initWithFrame:[win.contentView convertRect:NSMakeRect(200.0, 60.0, 80.0, 60.0) fromView:mv]];
+            [win.contentView addSubview:sib positioned:NSWindowAbove relativeTo:mv];
+            NSEvent *down = test_button_event(win, NSEventTypeOtherMouseDown, 2, winPt(220.0, 80.0), 0);
+            NSEvent *drag = test_button_event(win, NSEventTypeOtherMouseDragged, 2, winPt(40.0, 80.0), 0);
+            NSEvent *up = test_button_event(win, NSEventTypeOtherMouseUp, 2, winPt(40.0, 80.0), 0);
+            size_t n = (down && drag && up) ? test_feed_pointer(h, @[down, drag, up], got, 8u) : 1u;
+            [sib removeFromSuperview];
+            ok = n == 0u && sib.seen == 111;
+            if (!ok) fprintf(stderr, "pointer_buttons failed: sibling n=%zu seen=%d\n", n, sib.seen);
+        }
+        if (ok) {
+            // Losing key focus or being adopted forgets a held middle button.
+            NSEvent *down = test_button_event(win, NSEventTypeOtherMouseDown, 2, winPt(40.0, 60.0), 0);
+            NSEvent *drag = test_button_event(win, NSEventTypeOtherMouseDragged, 2, winPt(70.0, 90.0), 0);
+            (void)test_feed_pointer(h, @[down], got, 8u);
+            [win.delegate windowDidResignKey:[NSNotification notificationWithName:NSWindowDidResignKeyNotification object:win]];
+            bool resigned = test_feed_pointer(h, @[drag], got, 8u) == 0u;
+            (void)test_feed_pointer(h, @[down], got, 8u);
+            bool adopted = blood_ui_adopt(h) == h && test_feed_pointer(h, @[drag], got, 8u) == 0u;
+            ok = resigned && adopted;
+            if (!ok) fprintf(stderr, "pointer_buttons failed: latch resigned=%d adopted=%d\n", resigned, adopted);
+        }
+        [win orderOut:nil];
+        if (h) {
+            (void)async_wake_clear_inbox(h);
+            blood_ui_close(h);
+        }
+        return ok;
+    }
+}
+
 static uint64_t post_secondary_click(
     uint64_t h, NSWindow *win, NSView *mv, CGFloat vx, CGFloat vy, bool ctrl_left,
     HostEvent *out, uint64_t cap

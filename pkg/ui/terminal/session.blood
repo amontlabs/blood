@@ -118,8 +118,6 @@ pub enum PaneAction {
     Apc(std.bytes.Bytes),
 }
 
-/// Maximum encoded base64 length accepted for iTerm2 OSC 1337 `Copy=` payloads (~768 KiB decoded).
-priv const se_MAX_ITERM2_COPY_B64_BYTES: u64 = 1_048_576u64
 
 /// Complete state of one terminal pane.
 pub struct PaneState {
@@ -1198,25 +1196,6 @@ priv fn se_format_osc_color_reply(cmd: u64, c: Srgb, term: vt.OscTerminator) -> 
     b
 }
 
-priv fn se_decode_b64_utf8_bounded(raw: str, max_b64: u64) -> Option<str> {
-    if raw.len() == 0u64 {
-        return .Some("")
-    }
-    if raw.len() > max_b64 {
-        return .None
-    }
-    try {
-        let bytes: Vec<u8> = std.enc.base64_decode_vec_with(
-            std.bytes.of_str(raw).view_of(),
-            std.enc.Base64.Standard,
-            std.enc.Base64Mode.Lenient,
-        )?
-        .Some(std.bytes.to_str(bytes.view_of())?)
-    } catch {
-        std.Malformed { .. } => .None
-    }
-}
-
 priv fn targets_system_clipboard(selection: str) -> bool {
     if selection.len() == 0 { return true }
     let bytes: [u8] = selection
@@ -1226,15 +1205,11 @@ priv fn targets_system_clipboard(selection: str) -> bool {
     false
 }
 
-/// Strictly decodes an OSC 52 RFC 4648 standard base64 payload directly from `[u8]` after
-/// enforcing `max_b64`. Empty input returns `.Some("")` so explicit `OSC 52;c;` clears the
-/// clipboard (matching `OSC 1337;Copy` and `WindowHost.clipboard_write`); invalid base64 or
-/// non-UTF-8 bytes return `.None` and are dropped.
-priv fn decode_osc52_utf8(raw: [u8], max_b64: u64) -> Option<str> {
-    if raw.len() > max_b64 { return .None }
-    if raw.len() == 0 { return .Some("") }
+/// Decodes an `OSC 52` or `OSC 1337;Copy` payload. Empty input returns `.Some("")` so an explicit
+/// `OSC 52;c;` clears the clipboard; invalid base64 and non-UTF-8 text return `.None`.
+priv fn decode_clipboard_text(raw: [u8]) -> Option<str> {
+    let .Some(bytes) = vt.osc_ext_decode_base64(raw) else { return .None }
     try {
-        let bytes = std.enc.base64_decode_vec_with(raw, .Standard, .Strict)?
         .Some(std.bytes.to_str(bytes.view_of())?)
     } catch {
         std.Malformed { .. } => .None,
@@ -1340,7 +1315,7 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                     actions.push(PaneAction.CwdChanged(dir))
                 }
                 .Copy(b64) => {
-                    if se_decode_b64_utf8_bounded(b64, se_MAX_ITERM2_COPY_B64_BYTES) is .Some(text) {
+                    if decode_clipboard_text(b64) is .Some(text) {
                         actions.push(PaneAction.CopyText(move text))
                     }
                 }
@@ -1350,7 +1325,7 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
             match move data {
                 .Some(b64_bytes) => {
                     if targets_system_clipboard(selection) {
-                        if decode_osc52_utf8(b64_bytes.view_of(), vt.MAX_OSC_BYTES) is .Some(text) {
+                        if decode_clipboard_text(b64_bytes.view_of()) is .Some(text) {
                             actions.push(.CopyText(move text))
                         }
                     } else {

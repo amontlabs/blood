@@ -212,8 +212,7 @@ pub fn Parser.new() -> Parser {
 pub fn Parser.reset(mut p: Parser) {
     p.state = .Ground
     p.csi.clear()
-    p.osc_buf.clear()
-    p.osc_overflow = false
+    p.osc_clear()
     p.str_clear()
     p.utf8_cp = 0u32
     p.utf8_need = 0u8
@@ -221,14 +220,49 @@ pub fn Parser.reset(mut p: Parser) {
     p.utf8_hi = 0xBFu8
 }
 
+/// Bytes read to find an OSC command: every bulk command and its `;` fit in five.
+priv const OSC_COMMAND_SCAN_BYTES: u64 = 8
+
+/// Payload limit for the OSC whose bytes so far are `head` followed by `tail` (a chunk can
+/// split the command). The scan is bounded, so a long run of leading zeros cannot make every
+/// push reread the payload.
+priv fn osc_payload_limit(head: [u8], tail: [u8]) -> u64 {
+    let cmd: u64 = 0
+    for i in 0..OSC_COMMAND_SCAN_BYTES {
+        let b = if i < head.len() {
+            head[i]
+        } else if i - head.len() < tail.len() {
+            tail[i - head.len()]
+        } else {
+            break
+        }
+        if b == ';' { return osc_max_bytes_for_cmd(cmd) }
+        if b < '0' || b > '9' { break }
+        cmd = cmd * 10 + (b - '0').to_u64()
+    }
+    MAX_OSC_BYTES
+}
+
+/// Reset OSC capture, releasing backing storage above 64 KiB after a bulk payload.
+@inline(always)
+pub fn Parser.osc_clear(mut p: Parser) {
+    if p.osc_buf.cap() > PARSER_STR_SHRINK_CAP {
+        p.osc_buf = std.bytes.Bytes.new()
+    } else {
+        p.osc_buf.clear()
+    }
+    p.osc_overflow = false
+}
+
 /// Push one byte into the capped OSC buffer; oversized payloads remain synchronized
 /// until `BEL`/`ST` and mark `osc_overflow` so truncated payloads are ignored.
 @inline(always)
 pub fn Parser.osc_push(mut p: Parser, b: u8) {
     if p.osc_overflow { return }
-    if p.osc_buf.len() >= MAX_OSC_BYTES {
+    let len: u64 = p.osc_buf.len()
+    if len >= MAX_OSC_BYTES && len >= osc_payload_limit(p.osc_buf.view_of(), b"") {
+        p.osc_clear()
         p.osc_overflow = true
-        p.osc_buf.clear()
         return
     }
     p.osc_buf.push_byte(b)

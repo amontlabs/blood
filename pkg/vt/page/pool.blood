@@ -2,13 +2,25 @@
 /// Both tables stay empty (zero heap allocations) on plain ASCII/SGR pages.
 namespace vt
 
-/// Maximum OSC payload / hyperlink URI length accepted (matches 16 KiB cap).
+/// Default OSC payload / hyperlink URI limit (16 KiB). `Terminal.feed` counts every byte
+/// between `ESC ]` and the terminator, including the `<cmd>;` prefix.
 pub const MAX_OSC_BYTES: u64 = 16384u64
+/// Limit for the bulk transfer OSCs 52, 1337, and 5522 (1 MiB, counted the same way).
+pub const MAX_LARGE_OSC_BYTES: u64 = 1_048_576u64
 pub const MAX_HYPERLINK_ID_BYTES: u64 = 1024u64
 pub const MAX_GRAPHEME_SCALARS: u64 = 16u64
 pub const MAX_PAGE_GRAPHEMES: u64 = 65535u64
 pub const MAX_PAGE_LINKS: u64 = 4096u64
 pub const MAX_PAGE_LINK_BYTES: u64 = 1_048_576u64
+
+/// Maximum OSC payload bytes accepted for command `cmd`.
+@inline(always)
+pub fn osc_max_bytes_for_cmd(cmd: u64) -> u64 {
+    match cmd {
+        52u64 | 1337u64 | 5522u64 => MAX_LARGE_OSC_BYTES,
+        _ => MAX_OSC_BYTES,
+    }
+}
 
 @derive(Copy, Eq)
 priv struct GraphemeSpan {

@@ -307,8 +307,8 @@ pub enum OscExtEvent {
     Font { op: FontOp, term: OscTerminator },
     /// `OSC 52 ; Pc ; Pd` clipboard write or query. `selection` is empty (default) or up to
     /// 12 xterm selection bytes (`c`, `p`, `q`, `s`, `0`..`7`). `data` is `.None` for a `?`
-    /// query, or `.Some(raw)` containing validated strict RFC 4648 standard base64 bytes
-    /// (empty `.Some` represents an explicit `OSC 52;Pc;` clear; bounded by `MAX_OSC_BYTES`).
+    /// query, or `.Some(raw)` containing base64 bytes that `osc_ext_decode_base64` accepts
+    /// (empty `.Some` represents an explicit `OSC 52;Pc;` clear; bounded by `MAX_LARGE_OSC_BYTES`).
     Clipboard { selection: str, data: Option<std.bytes.Bytes>, term: OscTerminator },
     /// `OSC 9 ; 4 ; state [; progress]` progress indicator (emitted via `Terminal` dispatch).
     /// `progress` is clamped to `0..=100`, `.None` when omitted or empty (`9;4;st` / `9;4;st;`),
@@ -1270,7 +1270,7 @@ pub fn osc_ext_parse_kitty_notif(rest: [u8]) -> Option<KittyNotification> {
 ///
 /// Command names are matched ASCII case-insensitively (matching `iterm2.zig`).
 /// Only `Copy=:<b64>` (colon-prefixed, non-empty, not `?`) and non-empty
-/// `CurrentDir=<value>` are accepted; all other keys return `.None`.
+/// `CurrentDir=<value>` (at most `MAX_OSC_BYTES`) are accepted; all other keys return `.None`.
 pub fn osc_ext_parse_iterm2(rest: [u8]) -> Option<Iterm2Command> {
     let n: u64 = rest.len()
     if n == 0u64 { return .None }
@@ -1288,6 +1288,7 @@ pub fn osc_ext_parse_iterm2(rest: [u8]) -> Option<Iterm2Command> {
         return .Some(.Copy(move s))
     }
     if ox_eq_ascii_ci(key, b"CurrentDir") {
+        if val.len() > MAX_OSC_BYTES { return .None }
         let .Some(s) = ox_to_str_opt(val) else { return .None }
         return .Some(.CurrentDir(move s))
     }
@@ -1875,32 +1876,51 @@ priv fn is_osc52_selection(bytes: [u8]) -> bool {
     true
 }
 
-/// Validates strict RFC 4648 standard base64 (including `=` padding and zero unused padding
-/// bits) without heap allocation by streaming 256-byte blocks through `std.enc.base64_decode_into`.
-priv fn is_strict_base64(bytes: [u8]) -> bool {
-    let n = bytes.len()
-    if n == 0 { return true }
-    if (n & 3) != 0 { return false }
-    let scratch: [u8; 192] = [0u8; 192]
-    let off: u64 = 0
-    while off < n {
-        let end = std.num.min<u64>(off + 256, n)
-        // Padding is only legal in the final 4-byte quantum of the whole payload.
-        if end < n && bytes[end - 1] == '=' { return false }
-        let ok = try {
-            let _ = std.enc.base64_decode_into(bytes[off..end], .Standard, mut scratch)?
-            true
-        } catch {
-            std.Malformed { .. } => false,
+@inline(always)
+priv fn is_base64_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Checks that `osc_ext_decode_base64` accepts `bytes`, without allocating.
+priv fn is_osc_base64(bytes: [u8]) -> bool {
+    let digits: u64 = 0
+    let padding: u64 = 0
+    for b in bytes {
+        if is_base64_space(b) { continue }
+        if b == '=' {
+            padding += 1
+            continue
         }
-        if !ok { return false }
-        off = end
+        let is_digit = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+        if !is_digit || padding > 0 { return false }
+        digits += 1
     }
-    true
+    match digits & 3 {
+        0 => padding == 0,
+        1 => false,
+        partial => padding == 0 || padding == 4 - partial,
+    }
+}
+
+/// Decodes a clipboard payload: standard base64, padded or not, with ASCII spaces, TAB, CR, and
+/// LF ignored and unused trailing bits not checked, as terminals commonly accept. Any other byte,
+/// misplaced or wrong padding, or a dangling single digit returns `.None`.
+pub fn osc_ext_decode_base64(raw: [u8]) -> Option<Vec<u8>> {
+    if !is_osc_base64(raw) { return .None }
+    let spaced = for b in raw { if is_base64_space(b) { break true } } else { false }
+    let compact = std.bytes.Bytes.new()
+    if spaced {
+        compact.reserve(raw.len())
+        for b in raw { if !is_base64_space(b) { compact.push_byte(b) } }
+    }
+    try {
+        .Some(std.enc.base64_decode_vec_with(if spaced { compact.view_of() } else { raw }, .Standard, .Lenient)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
 }
 
 priv fn parse_osc52(rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
-    if rest.len() > MAX_OSC_BYTES { return .None }
     let semi = ox_find_byte(rest, 0, ';')
     if semi >= rest.len() { return .None }
     let sel_bytes = rest[..semi]
@@ -1911,7 +1931,7 @@ priv fn parse_osc52(rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
     } else if payload.len() == 0 {
         .Some(std.bytes.Bytes.new())
     } else {
-        if !is_strict_base64(payload) { return .None }
+        if !is_osc_base64(payload) { return .None }
         let out = std.bytes.Bytes.with_capacity(payload.len())
         out.push_bytes(payload)
         .Some(move out)
@@ -1968,10 +1988,10 @@ pub fn osc_ext_handles_cmd(cmd: u64) -> bool {
 }
 
 /// Dispatch an extended OSC command (`rest` is the slice after the leading `cmd;`).
-/// Rejects `rest` longer than `MAX_OSC_BYTES` before allocating so direct callers share
-/// the `Terminal` parser's ceiling.
+/// Rejects `rest` longer than `osc_max_bytes_for_cmd(cmd)` before allocating so direct callers
+/// share the `Terminal` parser's ceiling.
 pub fn osc_ext_parse(cmd: u64, rest: [u8], term: OscTerminator) -> Option<OscExtEvent> {
-    if rest.len() > MAX_OSC_BYTES { return .None }
+    if rest.len() > osc_max_bytes_for_cmd(cmd) { return .None }
     match cmd {
         17u64 => ox_parse_sel_color(.Background, rest, term),
         19u64 => ox_parse_sel_color(.Foreground, rest, term),

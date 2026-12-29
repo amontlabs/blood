@@ -1075,3 +1075,66 @@ test "a generic APC of exactly 256 KiB is delivered, one byte more is dropped, a
         }
     }
 }
+
+/// `ESC ] <prefix>` padded with `fill` to `size` payload bytes, then BEL and `ok`.
+priv fn osc_wire(prefix: str, fill: u8, size: u64) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.with_capacity(size + 8)
+    wire.push_str("\x1b]")
+    wire.push_str(prefix)
+    for _ in prefix.len()..size { wire.push_byte(fill) }
+    wire.push_str("\x07ok")
+    wire
+}
+
+/// Payload bytes carried by a bulk OSC event, or 0 for any other event.
+priv fn bulk_osc_len(event: Event) -> u64 {
+    match event {
+        .OscExt(.Clipboard { data: .Some(raw), .. }) => raw.len(),
+        .OscExt(.Iterm2(.Copy(encoded))) => encoded.len(),
+        .OscExt(.KittyClipboard { clipboard: KittyClipboard { payload: .Some(raw), .. }, .. }) => raw.len(),
+        _ => 0,
+    }
+}
+
+test "OSC 52, 1337, and 5522 accept exactly 1 MiB, drop one byte more, and recover, at every prefix split" {
+    let prefixes: [str; 3] = ["52;c;", "1337;Copy=:", "5522;type=wdata:mime=dGV4dA==;"]
+    for prefix in prefixes {
+        let exact = osc_wire(prefix, 'A', MAX_LARGE_OSC_BYTES)
+        let over = osc_wire(prefix, 'A', MAX_LARGE_OSC_BYTES + 1)
+        for split in 0..=8 {
+            let t = pw_term(2, 16, .Disabled)
+            t.feed(exact.view_of()[..split])
+            t.feed(exact.view_of()[split..])
+            let events = pw_drain(mut t)
+            assert events.len() == 1
+            assert bulk_osc_len(events[0]) == MAX_LARGE_OSC_BYTES - prefix.len()
+
+            t.feed(over.view_of()[..split])
+            t.feed(over.view_of()[split..])
+            assert pw_drain(mut t).len() == 0
+            assert t.row_text(0) == "okok"
+        }
+    }
+}
+
+test "bulk OSCs fed byte by byte pass 16 KiB, and other commands stop there" {
+    let t = pw_term(2, 16, .Disabled)
+    let size = MAX_OSC_BYTES + 5
+    for prefix in ["52;c;", "1337;Copy=:", "5522;type=wdata;"] {
+        pw_feed_by_one(mut t, osc_wire(prefix, 'A', size).view_of())
+        let events = pw_drain(mut t)
+        assert events.len() == 1
+        assert bulk_osc_len(events[0]) == size - prefix.len()
+    }
+    t.feed_str("\x1b]2;Kept\x07\x1b]7;/kept\x07")
+    let _ = pw_drain(mut t)
+    // Leading zeros push the command past the scanned prefix, so the default limit applies.
+    for prefix in ["2;", "72;", "5113;", "1337;CurrentDir=", "0000000000052;c;"] {
+        let wire = osc_wire(prefix, 'A', size + prefix.len())
+        t.feed(wire.view_of())
+        pw_feed_by_one(mut t, wire.view_of())
+        assert pw_drain(mut t).len() == 0
+    }
+    assert t.title() == "Kept"
+    assert t.cwd() == "/kept"
+}

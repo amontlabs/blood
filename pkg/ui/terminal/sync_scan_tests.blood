@@ -1,4 +1,4 @@
-/// End-to-end tests for deferred DEC 2026 pre-scan precision (`se_may_enable_sync_output`):
+/// End-to-end tests for deferred synchronized-output pre-scan precision (`may_enable_sync_output`):
 /// verifies split non-private CSI sequences (e.g. SGR) do not prematurely flush a pending
 /// snapshot, while split DEC 2026 (`CSI ? ... 2026 ... h`) always flushes the pre-hold frame.
 namespace ui.terminal
@@ -126,4 +126,35 @@ test "feed_deferred flushes pre-hold snapshot across every split point of DEC 20
     sst_assert_split_flushes("", "foo?202\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
     sst_assert_split_flushes("", "foo?2026x\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
     sst_assert_split_flushes("", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1b[?2026h", "\x1b[2J\x1b[Hhidden")
+}
+
+test "feed_deferred flushes the pre-hold snapshot at every split of legacy DCS = 1 s" {
+    for wire in ["\x1bP=1s\x1b\\", "\x1bP=01s\x1b\\", "\x1bP=\x071\x7fs\x1b\\", "\x1bP=1sbody\x1b\\"] {
+        for split in 0..wire.len() {
+            sst_assert_split_flushes(std.bytes.to_str(wire[..split]) ?? "", std.bytes.to_str(wire[split..]) ?? "", "\x1b[2J\x1b[Hhidden")
+        }
+    }
+}
+
+test "the DCS sync scan agrees with the parser on every sequence and split" {
+    let sequences: [str; 18] = [
+        "\x1bP=1s\x1b\\", "\x1bP=01s\x1b\\", "\x1bP=0000001s\x1b\\", "\x1bP=1\x0as\x1b\\",
+        "\x1bP=2s\x1b\\", "\x1bP=11s\x1b\\", "\x1bP=65537s\x1b\\", "\x1bP=s\x1b\\",
+        "\x1bP=1;s\x1b\\", "\x1bP=1;2s\x1b\\", "\x1bP=1 s\x1b\\", "\x1bP1s\x1b\\",
+        "\x1bP?1s\x1b\\", "\x1bP=1s\x18\x1b\\", "\x1bP=1s\x1bc\x1b\\", "\x1bP=\x1bP=1s\x1b\\",
+        "\x1bP=1s\x1b\x1bP=1s\x1b\\", "P=1s\\ text \x1b[=1s\x1b\\",
+    ]
+    let begins: u64 = 0
+    for wire in sequences {
+        for split in 0..wire.len() {
+            let term = vt.Terminal.new(4, 20)
+            term.feed(wire[..split])
+            if term.modes().sync_output { continue }
+            let predicted = may_begin_dcs_sync(term.parser, wire[split..])
+            term.feed(wire[split..])
+            assert predicted == term.modes().sync_output
+            if predicted { begins += 1 }
+        }
+    }
+    assert begins > 0
 }

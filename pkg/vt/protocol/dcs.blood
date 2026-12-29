@@ -22,11 +22,14 @@ pub enum DcsKind {
     Decrqss,
     TmuxControl,
     Sixel,
+    SyncOutputBegin,
+    SyncOutputEnd,
 }
 
-/// Summary of the leading parameter, intermediate, and final bytes of a DCS hook.
+/// Summary of the private marker and leading parameter, intermediate, and final bytes of a DCS hook.
 @derive(Copy, Eq, Hash, Show)
 pub struct DcsHeader {
+    pub private_prefix: u8 = 0u8,
     pub param0: u16,
     pub param_len: u8,
     pub inter0: u8,
@@ -35,8 +38,17 @@ pub struct DcsHeader {
 }
 
 /// Classify a DCS introducer into `TmuxControl` (`DCS 1000 p`), `Xtgettcap`
-/// (`DCS + q`), `Decrqss` (`DCS $ q`), `Sixel` (`DCS [P1;P2;P3] q`, `inter_len == 0`), or `Ignore`.
+/// (`DCS + q`), `Decrqss` (`DCS $ q`), `Sixel` (`DCS [P1;P2;P3] q`, `inter_len == 0`),
+/// `SyncOutputBegin` / `SyncOutputEnd` (`DCS = 1 s` / `DCS = 2 s`), or `Ignore`.
 pub fn dcs_classify(h: DcsHeader) -> DcsKind {
+    if h.private_prefix != 0 {
+        if h.private_prefix != '=' || h.inter_len != 0 || h.param_len != 1 || h.final_b != 's' { return .Ignore }
+        return match h.param0 {
+            1 => .SyncOutputBegin,
+            2 => .SyncOutputEnd,
+            _ => .Ignore,
+        }
+    }
     if h.inter_len == 0u8 && h.param_len == 1u8 && h.param0 == 1000u16 && h.final_b == 'p' {
         .TmuxControl
     } else if h.inter_len == 0u8 && h.param_len <= 3u8 && h.final_b == 'q' {

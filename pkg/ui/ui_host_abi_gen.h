@@ -199,6 +199,10 @@ extern uint64_t blood_ui_rearm_fd(uint64_t watch);
 extern uint64_t blood_ui_unwatch_fd(uint64_t watch);
 extern uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features_ptr, uint64_t features_len);
 extern uint64_t blood_ui_system_dark(void);
+extern uint64_t blood_ui_embed_webview_sync(uint64_t host, uint64_t id, const uint8_t *url_ptr, uint64_t url_len, float x, float y, float w, float h, uint64_t visible);
+extern uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t id, uint32_t op);
+extern uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t id);
+extern uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t id, uint8_t *out_ptr, uint64_t out_len);
 
 #ifdef __cplusplus
 }

@@ -206,6 +206,58 @@ pub fn system_dark() -> Option<ui.tokens.Theme> needs { ui.WindowHost } {
     }
 }
 
+/// Shows web view `id` (nonzero) at `(x, y, w, h)` logical points from the window's top left,
+/// mounting it on first use. Call it again to move, hide, or navigate it.
+///
+/// `url` must be `http:`, `https:`, or `about:`; `""` keeps the current page, and repeating a URL
+/// does not reload it. Base content paints under the web view and overlays paint over it. Returns
+/// `false`, with nothing mounted or changed, when `url` is refused, the window is closed or
+/// headless, 16 web views are open, or the host is not macOS.
+pub fn Window.embed_webview_sync(
+    sh: ui.Window,
+    id: u64,
+    url: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    visible: bool,
+) -> bool needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host == 0u64 || id == 0u64 { return false }
+    let bytes = ui.engine.shell_bytes(url)
+    ui.WindowHost.embed_webview_sync(host, id, bytes.view_of(), x, y, w, h, ui.engine.shell_flag(visible)) == 1u64
+}
+
+/// Runs `op` (`WEBVIEW_NAV_*`) on web view `id`; false when it is absent or has no page to go to.
+pub fn Window.embed_webview_nav(sh: ui.Window, id: u64, op: u8) -> bool needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    host != 0u64 && ui.WindowHost.embed_webview_nav(host, id, op.to_u32()) == 1u64
+}
+
+/// Removes web view `id`, or every web view of the window when `id` is `0`. Closing the window
+/// removes them too.
+pub fn Window.embed_webview_close(sh: ui.Window, id: u64) needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host != 0u64 {
+        let _ = ui.WindowHost.embed_webview_close(host, id)
+    }
+}
+
+/// The URL web view `id` shows now, after links and redirects; `""` when there is none.
+pub fn Window.embed_webview_url(sh: ui.Window, id: u64) -> str needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host == 0u64 { return "" }
+    provide { std.mem.Arena } {
+        let empty: [u8] = std.slice.new<u8>(0, 0)
+        let len = ui.WindowHost.embed_webview_url(host, id, mut empty)
+        if len == 0u64 { return "" }
+        let out: [u8] = std.slice.new<u8>(len, 0)
+        if ui.WindowHost.embed_webview_url(host, id, mut out) != len { return "" }
+        std.text.from_utf8_lossy(out)
+    }
+}
+
 /// Sets the window stacking level (`WindowLevel`); false when closed or rejected.
 @budget(max_heap_allocs: 0)
 pub fn Window.set_window_level(mut sh: ui.Window, level: ui.WindowLevel) -> bool needs { ui.WindowHost } {

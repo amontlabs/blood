@@ -1,7 +1,7 @@
 // Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 61
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiTextContext, UiLiveEventFn, and all 61 blood_ui_*
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiTextContext, UiLiveEventFn, and all 65 blood_ui_*
 // prototypes come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -262,6 +262,12 @@
 #define UI_DISPLAY_IS_PRIMARY      2u
 #define UI_DISPLAY_TOP_LEFT_ORIGIN 4u
 
+// Navigation opcodes for blood_ui_embed_webview_nav (pkg/ui/host/abi.blood's WEBVIEW_NAV_*).
+#define UI_WEBVIEW_NAV_BACK    0u
+#define UI_WEBVIEW_NAV_FORWARD 1u
+#define UI_WEBVIEW_NAV_RELOAD  2u
+#define UI_WEBVIEW_NAV_STOP    3u
+
 // Capabilities.bits flags (pkg/ui/host_abi.blood's CAP_*), returned by blood_ui_capabilities().
 #ifndef UI_CAP_DEFINES
 #define UI_CAP_DEFINES
@@ -282,7 +288,7 @@
 #define UI_CAP_IME               (1uLL << 14)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (61 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (65 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -308,6 +314,10 @@
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
 // - blood_ui_system_dark: the OS appearance now, with or without a window: 0 = unsupported
 //   (Linux/Windows/iOS/Android), 1 = light, 2 = dark.
+// - blood_ui_embed_webview_sync/nav/close/url: web views the host draws over the base layer and
+//   under overlays, keyed by a nonzero id. Main thread of a windowed macOS shell only; every other
+//   call returns 0. sync takes http(s) and about: URLs and changes nothing when it returns 0; an
+//   empty URL keeps the page. url with an empty out returns the length to pass.
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in
 //   stub builds, or on macOS when a scripted headless shell exists or any live shell inbox has

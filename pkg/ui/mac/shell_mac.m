@@ -28,6 +28,7 @@
 #import <QuartzCore/CATransaction.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -51,6 +52,8 @@
 #define UI_TEXT_CTX_MAX_BYTES 1048576u
 #define UI_TEXT_CTX_KEEP_CAP  4096u
 #define UI_HEADLESS_CLIP_MAX  (16uLL * 1024uLL * 1024uLL)
+#define UI_EMBED_WEBVIEW_CAP  16u
+#define UI_EMBED_URL_MAX      65536uLL
 // Max lead accepted from CADisplayLink.targetTimestamp ahead of mach_absolute_time (covers 24-120 Hz
 // displays with triple buffering while rejecting stale or bogus post-sleep/mock timestamps).
 #define UI_DISPLAY_LINK_MAX_LEAD_NS 100000000uLL
@@ -86,6 +89,33 @@ typedef struct HotkeySlot {
     uint32_t       id;
     EventHotKeyRef ref;
 } HotkeySlot;
+
+// The WKNavigationAction and WKWebView methods the shell calls. WebKit is loaded at runtime, so
+// apps that never embed a web view do not link it.
+@protocol UiWkNavActionLike <NSObject>
+@property (nonatomic, readonly, copy) NSURLRequest *request;
+@end
+
+@protocol UiWkWebViewLike <NSObject>
+- (id)initWithFrame:(NSRect)frame configuration:(id)configuration;
+- (id)loadRequest:(NSURLRequest *)request;
+- (BOOL)canGoBack;
+- (BOOL)canGoForward;
+- (id)goBack;
+- (id)goForward;
+- (id)reload;
+- (void)stopLoading;
+@property (nonatomic, readonly, copy) NSURL *URL;
+@property (nonatomic, weak) id navigationDelegate;
+@end
+
+// One hosted web view: free when id is 0. url is the last URL the app asked for, NULL before one.
+typedef struct UiEmbedWebViewSlot {
+    uint64_t  id;
+    NSView   *view;
+    char     *url;
+    uint64_t  url_len;
+} UiEmbedWebViewSlot;
 
 typedef struct MacShell {
     bool               headless;
@@ -226,6 +256,8 @@ typedef struct MacShell {
     // Guarded by s->mu: a headless shell's own UTF-8 clipboard, NULL when empty.
     uint8_t           *headless_clip;
     uint64_t           headless_clip_len;
+    // Main thread only: web views mounted between metal_view and overlay_metal_view.
+    UiEmbedWebViewSlot embed_webviews[UI_EMBED_WEBVIEW_CAP];
 
     // Headless telemetry: frames by kind, and Metal submit samples (microseconds).
     uint32_t           paint_n;
@@ -4403,10 +4435,13 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 }
 @end
 
+static void close_all_embed_webviews(MacShell *s);
+
 // Unhooks every AppKit callback that names s and drops s's strong fields: ARC releases a field
 // only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
+    close_all_embed_webviews(s);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
@@ -7678,6 +7713,236 @@ uint64_t blood_ui_system_dark(void) {
     }
 }
 
+// Pages come from the web or are blank; file:, javascript:, data: and app schemes stay out.
+static bool embed_url_scheme_allowed(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) return url.host.length > 0u;
+    return [scheme isEqualToString:@"about"];
+}
+
+// Enforces the same scheme allowlist on page-driven navigations and redirects so untrusted pages
+// cannot hand custom app schemes, file:, javascript:, or data: URLs to macOS without a click.
+@interface UiEmbedWebViewNavDelegate : NSObject
+- (void)webView:(id)webView decidePolicyForNavigationAction:(id)navigationAction
+    decisionHandler:(void (^)(NSInteger))decisionHandler;
+@end
+
+@implementation UiEmbedWebViewNavDelegate
+- (void)webView:(id)webView decidePolicyForNavigationAction:(id)navigationAction
+    decisionHandler:(void (^)(NSInteger))decisionHandler {
+    (void)webView;
+    NSURL *url = [(id<UiWkNavActionLike>)navigationAction request].URL;
+    // WKNavigationActionPolicyCancel = 0, WKNavigationActionPolicyAllow = 1.
+    decisionHandler(url && embed_url_scheme_allowed(url) ? 1 : 0);
+}
+@end
+
+// The URL to load, or nil when the bytes are not UTF-8, do not parse, or name a refused scheme.
+static NSURL *embed_url_parse(const uint8_t *url, uint64_t url_len) {
+    if (memchr(url, 0, (size_t)url_len)) return nil;
+    NSString *text = [[NSString alloc] initWithBytes:url length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
+    NSURL *parsed = text ? [NSURL URLWithString:text] : nil;
+    return parsed && embed_url_scheme_allowed(parsed) ? parsed : nil;
+}
+
+static NSView *embed_webview_create(NSRect frame) {
+    static Class view_class = Nil;
+    static Class config_class = Nil;
+    static UiEmbedWebViewNavDelegate *nav_delegate = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!NSClassFromString(@"WKWebView")) {
+            (void)dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY | RTLD_LOCAL);
+        }
+        view_class = NSClassFromString(@"WKWebView");
+        config_class = NSClassFromString(@"WKWebViewConfiguration");
+        nav_delegate = [[UiEmbedWebViewNavDelegate alloc] init];
+    });
+    id config = [[config_class alloc] init];
+    if (!view_class || !config || !nav_delegate) return nil;
+    id<UiWkWebViewLike> web = [(id<UiWkWebViewLike>)[view_class alloc] initWithFrame:frame configuration:config];
+    if (!web) return nil;
+    web.navigationDelegate = nav_delegate;
+    return (NSView *)web;
+}
+
+static UiEmbedWebViewSlot *embed_webview_slot(MacShell *s, uint64_t view_id) {
+    for (uint32_t i = 0u; i < UI_EMBED_WEBVIEW_CAP; i++) {
+        if (s->embed_webviews[i].id == view_id) return &s->embed_webviews[i];
+    }
+    return NULL;
+}
+
+// Gives the keyboard and any drag in progress back to the shell before view hides or goes away.
+static void embed_webview_release_input(MacShell *s, NSView *view) {
+    NSResponder *first = s->window.firstResponder;
+    if (s->metal_view && [first isKindOfClass:[NSView class]] && [(NSView *)first isDescendantOf:view]) {
+        [s->window makeFirstResponder:s->metal_view];
+    }
+    if (s->left_drag_sibling == view) shell_clear_pointer_latch(s);
+}
+
+static void embed_webview_release(MacShell *s, UiEmbedWebViewSlot *slot) {
+    if (slot->view) {
+        embed_webview_release_input(s, slot->view);
+        id<UiWkWebViewLike> web = (id<UiWkWebViewLike>)slot->view;
+        web.navigationDelegate = nil;
+        [web stopLoading];
+        [slot->view removeFromSuperview];
+        slot->view = nil;
+    }
+    free(slot->url);
+    slot->url = NULL;
+    slot->url_len = 0uLL;
+    slot->id = 0uLL;
+}
+
+static void close_all_embed_webviews(MacShell *s) {
+    for (uint32_t i = 0u; i < UI_EMBED_WEBVIEW_CAP; i++) {
+        if (s->embed_webviews[i].id != 0uLL) embed_webview_release(s, &s->embed_webviews[i]);
+    }
+}
+
+// Everything that can fail runs before the first change, so a 0 leaves the window as it was.
+uint64_t blood_ui_embed_webview_sync(
+    uint64_t host, uint64_t view_id, const uint8_t *url, uint64_t url_len,
+    float x, float y, float w, float h, uint64_t visible
+) {
+    if (view_id == 0uLL || url_len > UI_EMBED_URL_MAX || (url_len > 0uLL && !url)) return 0uLL;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return 0uLL;
+    if (![NSThread isMainThread]) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0uLL;
+
+    @autoreleasepool {
+        NSView *root = s->window.contentView;
+        if (!root) return 0uLL;
+        UiEmbedWebViewSlot *slot = embed_webview_slot(s, view_id);
+        bool mounted = slot != NULL;
+        if (!slot) slot = embed_webview_slot(s, 0uLL);
+        if (!slot) return 0uLL;
+
+        NSURL *target = nil;
+        char *url_copy = NULL;
+        bool url_changed = url_len > 0uLL
+            && (!slot->url || slot->url_len != url_len || memcmp(slot->url, url, (size_t)url_len) != 0);
+        if (url_changed) {
+            target = embed_url_parse(url, url_len);
+            if (!target) return 0uLL;
+            url_copy = (char *)malloc((size_t)url_len);
+            if (!url_copy) return 0uLL;
+            memcpy(url_copy, url, (size_t)url_len);
+        }
+
+        CGFloat scale = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+        CGFloat width = fmax((CGFloat)w, 0.0) * scale;
+        CGFloat height = fmax((CGFloat)h, 0.0) * scale;
+        CGFloat top = (CGFloat)y * scale;
+        NSRect frame = NSMakeRect(
+            (CGFloat)x * scale, root.isFlipped ? top : root.bounds.size.height - top - height, width, height);
+        bool hidden = visible == 0uLL || width <= 0.0 || height <= 0.0;
+
+        NSView *view = mounted ? slot->view : embed_webview_create(frame);
+        if (!view) {
+            free(url_copy);
+            return 0uLL;
+        }
+        if (mounted && hidden && !view.isHidden) embed_webview_release_input(s, view);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!NSEqualRects(view.frame, frame)) view.frame = frame;
+        if (view.isHidden != hidden) view.hidden = hidden;
+        if (!mounted) {
+            // Pinned to the window's top left while it resizes, until the next sync.
+            view.autoresizingMask = root.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin;
+            NSView *overlay = s->overlay_metal_view;
+            if (overlay && overlay.superview == root) {
+                [root addSubview:view positioned:NSWindowBelow relativeTo:overlay];
+            } else {
+                [root addSubview:view positioned:NSWindowAbove relativeTo:s->metal_view];
+            }
+            slot->id = view_id;
+            slot->view = view;
+        }
+        [CATransaction commit];
+
+        if (url_changed) {
+            free(slot->url);
+            slot->url = url_copy;
+            slot->url_len = url_len;
+            // An app that syncs back the URL the page moved to itself must not reload it.
+            id<UiWkWebViewLike> web = (id<UiWkWebViewLike>)view;
+            if (![web.URL.absoluteString isEqualToString:target.absoluteString]) {
+                (void)[web loadRequest:[NSURLRequest requestWithURL:target]];
+            }
+        }
+    }
+    return 1uLL;
+}
+
+uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t view_id, uint32_t op) {
+    if (view_id == 0uLL || ![NSThread isMainThread]) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    @autoreleasepool {
+        UiEmbedWebViewSlot *slot = embed_webview_slot(s, view_id);
+        if (!slot) return 0uLL;
+        id<UiWkWebViewLike> web = (id<UiWkWebViewLike>)slot->view;
+        switch (op) {
+            case UI_WEBVIEW_NAV_BACK:
+                if (![web canGoBack]) return 0uLL;
+                (void)[web goBack];
+                return 1uLL;
+            case UI_WEBVIEW_NAV_FORWARD:
+                if (![web canGoForward]) return 0uLL;
+                (void)[web goForward];
+                return 1uLL;
+            case UI_WEBVIEW_NAV_RELOAD:
+                (void)[web reload];
+                return 1uLL;
+            case UI_WEBVIEW_NAV_STOP:
+                [web stopLoading];
+                return 1uLL;
+            default:
+                return 0uLL;
+        }
+    }
+}
+
+uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t view_id) {
+    if (![NSThread isMainThread]) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless) return 0uLL;
+    @autoreleasepool {
+        if (view_id == 0uLL) {
+            close_all_embed_webviews(s);
+            return 1uLL;
+        }
+        UiEmbedWebViewSlot *slot = embed_webview_slot(s, view_id);
+        if (!slot) return 0uLL;
+        embed_webview_release(s, slot);
+        return 1uLL;
+    }
+}
+
+uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t view_id, uint8_t *out, uint64_t out_len) {
+    if (view_id == 0uLL || ![NSThread isMainThread]) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    @autoreleasepool {
+        UiEmbedWebViewSlot *slot = embed_webview_slot(s, view_id);
+        if (!slot) return 0uLL;
+        // WebKit has no URL until the first load starts.
+        NSData *live = [((id<UiWkWebViewLike>)slot->view).URL.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+        const void *text = live.length > 0u ? live.bytes : slot->url;
+        uint64_t len = live.length > 0u ? (uint64_t)live.length : slot->url_len;
+        if (!out || out_len == 0uLL) return len;
+        if (len == 0uLL || len > out_len) return 0uLL;
+        memcpy(out, text, (size_t)len);
+        return len;
+    }
+}
+
 // Cancels every live one-shot FD watch bound to host through fd_watch_cancel_and_drain_locked.
 // Caller holds a borrow on host and MUST NOT hold s->mu or g_shells.
 static void unwatch_all_fds_for_host(uint64_t host) {
@@ -7929,6 +8194,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
     @autoreleasepool {
         if (!s->headless) {
+            close_all_embed_webviews(s);
             s->left_drag_sibling = nil;
             if (s->window) {
                 pthread_mutex_lock(&s->a11y_mu);

@@ -4951,6 +4951,147 @@ static bool smoke_post_cmd_key(
     return true;
 }
 
+static NSArray<NSString *> *subview_classes(NSView *root) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSView *v in root.subviews) [names addObject:NSStringFromClass(v.class)];
+    return names;
+}
+
+static uint64_t webview_sync(uint64_t h, uint64_t view_id, const char *url, NSRect r, bool visible) {
+    return blood_ui_embed_webview_sync(h, view_id, (const uint8_t *)url, strlen(url),
+        (float)r.origin.x, (float)r.origin.y, (float)r.size.width, (float)r.size.height, visible ? 1uLL : 0uLL);
+}
+
+static bool webview_url_is(uint64_t h, uint64_t view_id, const char *want) {
+    uint8_t buf[64] = { 0 };
+    uint64_t len = strlen(want);
+    return blood_ui_embed_webview_url(h, view_id, NULL, 0uLL) == len
+        && (len == 0uLL || blood_ui_embed_webview_url(h, view_id, buf, len - 1uLL) == 0uLL)
+        && blood_ui_embed_webview_url(h, view_id, buf, sizeof(buf)) == len
+        && memcmp(buf, want, (size_t)len) == 0;
+}
+
+@interface UiSmokeNavAction : NSObject
+@property (nonatomic, copy) NSURLRequest *request;
+@end
+
+@implementation UiSmokeNavAction
+@end
+
+static NSInteger smoke_embed_nav_policy(id nav_del, NSView *web, const char *url_cstr) {
+    UiSmokeNavAction *act = [[UiSmokeNavAction alloc] init];
+    if (url_cstr) {
+        NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:url_cstr]];
+        act.request = u ? [NSURLRequest requestWithURL:u] : nil;
+    }
+    __block NSInteger decided = -1;
+    SEL sel = @selector(webView:decidePolicyForNavigationAction:decisionHandler:);
+    ((void (*)(id, SEL, id, id, void (^)(NSInteger)))objc_msgSend)(nav_del, sel, web, act, ^(NSInteger policy) {
+        decided = policy;
+    });
+    return decided;
+}
+
+// A refused URL returns 0 before a web view exists, and leaves a mounted one as it was. A mounted
+// one sits under overlays, follows sync, enforces navigation policy, and goes away on close and adopt.
+static bool verify_embed_webview(void) {
+    if (![NSThread isMainThread]) return false;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        const char title[] = "embed-webview";
+        uint64_t h = blood_ui_open(400, 300, (const uint8_t *)title, sizeof(title) - 1u,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        NSView *root = h ? ((__bridge NSWindow *)blood_mac_nswindow(h)).contentView : nil;
+        if (!root) {
+            if (h) blood_ui_close(h);
+            fprintf(stderr, "embed_webview failed: open\n");
+            return false;
+        }
+        const char *step = NULL;
+#define CHECK_STEP(name, cond) do { if (!step && !(cond)) step = (name); } while (0)
+        const NSRect at = NSMakeRect(10.0, 20.0, 200.0, 100.0);
+        NSArray<NSString *> *bare = subview_classes(root);
+
+        const char *refused[] = {
+            "javascript:alert(1)", "JavaScript:alert(1)", " javascript:alert(1)", "file:///etc/hosts", "data:text/html,x",
+            "blob:https://example.com/x", "example.com", "https://", "http:example.com", "https://[", "\xff\xfe",
+        };
+        for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            CHECK_STEP(refused[i], webview_sync(h, 7uLL, refused[i], at, true) == 0uLL);
+            CHECK_STEP(refused[i], [subview_classes(root) isEqualToArray:bare] && webview_url_is(h, 7uLL, ""));
+            CHECK_STEP(refused[i], blood_ui_embed_webview_close(h, 7uLL) == 0uLL);
+        }
+        const uint8_t nul_url[] = "https://a.example\0b";
+        CHECK_STEP("nul", blood_ui_embed_webview_sync(h, 7uLL, nul_url, sizeof(nul_url) - 1u, 0.0f, 0.0f, 9.0f, 9.0f, 1uLL) == 0uLL);
+        CHECK_STEP("null url", blood_ui_embed_webview_sync(h, 7uLL, NULL, 4uLL, 0.0f, 0.0f, 9.0f, 9.0f, 1uLL) == 0uLL);
+        CHECK_STEP("zero id", webview_sync(h, 0uLL, "about:blank", at, true) == 0uLL);
+        CHECK_STEP("nan", webview_sync(h, 7uLL, "about:blank", NSMakeRect(NAN, 0.0, 9.0, 9.0), true) == 0uLL);
+        CHECK_STEP("still bare", [subview_classes(root) isEqualToArray:bare]);
+
+        CHECK_STEP("mount", webview_sync(h, 7uLL, "about:blank", at, true) == 1uLL);
+        NSView *web = root.subviews.lastObject;
+        CHECK_STEP("class", [NSStringFromClass(web.class) isEqualToString:@"WKWebView"] && root.subviews.count == bare.count + 1u);
+        id nav_del = ((id (*)(id, SEL))objc_msgSend)(web, @selector(navigationDelegate));
+        CHECK_STEP("nav delegate", nav_del != nil
+            && [nav_del respondsToSelector:@selector(webView:decidePolicyForNavigationAction:decisionHandler:)]);
+        if (nav_del) {
+            CHECK_STEP("nav allow https", smoke_embed_nav_policy(nav_del, web, "https://example.com/a") == 1);
+            CHECK_STEP("nav allow http", smoke_embed_nav_policy(nav_del, web, "http://localhost:8080/") == 1);
+            CHECK_STEP("nav allow about", smoke_embed_nav_policy(nav_del, web, "about:blank") == 1);
+            CHECK_STEP("nav cancel app scheme", smoke_embed_nav_policy(nav_del, web, "myapp://launch") == 0);
+            CHECK_STEP("nav cancel ssh", smoke_embed_nav_policy(nav_del, web, "ssh://example.com") == 0);
+            CHECK_STEP("nav cancel file", smoke_embed_nav_policy(nav_del, web, "file:///etc/hosts") == 0);
+            CHECK_STEP("nav cancel js", smoke_embed_nav_policy(nav_del, web, "javascript:alert(1)") == 0);
+            CHECK_STEP("nav cancel data", smoke_embed_nav_policy(nav_del, web, "data:text/html,x") == 0);
+            CHECK_STEP("nav cancel hostless", smoke_embed_nav_policy(nav_del, web, "https://") == 0);
+            CHECK_STEP("nav cancel nil", smoke_embed_nav_policy(nav_del, web, NULL) == 0);
+        }
+        CGFloat top = root.isFlipped ? 20.0 : root.bounds.size.height - 120.0;
+        CHECK_STEP("frame", !web.isHidden && NSEqualRects(web.frame, NSMakeRect(10.0, top, 200.0, 100.0)));
+        CHECK_STEP("url", webview_url_is(h, 7uLL, "about:blank"));
+
+        CHECK_STEP("refuse mounted", webview_sync(h, 7uLL, "file:///etc/hosts", NSMakeRect(0.0, 0.0, 50.0, 50.0), false) == 0uLL);
+        CHECK_STEP("unchanged", !web.isHidden && NSEqualRects(web.frame, NSMakeRect(10.0, top, 200.0, 100.0))
+            && webview_url_is(h, 7uLL, "about:blank"));
+
+        ClipRect over = { .rect = (blood_f32x4){ 50.0f, 50.0f, 120.0f, 80.0f } };
+        CHECK_STEP("overlay hits", blood_ui_set_overlay_hits(h, &over, 1uLL, 1uLL) == 1uLL);
+        (void)blood_ui_present_frame(h, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0);
+        CHECK_STEP("second", webview_sync(h, 8uLL, "about:blank", at, true) == 1uLL);
+        NSArray<NSString *> *order = subview_classes(root);
+        CHECK_STEP("under overlay", order.count == bare.count + 3u && [order.lastObject isEqualToString:@"UiOverlayMetalView"]);
+
+        CHECK_STEP("hide", webview_sync(h, 7uLL, "", NSMakeRect(30.0, 40.0, 150.0, 80.0), false) == 1uLL && web.isHidden);
+        CHECK_STEP("kept page", webview_url_is(h, 7uLL, "about:blank") && web.frame.size.width == 150.0);
+        CHECK_STEP("empty rect", webview_sync(h, 7uLL, "", NSMakeRect(30.0, 40.0, 0.0, 80.0), true) == 1uLL && web.isHidden);
+
+        CHECK_STEP("reload", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_RELOAD) == 1uLL);
+        CHECK_STEP("stop", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_STOP) == 1uLL);
+        CHECK_STEP("no history", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_BACK) == 0uLL
+            && blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_FORWARD) == 0uLL);
+        CHECK_STEP("bad op", blood_ui_embed_webview_nav(h, 7uLL, 4u) == 0uLL);
+
+        for (uint64_t id = 20uLL; id < 34uLL; id++) CHECK_STEP("fill", webview_sync(h, id, "", at, false) == 1uLL);
+        CHECK_STEP("full", webview_sync(h, 40uLL, "", at, false) == 0uLL && root.subviews.count == bare.count + 17u);
+
+        CHECK_STEP("close one", blood_ui_embed_webview_close(h, 7uLL) == 1uLL && web.superview == nil
+            && ((id (*)(id, SEL))objc_msgSend)(web, @selector(navigationDelegate)) == nil);
+        CHECK_STEP("gone", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_STOP) == 0uLL && webview_url_is(h, 7uLL, ""));
+        CHECK_STEP("close all", blood_ui_embed_webview_close(h, 0uLL) == 1uLL && ![subview_classes(root) containsObject:@"WKWebView"]);
+
+        CHECK_STEP("remount", webview_sync(h, 9uLL, "about:blank", at, true) == 1uLL);
+        uint64_t adopted = blood_ui_adopt(h);
+        if (adopted) h = adopted;
+        CHECK_STEP("adopt", adopted != 0uLL && ![subview_classes(root) containsObject:@"WKWebView"]);
+        CHECK_STEP("remount for close", webview_sync(h, 9uLL, "about:blank", at, true) == 1uLL);
+        blood_ui_close(h);
+        CHECK_STEP("window close", ![subview_classes(root) containsObject:@"WKWebView"]);
+#undef CHECK_STEP
+        if (step) fprintf(stderr, "embed_webview failed: %s\n", step);
+        return step == NULL;
+    }
+}
+
 static bool verify_edit_responder(void) {
     if (![NSThread isMainThread]) {
         fprintf(stderr, "edit_responder failed: not on main thread\n");
@@ -7204,12 +7345,13 @@ int main(int argc, char **argv) {
             bool wheel_phase = ui_shell_test_wheel_phase();
             bool wheel_scale = ui_shell_test_wheel_scale();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
+            bool embed_webview = verify_embed_webview();
             bool edit_responder = verify_edit_responder();
             bool text_context = verify_text_context();
             bool a11y_text = verify_a11y_text();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s wheel_scale=%s modal_budget=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s wheel_scale=%s modal_budget=%s embed_webview=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
@@ -7225,11 +7367,12 @@ int main(int argc, char **argv) {
                    wheel_phase ? "ok" : "FAILED",
                    wheel_scale ? "ok" : "FAILED",
                    modal_budget ? "ok" : "FAILED",
+                   embed_webview ? "ok" : "FAILED",
                    edit_responder ? "ok" : "FAILED",
                    text_context ? "ok" : "FAILED",
                    a11y_text ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && wheel_scale && modal_budget && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && wheel_scale && modal_budget && embed_webview && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
         }
     }
 #endif

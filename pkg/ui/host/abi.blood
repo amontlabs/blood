@@ -92,6 +92,12 @@ pub enum WindowLevel {
     ScreenSaver
 }
 
+/// Navigation opcodes for `Window.embed_webview_nav` (`UI_WEBVIEW_NAV_*`).
+pub const WEBVIEW_NAV_BACK: u8 = 0u8
+pub const WEBVIEW_NAV_FORWARD: u8 = 1u8
+pub const WEBVIEW_NAV_RELOAD: u8 = 2u8
+pub const WEBVIEW_NAV_STOP: u8 = 3u8
+
 /// Mouse pointer cursor shape (`UI_CURSOR_*` in `ui_host_abi.h`).
 @derive(Eq, Show, Hash, Copy)
 pub enum PointerCursor {
@@ -588,6 +594,20 @@ pub extern service WindowHost {
     /// Returns the appearance the user picked for the OS now: `0` when the host cannot tell, `1`
     /// for light, `2` for dark. Needs no open window and ignores the theme a window was given.
     fn system_dark() -> u64 = "blood_ui_system_dark"
+
+    // --- Hosted web views (macOS windows only; return 0 everywhere else) ---
+    /// Mounts web view `id` (nonzero) on first use, then moves, shows or hides, and navigates it.
+    /// The rect is in logical points from the window's top left. An empty `url` keeps the page.
+    /// Returns `1` on success, or `0` with nothing changed on an invalid argument, a `url` that is
+    /// malformed or not `http(s):`/`about:`, or a full table (16 per window).
+    fn embed_webview_sync(host: u64, id: u64, url: [u8], x: f32, y: f32, w: f32, h: f32, visible: u64) -> u64 = "blood_ui_embed_webview_sync"
+    /// Runs `op` (`WEBVIEW_NAV_*`) on web view `id`. Returns `0` when there is no page to go to.
+    fn embed_webview_nav(host: u64, id: u64, op: u32) -> u64 = "blood_ui_embed_webview_nav"
+    /// Removes web view `id`, or every web view of `host` when `id` is `0`.
+    fn embed_webview_close(host: u64, id: u64) -> u64 = "blood_ui_embed_webview_close"
+    /// Copies the URL web view `id` shows now into `out` and returns its length. An empty `out`
+    /// returns the length to pass; `0` means no web view, no URL, or an `out` that is too short.
+    fn embed_webview_url(host: u64, id: u64, mut out: [u8]) -> u64 = "blood_ui_embed_webview_url"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`

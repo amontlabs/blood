@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 61 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 65 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -3666,6 +3666,24 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 // 47b. blood_ui_system_dark (unsupported on Windows; returns 0 cleanly)
 uint64_t blood_ui_system_dark(void) {
     return 0uLL;
+}
+
+// 47c. Hosted web views (unsupported on Windows; return 0 cleanly)
+uint64_t blood_ui_embed_webview_sync(
+    uint64_t host, uint64_t id, const uint8_t *url, uint64_t url_len,
+    float x, float y, float w, float h, uint64_t visible
+) {
+    (void)host; (void)id; (void)url; (void)url_len; (void)x; (void)y; (void)w; (void)h; (void)visible; return 0uLL;
+}
+
+uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t id, uint32_t op) {
+    (void)host; (void)id; (void)op; return 0uLL;
+}
+
+uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t id) { (void)host; (void)id; return 0uLL; }
+
+uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t id, uint8_t *out, uint64_t out_len) {
+    (void)host; (void)id; (void)out; (void)out_len; return 0uLL;
 }
 
 // 48. blood_ui_wait

@@ -1285,28 +1285,34 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_MOUSEWHEEL: {
-            short delta = (short)HIWORD(wp);
-            double dy = ((double)delta / (double)WHEEL_DELTA) * 24.0;
-            (void)push_event_shell(s, (HostEvent){
-                .kind = EV_SCROLL,
-                .mods = win_current_mods(),
-                .a = 0,
-                .b = clamp_fp16(dy),
-                .t_ns = mono_ns(),
-            });
-            return 0;
-        }
-
+        case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL: {
+            uint64_t ts = mono_ns();
+            uint32_t mods = win_current_mods();
+            // WM_MOUSEWHEEL / WM_MOUSEHWHEEL carry screen coordinates in lParam; sync logical
+            // pointer position before EV_SCROLL so hit-testing routes to the hovered scroll view.
+            POINT pt = { .x = (LONG)win_lparam_x(lp), .y = (LONG)win_lparam_y(lp) };
+            if (ScreenToClient(hwnd, &pt)) {
+                float es = effective_scale(s);
+                double x_pt = (double)pt.x / (double)es;
+                double y_pt = (double)pt.y / (double)es;
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_MOVE,
+                    .mods = mods,
+                    .a = clamp_fp16(x_pt),
+                    .b = clamp_fp16(y_pt),
+                    .t_ns = ts,
+                });
+            }
             short delta = (short)HIWORD(wp);
-            double dx = -((double)delta / (double)WHEEL_DELTA) * 24.0;
+            double inv_ui = 1.0 / (double)ui_scale_of(s);
+            double scroll_pt = ((double)delta / (double)WHEEL_DELTA) * 24.0 * inv_ui;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_SCROLL,
-                .mods = win_current_mods(),
-                .a = clamp_fp16(dx),
-                .b = 0,
-                .t_ns = mono_ns(),
+                .mods = mods,
+                .a = msg == WM_MOUSEHWHEEL ? clamp_fp16(-scroll_pt) : 0,
+                .b = msg == WM_MOUSEWHEEL ? clamp_fp16(scroll_pt) : 0,
+                .t_ns = ts,
             });
             return 0;
         }

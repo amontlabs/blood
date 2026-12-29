@@ -542,6 +542,24 @@ test "Windows shell routes left, right, and middle mouse buttons with UI_BUTTON_
     }
 }
 
+test "Windows shell syncs logical pointer position via ScreenToClient + EV_MOVE before EV_SCROLL and scales deltas by inv_ui" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        let wh_ix = sh.find("case WM_MOUSEWHEEL:") ?? 0u64
+        let kd_ix = sh.find("case WM_KEYDOWN:") ?? 0u64
+        assert wh_ix > 0u64 && kd_ix > wh_ix
+        let body: str = sh[wh_ix..kd_ix].clone()
+        assert body.contains("case WM_MOUSEHWHEEL:")
+        let sc_ix = body.find("ScreenToClient(hwnd, &pt)") ?? 0u64
+        let mv_ix = body.find(".kind = EV_MOVE,") ?? 0u64
+        let sv_ix = body.find(".kind = EV_SCROLL,") ?? 0u64
+        assert sc_ix > 0u64 && mv_ix > sc_ix && sv_ix > mv_ix
+        assert body.contains("effective_scale(s)")
+        assert body.contains("double inv_ui = 1.0 / (double)ui_scale_of(s);")
+        assert body.contains("* 24.0 * inv_ui;")
+    }
+}
+
 test "WinShell saturated 256-slot inbox never drops EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, or EV_QUIT" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?

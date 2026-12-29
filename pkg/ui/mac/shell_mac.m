@@ -5671,7 +5671,8 @@ static uint64_t blood_ui_poll_impl(
                             }
                             bool precise = e.hasPreciseScrollingDeltas;
                             // 640.0 (40 pt * 16) for discrete wheel steps (40 pt per notch at 1/16 pt fixed-point).
-                            double unit = precise ? 16.0 : 640.0;
+                            // Deltas are window points, so a zoomed UI needs inv_ui to track the fingers.
+                            double unit = (precise ? 16.0 : 640.0) * inv_ui;
                             inbox_push(dst, (HostEvent){
                                 .kind = 6u,
                                 .mods = pack_wheel_mods(e.modifierFlags, e.phase, e.momentumPhase, precise),
@@ -11346,6 +11347,76 @@ bool ui_shell_test_pointer_buttons(void) {
             ok = resigned && adopted;
             if (!ok) fprintf(stderr, "pointer_buttons failed: latch resigned=%d adopted=%d\n", resigned, adopted);
         }
+        [win orderOut:nil];
+        if (h) {
+            (void)async_wake_clear_inbox(h);
+            blood_ui_close(h);
+        }
+        return ok;
+    }
+}
+
+// A wheel event over a window: no public call gives a CGEvent-backed one its window.
+static NSWindow *g_test_wheel_window;
+@interface UiTestWheelEvent : NSEvent
+@end
+@implementation UiTestWheelEvent
+- (NSWindow *)window { return g_test_wheel_window; }
+@end
+
+static NSEvent *test_wheel_event(NSWindow *win, NSPoint at, bool precise, int32_t dx, int32_t dy) {
+    NSEvent *place = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:at modifierFlags:0 timestamp:0.0
+                                    windowNumber:win.windowNumber context:nil eventNumber:1 clickCount:0 pressure:0.0];
+    CGEventRef cg = CGEventCreateScrollWheelEvent(
+        NULL, precise ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 2u, dy, dx);
+    if (!cg || !place.CGEvent) {
+        if (cg) CFRelease(cg);
+        return nil;
+    }
+    CGEventSetLocation(cg, CGEventGetLocation(place.CGEvent));
+    CGEventSetFlags(cg, kCGEventFlagMaskShift);
+    NSEvent *e = [NSEvent eventWithCGEvent:cg];
+    CFRelease(cg);
+    if (!e || e.hasPreciseScrollingDeltas != precise || !NSEqualPoints(e.locationInWindow, at)) return nil;
+    object_setClass(e, [UiTestWheelEvent class]);
+    return e;
+}
+
+// Wheel and trackpad deltas reach the inbox in logical points at every UI scale.
+bool ui_shell_test_wheel_scale(void) {
+    if (![NSThread isMainThread]) return false;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        uint64_t h = 0uLL;
+        NSView *mv = nil;
+        NSWindow *win = test_open_pointer_window(&h, &mv);
+        bool ok = win != nil;
+        g_test_wheel_window = win;
+        const uint64_t scales_milli[] = { 1000uLL, 1500uLL, 2000uLL };
+        for (size_t i = 0u; ok && i < 6u; i++) {
+            uint64_t milli = scales_milli[i / 2u];
+            bool precise = (i % 2u) != 0u;
+            double per_point = 16.0 * 1000.0 / (double)milli;
+            double per_step = precise ? per_point : 40.0 * per_point;
+            ok = blood_ui_set_ui_scale(h, milli) != 0uLL && async_wake_clear_inbox(h);
+            NSEvent *e = ok ? test_wheel_event(win, [mv convertPoint:NSMakePoint(60.0, 90.0) toView:nil], precise, -2, 3) : nil;
+            if (!e) { ok = false; break; }
+            // AppKit may swap axes or accelerate, so the event itself says how far it moved.
+            int32_t want_x = (int32_t)lround(e.scrollingDeltaX * per_step);
+            int32_t want_y = (int32_t)lround(e.scrollingDeltaY * per_step);
+            HostEvent got[4] = { 0 };
+            size_t n = test_feed_pointer(h, @[e], got, 4u);
+            ok = n == 2u && (want_x != 0 || want_y != 0)
+                && got[0].kind == 3u && got[0].mods == UI_MOD_SHIFT
+                && got[0].a == (int32_t)lround(60.0 * per_point) && got[0].b == (int32_t)lround(90.0 * per_point)
+                && got[1].kind == 6u && got[1].a == want_x && got[1].b == want_y
+                && (got[1].mods & UI_MOD_SHIFT) != 0u && ((got[1].mods & UI_WHEEL_PRECISE) != 0u) == precise;
+            if (!ok) {
+                fprintf(stderr, "wheel_scale failed: scale=%llu precise=%d n=%zu got=(%d,%d) want=(%d,%d)\n",
+                        (unsigned long long)milli, precise, n, got[1].a, got[1].b, want_x, want_y);
+            }
+        }
+        g_test_wheel_window = nil;
         [win orderOut:nil];
         if (h) {
             (void)async_wake_clear_inbox(h);

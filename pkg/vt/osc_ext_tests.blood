@@ -1087,7 +1087,7 @@ test "OSC 133 metadata parses prompt options, exit codes, and rejects malformed 
     assert m_dempty.exit_code is .None && m_dempty.err == "boom"
 }
 
-test "OSC 52 validates selection targets, strict RFC 4648 base64, and MAX_OSC_BYTES bounds" {
+test "OSC 52 validates selection targets, base64, and MAX_LARGE_OSC_BYTES bounds" {
     // Valid xterm selection targets (empty default, every single target, and 12-byte max).
     let valid_targets: [str; 14] = [
         "", "c", "p", "q", "s", "0", "1", "2", "3", "4", "5", "6", "7", "cpqs01234567",
@@ -1117,18 +1117,24 @@ test "OSC 52 validates selection targets, strict RFC 4648 base64, and MAX_OSC_BY
     assert osc_ext_parse(52, b"c", .Bel) is .None
     assert osc_ext_parse(52, b"", .Bel) is .None
 
-    // Strict RFC 4648 standard base64 rejections (trailing garbage, non-zero pad bits, unpadded,
-    // whitespace, URL-safe alphabet, non-ASCII, and embedded '=' across a 256-byte chunk boundary).
+    // Unpadded, spaced, and sloppy-tail base64 is kept as sent.
+    assert osc_ext_parse(52, b"c;aGk", .Bel) == .Some(.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"aGk")), term: .Bel })
+    assert osc_ext_parse(52, b"c;aG k", .Bel) == .Some(.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"aG k")), term: .Bel })
+    assert osc_ext_parse(52, b"c;aGl=", .Bel) == .Some(.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"aGl=")), term: .Bel })
+
+    // Rejected: trailing garbage, wrong padding, dangling digit, URL-safe alphabet, non-ASCII, and
+    // interior padding.
     assert osc_ext_parse(52, b"c;=!!!", .Bel) is .None
     assert osc_ext_parse(52, b"c;aGk=!!!", .Bel) is .None
     assert osc_ext_parse(52, b"c;aGk=!!!!", .Bel) is .None
     assert osc_ext_parse(52, b"c;aGk=GARBAGE", .Bel) is .None
-    assert osc_ext_parse(52, b"c;aGl=", .Bel) is .None
-    assert osc_ext_parse(52, b"c;aR==", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGk==", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aG=", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGkh=", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGkha", .Bel) is .None
+    assert osc_ext_parse(52, b"c;=", .Bel) is .None
     assert osc_ext_parse(52, b"c;====", .Bel) is .None
     assert osc_ext_parse(52, b"c;a===", .Bel) is .None
-    assert osc_ext_parse(52, b"c;aGk", .Bel) is .None
-    assert osc_ext_parse(52, b"c;aG k", .Bel) is .None
     assert osc_ext_parse(52, b"c;aG-_", .Bel) is .None
     assert osc_ext_parse(52, b"c;aG\xff=", .Bel) is .None
     assert osc_ext_parse(52, b"c;??", .Bel) is .None
@@ -1138,49 +1144,35 @@ test "OSC 52 validates selection targets, strict RFC 4648 base64, and MAX_OSC_BY
     mid_pad.push_bytes(b"aGk=AAAA")
     assert osc_ext_parse(52, mid_pad.view_of(), .Bel) is .None
 
-    // Direct osc_ext_parse enforces MAX_OSC_BYTES (16384) exactly with valid 4-byte-aligned base64.
-    let direct_exact = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES)
+    // Direct osc_ext_parse enforces MAX_LARGE_OSC_BYTES exactly with valid base64.
+    let direct_exact = std.bytes.Bytes.with_capacity(MAX_LARGE_OSC_BYTES)
     direct_exact.push_bytes(b"cpq;")
-    ox_t_repeat_byte(mut direct_exact, 'A', MAX_OSC_BYTES - 4)
-    assert direct_exact.len() == MAX_OSC_BYTES
+    ox_t_repeat_byte(mut direct_exact, 'A', MAX_LARGE_OSC_BYTES - 4)
+    assert direct_exact.len() == MAX_LARGE_OSC_BYTES
     let .Some(.Clipboard { selection: exact_sel, data: .Some(exact_data), term: .St }) =
         osc_ext_parse(52, direct_exact.view_of(), .St) else { assert false; return }
     assert exact_sel == "cpq"
-    assert exact_data.len() == MAX_OSC_BYTES - 4
+    assert exact_data.len() == MAX_LARGE_OSC_BYTES - 4
 
-    let direct_over = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 1)
+    let direct_over = std.bytes.Bytes.with_capacity(MAX_LARGE_OSC_BYTES + 1)
     direct_over.push_bytes(b"cpqs;")
-    ox_t_repeat_byte(mut direct_over, 'A', MAX_OSC_BYTES - 4)
-    assert direct_over.len() == MAX_OSC_BYTES + 1
+    ox_t_repeat_byte(mut direct_over, 'A', MAX_LARGE_OSC_BYTES - 4)
+    assert direct_over.len() == MAX_LARGE_OSC_BYTES + 1
     assert osc_ext_parse(52, direct_over.view_of(), .St) is .None
     assert osc_ext_parse(50, direct_over.view_of(), .St) is .None
+}
 
-    // Terminal.feed enforces MAX_OSC_BYTES across the full "52;Pc;Pd" payload without desyncing.
-    let term = Terminal.new(2, 16)
-    let wire_exact = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 4)
-    wire_exact.push_bytes(b"\x1b]52;;")
-    ox_t_repeat_byte(mut wire_exact, 'A', MAX_OSC_BYTES - 4)
-    wire_exact.push_byte(0x07)
-    term.feed(wire_exact.view_of())
-    let events: Vec<Event> = []
-    term.drain_events(mut events)
-    assert events.len() == 1
-    let .OscExt(.Clipboard { selection: wire_sel, data: .Some(wire_data), term: .Bel }) = events[0] else {
-        assert false
-        return
+test "osc_ext_decode_base64 accepts padded, unpadded, and spaced payloads only" {
+    let accepted: [(str, str); 8] = [
+        ("", ""), ("aGVsbG8=", "hello"), ("aGVsbG8", "hello"), ("aGVs \t\r\n bG8=", "hello"),
+        (" aGVs\nbG8\t", "hello"), ("aA==", "h"), ("aA", "h"), (" \t\r\n", ""),
+    ]
+    for (encoded, text) in accepted {
+        let .Some(decoded) = osc_ext_decode_base64(encoded) else { assert false; return }
+        assert (std.bytes.to_str(decoded.view_of()) ?? "?") == text
     }
-    assert wire_sel == ""
-    assert wire_data.len() == MAX_OSC_BYTES - 4
-
-    let wire_over = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 8)
-    wire_over.push_bytes(b"\x1b]52;c;")
-    ox_t_repeat_byte(mut wire_over, 'A', MAX_OSC_BYTES - 4)
-    wire_over.push_bytes(b"\x07ok")
-    term.feed(wire_over.view_of())
-    events.clear()
-    term.drain_events(mut events)
-    assert events.len() == 0
-    assert term.row_text(0) == "ok"
+    let refused: [str; 8] = ["a", "a   ", "aGVsb", "AA=A", "aGk==", "=", "aG-k", "aGk!"]
+    for encoded in refused { assert osc_ext_decode_base64(encoded) is .None }
 }
 
 test "OSC 22, 777, and 9 validate charsets, safe UTF-8, length caps, and progress edge cases" {

@@ -458,14 +458,14 @@ test "extended OSC selection colors, iTerm2 cwd/copy, Kitty notifications, and t
     assert saw_cwd && s_back.snap_cwd == "/work/demo"
     assert copy_count == 1u64 && copied_hello
 
-    // OSC 52 writes to 'c' (including combined "cp") or empty default decode strictly into CopyText
-    // (empty payload clears with ""); non-'c' targets and '?' queries forward as OscExt; invalid
-    // base64 (including trailing garbage and non-zero padding bits), invalid targets, and non-UTF-8
-    // decoded payloads are dropped.
+    // OSC 52 writes to 'c' (including combined "cp") or empty default decode into CopyText (empty
+    // payload clears with ""); non-'c' targets and '?' queries forward as OscExt; invalid base64
+    // (including trailing garbage and wrong padding), invalid targets, and non-UTF-8 decoded
+    // payloads are dropped.
     let osc52_actions: Vec<PaneAction> = []
     prt_feed_str(
         mut s_back,
-        "\x1b]52;c;d29ybGQ=\x07\x1b]52;;aGk=\x07\x1b]52;cp;b2s=\x07\x1b]52;c;\x07\x1b]52;p;aGk=\x07\x1b]52;s;aGk=\x07\x1b]52;0;aGk=\x07\x1b]52;c;?\x1b\\\x1b]52;c;=!!!\x07\x1b]52;c;aGk=!!!\x07\x1b]52;c;aGk=GARBAGE\x07\x1b]52;c;aGl=\x07\x1b]52;c;!!!\x07\x1b]52;c;/+8=\x07\x1b]52;x;aGk=\x07",
+        "\x1b]52;c;d29ybGQ=\x07\x1b]52;;aGk=\x07\x1b]52;cp;b2s=\x07\x1b]52;c;\x07\x1b]52;p;aGk=\x07\x1b]52;s;aGk=\x07\x1b]52;0;aGk=\x07\x1b]52;c;?\x1b\\\x1b]52;c;=!!!\x07\x1b]52;c;aGk=!!!\x07\x1b]52;c;aGk=GARBAGE\x07\x1b]52;c;aGk==\x07\x1b]52;c;!!!\x07\x1b]52;c;/+8=\x07\x1b]52;x;aGk=\x07",
         45,
         mut osc52_actions,
     )
@@ -839,4 +839,26 @@ test "due animation does not re-dirty DEC 2026 timeout snapshot before sync, and
     let fops: Vec<MediaGpuOp> = Vec.new<MediaGpuOp>()
     fs.plan_media_sync(mut fops)
     assert fops.len() == 0u64
+}
+
+test "OSC 52 and OSC 1337 Copy decode unpadded, spaced, and larger than 16 KiB payloads" {
+    let pane = PaneState.new(4, 30, .Dark)
+    let actions: Vec<PaneAction> = []
+    prt_feed_str(mut pane, "\x1b]52;c;aGVs bG8\x07\x1b]1337;Copy=:aGVs bG8\x07\x1b]1337;Copy=:aGk=!!!\x07", 1, mut actions)
+    let copied = [text.clone() for action in actions if action is .CopyText(text)]
+    assert copied.len() == 2
+    assert copied[0] == "hello"
+    assert copied[1] == "hello"
+
+    for prefix in ["52;c;", "1337;Copy=:"] {
+        let wire = std.bytes.Bytes.with_capacity(33_000)
+        wire.push_str("\x1b]")
+        wire.push_str(prefix)
+        for _ in 0..8192 { wire.push_str("QUFB") }
+        wire.push_byte(0x07)
+        actions.clear()
+        prt_feed_bytes(mut pane, wire.view_of(), 2, mut actions)
+        assert actions.len() == 1
+        assert (actions[0] is .CopyText(text)) && text.len() == 24_576
+    }
 }

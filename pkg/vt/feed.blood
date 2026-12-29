@@ -95,8 +95,7 @@ priv fn step_escape(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: Te
         return
     }
     if b == ']' {
-        p.osc_buf.clear()
-        p.osc_overflow = false
+        p.osc_clear()
         p.state = .OscString
         return
     }
@@ -589,8 +588,7 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
             sink.push_event(.TmuxControl(.Exit("")))
         }
         p.csi.clear()
-        p.osc_buf.clear()
-        p.osc_overflow = false
+        p.osc_clear()
         p.str_clear()
         p.state = .Ground
         return
@@ -711,16 +709,14 @@ priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: 
                 if !p.osc_overflow {
                     screen_dispatch_osc(mut s, modes, mut sink, mut palette, .St, p.osc_buf.view_of())
                 }
-                p.osc_buf.clear()
-                p.osc_overflow = false
+                p.osc_clear()
                 p.csi.clear()
                 p.state = .Escape
             } else if b == 0x07u8 {
                 if !p.osc_overflow {
                     screen_dispatch_osc(mut s, modes, mut sink, mut palette, .Bel, p.osc_buf.view_of())
                 }
-                p.osc_buf.clear()
-                p.osc_overflow = false
+                p.osc_clear()
                 p.state = .Ground
             } else if b >= 0x20u8 && b != 0x7Fu8 {
                 p.osc_push(b)
@@ -1175,14 +1171,14 @@ priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) 
 }
 
 /// Bulk-append `chunk` into `p.osc_buf`, matching `Parser.osc_push` overflow semantics
-/// (the `(MAX_OSC_BYTES + 1)`-th byte sets `osc_overflow` and clears the buffer).
+/// (the first byte past the command's limit sets `osc_overflow` and clears the buffer).
 @inline(always)
 priv fn osc_bulk_push(mut p: Parser, chunk: [u8]) {
     if p.osc_overflow { return }
-    let clen: u64 = chunk.len()
-    if clen > MAX_OSC_BYTES || p.osc_buf.len() > MAX_OSC_BYTES - clen {
+    let total: u64 = p.osc_buf.len() + chunk.len()
+    if total > MAX_OSC_BYTES && total > osc_payload_limit(p.osc_buf.view_of(), chunk) {
+        p.osc_clear()
         p.osc_overflow = true
-        p.osc_buf.clear()
         return
     }
     p.osc_buf.push_bytes(chunk)
@@ -1195,25 +1191,23 @@ priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermS
     let start: u64 = at + 2u64
     let e: u64 = scan_string_payload(data, start, n)
     if e >= n {
-        p.osc_buf.clear()
-        p.osc_overflow = false
+        p.osc_clear()
         osc_bulk_push(mut p, data[start..n])
         p.state = .OscString
         return n
     }
-    if e - start > MAX_OSC_BYTES {
+    let span: u64 = e - start
+    if span > MAX_OSC_BYTES && span > osc_payload_limit(data[start..e], data[e..e]) {
         loop {
             let stop: u8 = data[e]
             if stop == 0x07u8 || stop == 0x18u8 || stop == 0x1Au8 {
                 if stop != 0x07u8 { p.csi.clear() }
-                p.osc_buf.clear()
-                p.osc_overflow = false
+                p.osc_clear()
                 p.state = .Ground
                 return e + 1u64
             }
             if stop == 0x1Bu8 {
-                p.osc_buf.clear()
-                p.osc_overflow = false
+                p.osc_clear()
                 if e + 1u64 < n && data[e + 1u64] == '\\' {
                     p.state = .Ground
                     return e + 2u64
@@ -1224,7 +1218,7 @@ priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermS
             }
             e = scan_string_payload(data, e + 1u64, n)
             if e >= n {
-                p.osc_buf.clear()
+                p.osc_clear()
                 p.osc_overflow = true
                 p.state = .OscString
                 return n
@@ -2241,8 +2235,7 @@ priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink:
             if !p.osc_overflow {
                 screen_dispatch_osc(mut s, modes, mut sink, mut palette, .Bel, p.osc_buf.view_of())
             }
-            p.osc_buf.clear()
-            p.osc_overflow = false
+            p.osc_clear()
             p.state = .Ground
             return e + 1u64
         }
@@ -2250,8 +2243,7 @@ priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink:
             if !p.osc_overflow {
                 screen_dispatch_osc(mut s, modes, mut sink, mut palette, .St, p.osc_buf.view_of())
             }
-            p.osc_buf.clear()
-            p.osc_overflow = false
+            p.osc_clear()
             if e + 1u64 < n && data[e + 1u64] == '\\' {
                 p.state = .Ground
                 return e + 2u64
@@ -2262,8 +2254,7 @@ priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink:
         }
         if stop == 0x18u8 || stop == 0x1Au8 {
             p.csi.clear()
-            p.osc_buf.clear()
-            p.osc_overflow = false
+            p.osc_clear()
             p.state = .Ground
             return e + 1u64
         }

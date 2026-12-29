@@ -1491,11 +1491,72 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
     if (s->xcb) {
+        for (uint32_t i = 0u; i <= UI_CURSOR_MAX; i++) {
+            if (s->x11_cursors[i] != XCB_NONE) {
+                xcb_free_cursor(s->xcb, s->x11_cursors[i]);
+                s->x11_cursors[i] = XCB_NONE;
+            }
+        }
+        if (s->x11_cursor_font != XCB_NONE) {
+            xcb_close_font(s->xcb, s->x11_cursor_font);
+            s->x11_cursor_font = XCB_NONE;
+        }
         if (s->xwin) { xcb_destroy_window(s->xcb, s->xwin); s->xwin = 0; }
         if (s->x11_argb_colormap) xcb_free_colormap(s->xcb, s->x11_argb_colormap);
         xcb_disconnect(s->xcb);
         s->xcb = NULL;
     }
+}
+
+// Standard X11 cursorfont.h glyph indices (mask glyph is always index + 1).
+static uint16_t x11_cursor_glyph(uint32_t kind) {
+    switch (kind) {
+        case UI_CURSOR_DEFAULT:     return 68u;  // XC_left_ptr
+        case UI_CURSOR_POINTER:     return 60u;  // XC_hand2
+        case UI_CURSOR_TEXT:        return 152u; // XC_xterm
+        case UI_CURSOR_RESIZE_EW:   return 108u; // XC_sb_h_double_arrow
+        case UI_CURSOR_RESIZE_NS:   return 116u; // XC_sb_v_double_arrow
+        case UI_CURSOR_CROSSHAIR:   return 34u;  // XC_crosshair
+        case UI_CURSOR_MOVE:        return 52u;  // XC_fleur
+        case UI_CURSOR_GRAB:        return 58u;  // XC_hand1
+        case UI_CURSOR_GRABBING:    return 52u;  // XC_fleur
+        case UI_CURSOR_NOT_ALLOWED: return 0u;   // XC_X_cursor
+        case UI_CURSOR_WAIT:        return 150u; // XC_watch
+        case UI_CURSOR_RESIZE_NESW: return 136u; // XC_top_right_corner
+        case UI_CURSOR_RESIZE_NWSE: return 134u; // XC_top_left_corner
+        case UI_CURSOR_CELL:        return 90u;  // XC_plus
+        default:                    return 68u;  // XC_left_ptr
+    }
+}
+
+UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
+    if (!s || !s->xcb || !s->xwin || kind > UI_CURSOR_MAX) return 0u;
+    if (s->x11_cursor_font == XCB_NONE) {
+        xcb_font_t font = xcb_generate_id(s->xcb);
+        xcb_generic_error_t *err = xcb_request_check(s->xcb, xcb_open_font_checked(s->xcb, font, 6u, "cursor"));
+        if (err) {
+            free(err);
+            return 0u;
+        }
+        s->x11_cursor_font = font;
+    }
+    xcb_cursor_t cur = s->x11_cursors[kind];
+    if (cur == XCB_NONE) {
+        uint16_t glyph = x11_cursor_glyph(kind);
+        cur = xcb_generate_id(s->xcb);
+        xcb_create_glyph_cursor(
+            s->xcb, cur, s->x11_cursor_font, s->x11_cursor_font,
+            glyph, (uint16_t)(glyph + 1u),
+            0u, 0u, 0u,
+            0xFFFFu, 0xFFFFu, 0xFFFFu
+        );
+        s->x11_cursors[kind] = cur;
+    }
+    uint32_t vals[1] = { cur };
+    xcb_change_window_attributes(s->xcb, s->xwin, XCB_CW_CURSOR, vals);
+    xcb_flush(s->xcb);
+    s->cur_kind = kind;
+    return 1u;
 }
 
 UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {

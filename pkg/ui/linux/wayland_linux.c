@@ -511,12 +511,22 @@ static const struct wl_keyboard_listener kbd_l = {
 // The compositor accepts only the latest enter serial, even for the default arrow.
 static bool apply_cursor(LinuxShell *s, uint32_t kind) {
     static const uint32_t shapes[] = {
-        [UI_CURSOR_DEFAULT]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
-        [UI_CURSOR_POINTER]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
-        [UI_CURSOR_TEXT]      = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
-        [UI_CURSOR_RESIZE_EW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
-        [UI_CURSOR_RESIZE_NS] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+        [UI_CURSOR_DEFAULT]     = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+        [UI_CURSOR_POINTER]     = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        [UI_CURSOR_TEXT]        = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+        [UI_CURSOR_RESIZE_EW]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+        [UI_CURSOR_RESIZE_NS]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+        [UI_CURSOR_CROSSHAIR]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
+        [UI_CURSOR_MOVE]        = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE,
+        [UI_CURSOR_GRAB]        = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB,
+        [UI_CURSOR_GRABBING]    = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING,
+        [UI_CURSOR_NOT_ALLOWED] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED,
+        [UI_CURSOR_WAIT]        = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT,
+        [UI_CURSOR_RESIZE_NESW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE,
+        [UI_CURSOR_RESIZE_NWSE] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE,
+        [UI_CURSOR_CELL]        = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CELL,
     };
+    if (kind > UI_CURSOR_MAX) return false;
     if (!s->cur_mgr || !s->wl_ptr || !s->ptr_inside) return true;
     if (!s->cur_dev) {
         s->cur_dev = wp_cursor_shape_manager_v1_get_pointer(s->cur_mgr, s->wl_ptr);

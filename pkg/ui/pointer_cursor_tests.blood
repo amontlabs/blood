@@ -9,7 +9,16 @@ priv fn check_pointer_cursor_from_raw_zero_alloc() needs { std.r#test.Asserts } 
     assert ui.PointerCursor.from_raw(2u32) == Option.Some(ui.PointerCursor.Text)
     assert ui.PointerCursor.from_raw(3u32) == Option.Some(ui.PointerCursor.ResizeEW)
     assert ui.PointerCursor.from_raw(4u32) == Option.Some(ui.PointerCursor.ResizeNS)
-    assert ui.PointerCursor.from_raw(5u32) is Option.None
+    assert ui.PointerCursor.from_raw(5u32) == Option.Some(ui.PointerCursor.Crosshair)
+    assert ui.PointerCursor.from_raw(6u32) == Option.Some(ui.PointerCursor.Move)
+    assert ui.PointerCursor.from_raw(7u32) == Option.Some(ui.PointerCursor.Grab)
+    assert ui.PointerCursor.from_raw(8u32) == Option.Some(ui.PointerCursor.Grabbing)
+    assert ui.PointerCursor.from_raw(9u32) == Option.Some(ui.PointerCursor.NotAllowed)
+    assert ui.PointerCursor.from_raw(10u32) == Option.Some(ui.PointerCursor.Wait)
+    assert ui.PointerCursor.from_raw(11u32) == Option.Some(ui.PointerCursor.ResizeNESW)
+    assert ui.PointerCursor.from_raw(12u32) == Option.Some(ui.PointerCursor.ResizeNWSE)
+    assert ui.PointerCursor.from_raw(13u32) == Option.Some(ui.PointerCursor.Cell)
+    assert ui.PointerCursor.from_raw(14u32) is Option.None
     assert ui.PointerCursor.from_raw(99u32) is Option.None
     assert ui.PointerCursor.from_raw(4294967295u32) is Option.None
 }
@@ -38,7 +47,7 @@ priv fn check_fake_shell_set_cursor_zero_alloc(mut sh: ui.FakeShell) needs { std
     assert sh.cursor == ui.PointerCursor.Default && sh.cursor_changes == 5u64
 }
 
-test "PointerCursor wire discriminants match UI_CURSOR_* (0..=4), round-trip, and default to Default" {
+test "PointerCursor wire discriminants match UI_CURSOR_* (0..=13), round-trip, and default to Default" {
     let def: ui.PointerCursor = std.Default.default()
     assert def == ui.PointerCursor.Default
     assert ui.PointerCursor.Default.raw() == 0u32
@@ -46,6 +55,15 @@ test "PointerCursor wire discriminants match UI_CURSOR_* (0..=4), round-trip, an
     assert ui.PointerCursor.Text.raw() == 2u32
     assert ui.PointerCursor.ResizeEW.raw() == 3u32
     assert ui.PointerCursor.ResizeNS.raw() == 4u32
+    assert ui.PointerCursor.Crosshair.raw() == 5u32
+    assert ui.PointerCursor.Move.raw() == 6u32
+    assert ui.PointerCursor.Grab.raw() == 7u32
+    assert ui.PointerCursor.Grabbing.raw() == 8u32
+    assert ui.PointerCursor.NotAllowed.raw() == 9u32
+    assert ui.PointerCursor.Wait.raw() == 10u32
+    assert ui.PointerCursor.ResizeNESW.raw() == 11u32
+    assert ui.PointerCursor.ResizeNWSE.raw() == 12u32
+    assert ui.PointerCursor.Cell.raw() == 13u32
 
     check_pointer_cursor_from_raw_zero_alloc()
 }
@@ -69,7 +87,7 @@ test "Window.set_cursor fails closed when unopen, deduplicates on open headless 
         // Direct FFI with invalid host handle and out-of-range cursor kind must fail closed.
         assert ui.WindowHost.set_cursor(0u64, ui.PointerCursor.Pointer.raw()) == 0u64
         assert ui.WindowHost.set_cursor(42u64, ui.PointerCursor.Pointer.raw()) == 0u64
-        assert ui.WindowHost.set_cursor(42u64, 5u32) == 0u64
+        assert ui.WindowHost.set_cursor(42u64, 14u32) == 0u64
 
         // Live headless window when the linked host supports it (macOS/Windows/Linux with shell).
         let sh = ui.Window.open(160.0, 120.0, "cursor-test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
@@ -82,12 +100,21 @@ test "Window.set_cursor fails closed when unopen, deduplicates on open headless 
             assert sh.set_cursor(ui.PointerCursor.Pointer)
             assert sh.cursor == ui.PointerCursor.Pointer
             // Unknown raw discriminant must fail without clearing the active cursor.
-            assert ui.WindowHost.set_cursor(h, 5u32) == 0u64
+            assert ui.WindowHost.set_cursor(h, 14u32) == 0u64
             assert ui.WindowHost.set_cursor(h, 4294967295u32) == 0u64
             assert sh.set_cursor(ui.PointerCursor.Text)
             assert sh.set_cursor(ui.PointerCursor.ResizeEW)
             assert sh.set_cursor(ui.PointerCursor.ResizeNS)
-            assert sh.cursor == ui.PointerCursor.ResizeNS
+            assert sh.set_cursor(ui.PointerCursor.Crosshair)
+            assert sh.set_cursor(ui.PointerCursor.Move)
+            assert sh.set_cursor(ui.PointerCursor.Grab)
+            assert sh.set_cursor(ui.PointerCursor.Grabbing)
+            assert sh.set_cursor(ui.PointerCursor.NotAllowed)
+            assert sh.set_cursor(ui.PointerCursor.Wait)
+            assert sh.set_cursor(ui.PointerCursor.ResizeNESW)
+            assert sh.set_cursor(ui.PointerCursor.ResizeNWSE)
+            assert sh.set_cursor(ui.PointerCursor.Cell)
+            assert sh.cursor == ui.PointerCursor.Cell
             assert std.perf.heap_allocs() == a0
             sh.close()
             assert !sh.is_open() && sh.cursor == ui.PointerCursor.Default

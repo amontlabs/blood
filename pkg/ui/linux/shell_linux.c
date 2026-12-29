@@ -2001,6 +2001,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
 #endif
+    if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_set_cursor(s, UI_CURSOR_DEFAULT);
+    else if (s->kind == UI_SURFACE_XCB) (void)x11_set_cursor(s, UI_CURSOR_DEFAULT);
     reset_fd_watches(host);
     signal_wake(s);
     return host;
@@ -2080,10 +2082,11 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
 }
 
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
-    if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+    if (kind > UI_CURSOR_MAX) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
+    if (s->kind == UI_SURFACE_XCB) return x11_set_cursor(s, kind);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 

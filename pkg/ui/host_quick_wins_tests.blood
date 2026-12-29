@@ -342,6 +342,8 @@ test "host_clipboard_write rejects zero/headless handles and native hosts allow 
         assert x11.contains("ui_linux_scrub(cs->buf, cs->len);")
         assert x11.contains("if (cs->atom_clipboard == XCB_ATOM_NONE) return 0uLL;")
         assert x11.contains("xcb_flush(s->xcb) <= 0")
+        assert x11.contains("x11_set_cursor(LinuxShell *s, uint32_t kind)")
+        assert x11.contains("case UI_CURSOR_CELL:") && x11.contains("xcb_create_glyph_cursor(")
     }
 }
 

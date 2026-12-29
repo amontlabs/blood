@@ -38,11 +38,21 @@
 #define UI_WINDOW_LEVEL_SCREEN_SAVER 4u
 
 // Pointer cursor shapes for blood_ui_set_cursor (pkg/ui/host_abi.blood's PointerCursor.raw()).
-#define UI_CURSOR_DEFAULT   0u
-#define UI_CURSOR_POINTER   1u
-#define UI_CURSOR_TEXT      2u
-#define UI_CURSOR_RESIZE_EW 3u
-#define UI_CURSOR_RESIZE_NS 4u
+#define UI_CURSOR_DEFAULT     0u
+#define UI_CURSOR_POINTER     1u
+#define UI_CURSOR_TEXT        2u
+#define UI_CURSOR_RESIZE_EW   3u
+#define UI_CURSOR_RESIZE_NS   4u
+#define UI_CURSOR_CROSSHAIR   5u
+#define UI_CURSOR_MOVE        6u
+#define UI_CURSOR_GRAB        7u
+#define UI_CURSOR_GRABBING    8u
+#define UI_CURSOR_NOT_ALLOWED 9u
+#define UI_CURSOR_WAIT        10u
+#define UI_CURSOR_RESIZE_NESW 11u
+#define UI_CURSOR_RESIZE_NWSE 12u
+#define UI_CURSOR_CELL        13u
+#define UI_CURSOR_MAX         UI_CURSOR_CELL
 
 // blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
 #ifndef UI_PRESENT_SYNC_TX

@@ -38,7 +38,8 @@ impl std.Default for ui.kit.PopoverSide {
 /// Presentation and dismissal configuration for [[popover]].
 ///
 /// Non-positive or non-finite `width` hugs content; non-positive or non-finite `max_height`
-/// leaves height unconstrained. Negative or non-finite `radius` and `pad` clamp to `0.0`.
+/// leaves height unconstrained, and content past a positive `max_height` scrolls. Negative or
+/// non-finite `radius` and `pad` clamp to `0.0`.
 @derive(Copy, Eq, Show)
 pub struct PopoverConfig {
     pub width: f32 = 280.0
@@ -193,10 +194,13 @@ pub fn popover<Msg: std.Clone>(
                     max_h: max_h_pt
                     gap: POPOVER_GAP
                 }
-                v.col("panel", panel_box, |mut v| {
+                {
+                    // A height cap needs a scroll group, or content past the cap is unreachable.
+                    let g = if has_max_h { v.open_scroll("panel", panel_box) } else { v.open_col("panel", panel_box) }
+                    defer v.end(move g)
                     v.describe(ui.EXPANDED, "popover")
                     body(mut v)
-                })
+                }
                 if pad_right {
                     v.spacer("right", .Fill, .Fixed { pt: 0.0 })
                 }

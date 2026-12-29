@@ -470,3 +470,76 @@ test "ToastQueue enforces cap eviction, expiration, sticky TTL, pause/resume, an
     let id6 = capped.push(.Info, "Six", "", 0u32, true)
     assert id6 == 6u64
 }
+
+test "menu_with scrolls overflowing entries inside max_height instead of clipping them permanently" {
+    let entries: Vec<ui.kit.MenuEntry> = []
+    for i in 0..20u64 {
+        entries.push(ui.kit.MenuEntry.Action { id: "item_${i}", label: "Action ${i}" })
+    }
+    let app = OverlayApp {
+        menu: ui.kit.MenuState { open: true, highlighted: .None }
+        menu_cfg: ui.kit.MenuConfig { width: 220.0, max_height: 120.0, dismiss_on_outside: true }
+        menu_entries: move entries
+    }
+    let w = ui.Scene.open<Msg>(512, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+
+    let root = ui.key("root")
+    let mpanel = root.child("menu").child("frame").child("middle").child("panel")
+    let .Some(panel_ix) = w.slab.shown.find(mpanel) else { assert false; return }
+    let pr = w.slab.shown.presented[panel_ix]
+    assert pr.h == 120.0
+
+    // Last item (index 19) is initially clipped offscreen below the panel viewport.
+    let last_item = mpanel.index(19u64).child("box").child("item")
+    assert w.slab.v.decl.find(last_item) is .Some(_)
+    assert w.control(last_item) is .None
+
+    // Wheel-scrolling inside the menu panel moves the scroll offset and exposes the last item.
+    w.input_with(mut app, .Wheel { x: pr.x + 20.0, y: pr.y + 20.0, dy: 900.0 }, overlay_app_draw, overlay_app_on)
+    let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+    assert w.scroll_of(mpanel) > 100.0
+    let .Some(last_pick) = w.control(last_item) else { assert false; return }
+    let .Some(last_ix) = w.slab.shown.find(last_item) else { assert false; return }
+    let lr = w.slab.shown.presented[last_ix]
+    assert w.pick(.Control, lr.x + lr.w * 0.5, lr.y + lr.h * 0.5) == .Some(last_pick)
+
+    w.input_with(mut app, .Activate { id: last_item }, overlay_app_draw, overlay_app_on)
+    let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+    assert app.last_menu == .Some(19u32) && !app.menu.open
+}
+
+test "popover center alignment keeps right spacer outside panel" {
+    let w = ui.Scene.open<u32>(256, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(0u32, mut sh, text, |_: u32, mut v: ui.View<u32>| {
+        v.col("root", ui.Box.fill()) { mut v =>
+            ui.kit.popover(mut v, "pop", true, .Dark, ui.kit.PopoverConfig {
+                side: .Bottom
+                align: .Center
+                width: 200.0
+                max_height: 120.0
+                pad: 8.0
+            }, 99u32) { mut v =>
+                v.label("Centered")
+            }
+        }
+    })
+    let middle = ui.key("root").child("pop").child("frame").child("middle")
+    let panel = middle.child("panel")
+    let right = middle.child("right")
+    let .Some(pix) = w.slab.shown.find(panel) else { assert false; return }
+    let .Some(rix) = w.slab.shown.find(right) else { assert false; return }
+    let pr = w.slab.shown.presented[pix]
+    let rr = w.slab.shown.presented[rix]
+    assert pr.w == 200.0
+    // Short content still hugs below the cap.
+    assert pr.h > 0.0 && pr.h < 120.0
+    assert pr.x >= 219.0 && pr.x <= 221.0
+    assert rr.x >= pr.x + pr.w - 1.0
+}

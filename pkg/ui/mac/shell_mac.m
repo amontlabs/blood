@@ -4733,6 +4733,20 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
     return ok ? 1uLL : 0uLL;
 }
 
+uint64_t blood_ui_system_dark(void) {
+    @autoreleasepool {
+        // NSApp follows the OS until something gives it an appearance of its own.
+        if ([NSThread isMainThread] && NSApp && !NSApp.appearance) {
+            NSAppearanceName best = [NSApp.effectiveAppearance
+                bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
+            if (best) return [best isEqualToString:NSAppearanceNameDarkAqua] ? 2uLL : 1uLL;
+        }
+        // The key is absent in light mode.
+        NSString *style = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"];
+        return style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame ? 2uLL : 1uLL;
+    }
+}
+
 // Cancels every live one-shot FD watch bound to host through fd_watch_cancel_and_drain_locked.
 // Caller holds a borrow on host and MUST NOT hold s->mu or g_shells.
 static void unwatch_all_fds_for_host(uint64_t host) {

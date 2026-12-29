@@ -3915,6 +3915,15 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
     ok = ok && blood_ui_poll(h, 0, pre_ev, 4) == 0;
     // Headless has no window, so even a zero-length clipboard clear still returns 0.
     ok = ok && blood_ui_clipboard_write(h, NULL, 0) == 0;
+    // The OS appearance is light or dark, and stays the OS's when the app picks its own.
+    uint64_t os_dark = blood_ui_system_dark();
+    ok = ok && (os_dark == 1uLL || os_dark == 2uLL);
+    if (NSApp) {
+        NSAppearance *app_look = NSApp.appearance;
+        NSApp.appearance = [NSAppearance appearanceNamed:os_dark == 2uLL ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+        ok = ok && blood_ui_system_dark() == os_dark;
+        NSApp.appearance = app_look;
+    }
     ok = ok && blood_ui_post_event(0, 1u, 0, 0, 0) == 0;
 
     // Three identical EV_TICKs coalesce to one; consecutive trailing EV_MOVEs with matching mods

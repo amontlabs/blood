@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 59
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 60
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 59 blood_ui_* prototypes
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 60 blood_ui_* prototypes
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -217,7 +217,7 @@
 #define UI_CAP_IME               (1uLL << 14)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (60 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -238,6 +238,8 @@
 // - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
 //   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
+// - blood_ui_system_dark: the OS appearance now, with or without a window: 0 = unsupported
+//   (Linux/Windows/iOS/Android), 1 = light, 2 = dark.
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in
 //   stub builds, or on macOS when a scripted headless shell exists or any live shell inbox has

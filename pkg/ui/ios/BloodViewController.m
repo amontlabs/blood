@@ -197,6 +197,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t h, const UiImeCursor *cursor, uint64_t
     return 1;
 }
 
+uint64_t blood_ui_system_dark(void) {
+    return 0uLL;
+}
+
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
 @implementation BloodSurface

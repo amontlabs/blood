@@ -5,12 +5,15 @@
 namespace ui
 
 /// How a node sizes itself along one axis: a fixed length, a share of what its parent has left,
-/// or its content.
+/// or its content. Siblings split what is left by weight: `Fill` counts as `1.0` and `Weight` as
+/// `w`, so `0.3` beside `0.7` stays 30/70 at any size. A `w` that is not positive and finite gets no
+/// share, only its minimum. Across its parent, a positive weight fills like `Fill`.
 @derive(Eq, Show, Copy)
 pub enum Sizing {
     Fixed { pt: f32 }
     Fill
     Hug
+    Weight { w: f32 }
 }
 
 @budget(max_heap_allocs: 0)
@@ -21,6 +24,8 @@ pub fn Sizing.fill() -> ui.Sizing { ui.Sizing.Fill }
 
 @budget(max_heap_allocs: 0)
 pub fn Sizing.hug() -> ui.Sizing { ui.Sizing.Hug }
+
+pub fn Sizing.weight(w: f32) -> ui.Sizing { ui.Sizing.Weight { w } }
 
 /// Where a row puts its children across: at its top, centred, at its bottom, or with their
 /// first baselines on one line.

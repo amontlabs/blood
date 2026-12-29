@@ -115,7 +115,10 @@ priv fn resolved_base_at(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui
         }
         ui.engine.Kind.Stack => pt + resolved_base_at(decl, heights, laid, c0, clamp_h(decl, c0, across_len(heights[c0], inner, laid.nat[c0].h)), true)
         ui.engine.Kind.Col { align: _ } => {
-            let ch = clamp_h(decl, c0, if heights[c0] is ui.Sizing.Fill { col_fill_share(decl, heights, laid, j, inner) } else { laid.nat[c0].h })
+            let ch = clamp_h(decl, c0, match flex_weight(heights[c0]) {
+                .Some(weight) => weighted_len(col_fill_share(decl, heights, laid, j, inner), weight)
+                .None => laid.nat[c0].h
+            })
             let justify = decl.justify[j]
             let lead: f32 = if justify is ui.Justify.Start { 0.0 } else {
                 let (off, _) = col_justify(decl, heights, laid, j, inner, justify)
@@ -126,12 +129,18 @@ priv fn resolved_base_at(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui
         ui.engine.Kind.Scroll => {
             let (sy0, view_h) = inset_span(0.0, h, border_w_of(decl, j))
             let s_inner = ui.nonneg_f32(view_h - pad_y(pad))
-            let ch = clamp_h(decl, c0, if heights[c0] is ui.Sizing.Fill { col_fill_share(decl, heights, laid, j, s_inner) } else { laid.nat[c0].h })
+            let ch = clamp_h(decl, c0, match flex_weight(heights[c0]) {
+                .Some(weight) => weighted_len(col_fill_share(decl, heights, laid, j, s_inner), weight)
+                .None => laid.nat[c0].h
+            })
             sy0 + pt + resolved_base_at(decl, heights, laid, c0, ch, true)
         }
         ui.engine.Kind.Grid { at: _, cols } => {
             let n = cols.to_u64()
-            let ch = clamp_h(decl, c0, if n > 0 && heights[c0] is ui.Sizing.Fill { grid_row(decl, c0, end, n, laid).h } else { laid.nat[c0].h })
+            let ch = clamp_h(decl, c0, match flex_weight(heights[c0]) {
+                .Some(weight) if n > 0 => if weight > 0.0 { grid_row(decl, c0, end, n, laid).h } else { 0.0 }
+                _ => laid.nat[c0].h
+            })
             pt + resolved_base_at(decl, heights, laid, c0, ch, true)
         }
         ui.engine.Kind.List { at: _ } => {
@@ -277,74 +286,103 @@ priv fn justify_offsets(justify: ui.Justify, inner: f32, used: f32, count: u64) 
     }
 }
 
-/// Zero-allocation water-filling target `t` for `Fill` children with `[min, max]` bounds so
-/// `sum clamp(t, lo_j, hi_j)` matches `budget` when feasible, redistributing space freed by clamped
-/// siblings and leaving any excess above `sum hi_j` for `Justify`.
+/// Share weight of a size that takes a part of the leftover length: `1.0` for `Fill`, `w` for
+/// `Weight`, and `0.0` for a `Weight` that is not positive and finite. `.None` for other sizes.
+@inline(always)
+priv fn flex_weight(size: ui.Sizing) -> Option<f64> {
+    match size {
+        ui.Sizing.Fill => .Some(1.0)
+        ui.Sizing.Weight { w } => .Some(if std.f32.is_finite(w) && w > 0.0 { w.to_f64() } else { 0.0 })
+        ui.Sizing.Fixed { pt: _ } | ui.Sizing.Hug => .None
+    }
+}
+
+/// Length of a child with `weight` at `share` per unit. A share set by a tiny weight can be too large
+/// for `f32` next to a heavy sibling, which must then reach its maximum instead of infinity.
+@inline(always)
+priv fn weighted_len(share: f64, weight: f64) -> f32 {
+    std.num.min<f64>(share * weight, std.f32.MAX.to_f64()).to_f32()
+}
+
+/// Zero-allocation water-filling: the length `t` per unit of weight for `Fill` and `Weight` children
+/// with `[min, max]` bounds, so `sum clamp(t * weight_j, lo_j, hi_j)` matches `budget` when feasible.
+/// Space freed by clamped siblings is redistributed, and any excess above `sum hi_j` is left for
+/// `Justify`. Works in `f64` so weights many orders of magnitude apart keep their proportions.
 @budget(max_heap_allocs: 0)
-priv fn bounded_fill_share(decl: ui.engine.Decl, sizes: Vec<ui.Sizing>, i: u64, end: u64, budget: f32, horizontal: bool, fills: u64) -> f32 {
+priv fn bounded_fill_share(decl: ui.engine.Decl, sizes: Vec<ui.Sizing>, i: u64, end: u64, budget: f32, horizontal: bool, fills: u64) -> f64 {
     if fills == 0u64 || !(budget > 0.0) { return 0.0 }
-    if fills == 1u64 { return budget }
     let budget64 = budget.to_f64()
     let sum_lo: f64 = 0.0
     let sum_hi: f64 = 0.0
-    let max_hi: f32 = 0.0
+    let total_weight: f64 = 0.0
+    let least_weight: f64 = std.f64.INFINITY
+    // Largest `t` at which some child still grows: past it every bounded child sits at its maximum.
+    let max_t: f64 = 0.0
     let any_unbounded = false
     loop (j: u64 = i + 1) {
         if j >= end { break () }
-        if sizes[j] is ui.Sizing.Fill {
+        if flex_weight(sizes[j]) is .Some(weight) {
             let (lo, hi) = effective_bounds_axis(decl, j, horizontal)
             sum_lo = sum_lo + lo.to_f64()
-            if hi > 0.0 {
-                sum_hi = sum_hi + hi.to_f64()
-                if hi > max_hi { max_hi = hi }
+            if weight <= 0.0 {
+                sum_hi = sum_hi + lo.to_f64()
             } else {
-                any_unbounded = true
+                total_weight = total_weight + weight
+                least_weight = std.num.min<f64>(least_weight, weight)
+                if hi > 0.0 {
+                    sum_hi = sum_hi + hi.to_f64()
+                    max_t = std.num.max<f64>(max_t, hi.to_f64() / weight)
+                } else {
+                    any_unbounded = true
+                }
             }
         }
         continue(decl.end[j].to_u64())
     }
-    if sum_lo >= budget64 { return 0.0 }
-    if !any_unbounded && sum_hi <= budget64 { return max_hi }
-    let t_lo: f64 = 0.0
-    let t_hi: f64 = budget64
-    let t: f64 = budget64 / fills.to_f64()
+    if total_weight <= 0.0 || sum_lo >= budget64 { return 0.0 }
+    if !any_unbounded && sum_hi <= budget64 { return max_t }
+    if fills == 1u64 { return budget64 / total_weight }
+    // The answer lies between everyone above the minimum and the lightest child taking everything.
+    // Weights can put these bounds dozens of orders of magnitude apart, so bisect by magnitude.
+    let t_lo: f64 = (budget64 - sum_lo) / total_weight
+    let t_hi: f64 = budget64 / least_weight
+    let t: f64 = budget64 / total_weight
     for _ in 0..64u64 {
         let fixed_sum: f64 = 0.0
-        let free_count: f64 = 0.0
+        let free_weight: f64 = 0.0
         loop (j: u64 = i + 1) {
             if j >= end { break () }
-            if sizes[j] is ui.Sizing.Fill {
+            if flex_weight(sizes[j]) is .Some(weight) {
                 let (lo, hi) = effective_bounds_axis(decl, j, horizontal)
-                let lo64 = lo.to_f64()
-                let hi64 = hi.to_f64()
-                if lo > 0.0 && t < lo64 {
-                    fixed_sum = fixed_sum + lo64
-                } else if hi > 0.0 && t > hi64 {
-                    fixed_sum = fixed_sum + hi64
+                let want = t * weight
+                if want < lo.to_f64() || weight <= 0.0 {
+                    fixed_sum = fixed_sum + lo.to_f64()
+                } else if hi > 0.0 && want > hi.to_f64() {
+                    fixed_sum = fixed_sum + hi.to_f64()
                 } else {
-                    free_count = free_count + 1.0
+                    free_weight = free_weight + weight
                 }
             }
             continue(decl.end[j].to_u64())
         }
-        let total = fixed_sum + free_count * t
-        if total == budget64 { return t.to_f32() }
+        let total = fixed_sum + free_weight * t
+        if total == budget64 { return t }
         if total < budget64 { t_lo = t } else { t_hi = t }
-        let next_t = if free_count > 0.0 { (budget64 - fixed_sum) / free_count } else { (t_lo + t_hi) * 0.5 }
-        if free_count > 0.0 && next_t == t { return t.to_f32() }
-        let cand = if next_t > t_lo && next_t < t_hi { next_t } else { (t_lo + t_hi) * 0.5 }
-        if cand == t { return cand.to_f32() }
-        t = cand
+        let next_t = if free_weight > 0.0 { (budget64 - fixed_sum) / free_weight } else { 0.0 }
+        if next_t == t { return t }
+        if !(next_t > t_lo && next_t < t_hi) { next_t = (t_lo * t_hi).sqrt() }
+        if next_t == t { return t }
+        t = next_t
     }
-    ((t_lo + t_hi) * 0.5).to_f32()
+    t
 }
 
-/// A child's length across its parent: all of `room` when it fills, its natural length
-/// otherwise, and no more than `room` when it hugs.
+/// A child's length across its parent: all of `room` when it fills or has a positive weight, its
+/// natural length otherwise, and no more than `room` when it hugs.
 @budget(max_heap_allocs: 0)
 priv fn across_len(l: ui.Sizing, room: f32, nat: f32) -> f32 {
     match l {
-        ui.Sizing.Fill => room
+        ui.Sizing.Fill | ui.Sizing.Weight { w: _ } => if flex_weight(l) is .Some(weight) && weight > 0.0 { room } else { 0.0 }
         ui.Sizing.Fixed { pt } => ui.nonneg_f32(pt)
         ui.Sizing.Hug => if nat < room { ui.nonneg_f32(nat) } else { room }
     }
@@ -613,6 +651,7 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             let fill_nat: f32 = 0.0
             let fills_equal = true
             let fill_bounded = false
+            let weight_total: f64 = 0.0
             let hugs: u64 = 0
             let fills: u64 = 0
             let count: u64 = 0
@@ -625,6 +664,14 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                             else if w != fill_nat { fills_equal = false }
                             let (lo, hi) = effective_bounds_axis(decl, j, true)
                             if lo > 0.0 || hi > 0.0 { fill_bounded = true }
+                            weight_total = weight_total + 1.0
+                            fills = fills + 1
+                        }
+                        ui.Sizing.Weight { w: _ } => {
+                            fills_equal = false
+                            let (lo, hi) = effective_bounds_axis(decl, j, true)
+                            if lo > 0.0 || hi > 0.0 { fill_bounded = true }
+                            weight_total = weight_total + (flex_weight(widths[j]) ?? 0.0)
                             fills = fills + 1
                         }
                         ui.Sizing.Fixed { pt } => fixed_total = fixed_total + clamp_w(decl, j, pt)
@@ -646,13 +693,13 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                 row_hug_cap(decl, widths, laid, i, end, hug_total, hugs)
             } else { hug_total }
             let left_for_fills = ui.nonneg_f32(available - hug_total)
-            let share: f32 = if fills > 0 {
+            let share: f64 = if weight_total > 0.0 {
                 let raw = if fill_bounded {
                     bounded_fill_share(decl, widths, i, end, left_for_fills, true, fills)
                 } else {
-                    left_for_fills / fills.to_f32()
+                    left_for_fills.to_f64() / weight_total
                 }
-                if unnarrowed && fills_equal { more(raw, fill_nat) } else { raw }
+                if unnarrowed && fills_equal { std.num.max<f64>(raw, fill_nat.to_f64()) } else { raw }
             } else { 0.0 }
             let hug_left = hug_total
             let x = x0
@@ -660,7 +707,9 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             loop (j: u64 = i + 1) {
                 if j >= end { break () } else {
                     let w = match widths[j] {
-                        ui.Sizing.Fill => clamp_w(decl, j, share)
+                        ui.Sizing.Fill | ui.Sizing.Weight { w: _ } => {
+                            clamp_w(decl, j, weighted_len(share, flex_weight(widths[j]) ?? 0.0))
+                        }
                         ui.Sizing.Fixed { pt } => clamp_w(decl, j, pt)
                         ui.Sizing.Hug => {
                             let want = laid.nat[j].w
@@ -998,7 +1047,10 @@ priv fn grow_h(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, i: u64, mut laid: 
                         loop (c: u64 = j) {
                             if c >= next { break () } else {
                                 laid.target[c].y = y
-                                laid.target[c].h = clamp_h(decl, c, if heights[c] is ui.Sizing.Fill { row.h } else { laid.nat[c].h })
+                                laid.target[c].h = clamp_h(decl, c, match flex_weight(heights[c]) {
+                                    .Some(weight) => if weight > 0.0 { row.h } else { 0.0 }
+                                    .None => laid.nat[c].h
+                                })
                                 continue(decl.end[c].to_u64())
                             }
                         }
@@ -1013,26 +1065,28 @@ priv fn grow_h(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, i: u64, mut laid: 
 }
 
 @budget(max_heap_allocs: 0)
-priv fn col_fill_share(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui.engine.Laid, i: u64, room: f32) -> f32 {
+priv fn col_fill_share(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui.engine.Laid, i: u64, room: f32) -> f64 {
     let end = decl.end[i].to_u64()
     let used: f32 = 0.0
     let fills: u64 = 0
+    let weight_total: f64 = 0.0
     let fill_bounded = false
     let count: u64 = 0
     loop (j: u64 = i + 1) {
         if j >= end { break () }
-        if heights[j] is ui.Sizing.Fill {
+        if flex_weight(heights[j]) is .Some(weight) {
             let (lo, hi) = effective_bounds_axis(decl, j, false)
             if lo > 0.0 || hi > 0.0 { fill_bounded = true }
+            weight_total = weight_total + weight
             fills = fills + 1
         } else { used = used + laid.nat[j].h }
         count = count + 1
         continue(decl.end[j].to_u64())
     }
     let left = room - used - gaps(decl, i, count)
-    if fills > 0 && left > 0.0 {
+    if weight_total > 0.0 && left > 0.0 {
         if fill_bounded { bounded_fill_share(decl, heights, i, end, left, false, fills) }
-        else { left / fills.to_f32() }
+        else { left.to_f64() / weight_total }
     } else { 0.0 }
 }
 
@@ -1044,7 +1098,10 @@ priv fn col_justify(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui.engi
     let count: u64 = 0u64
     loop (j: u64 = i + 1) {
         if j >= end { break () }
-        let h = clamp_h(decl, j, if heights[j] is ui.Sizing.Fill { share } else { laid.nat[j].h })
+        let h = clamp_h(decl, j, match flex_weight(heights[j]) {
+            .Some(weight) => weighted_len(share, weight)
+            .None => laid.nat[j].h
+        })
         used_children = used_children + h
         count = count + 1u64
         continue(decl.end[j].to_u64())
@@ -1056,13 +1113,16 @@ priv fn col_justify(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui.engi
 priv fn stack_h(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, i: u64, mut laid: ui.engine.Laid, top: f32, room: f32, fill: bool, justify: ui.Justify) {
     let end = decl.end[i].to_u64()
     let gap = gap_of(decl, i)
-    let share: f32 = if fill { col_fill_share(decl, heights, laid, i, room) } else { 0.0 }
+    let share: f64 = if fill { col_fill_share(decl, heights, laid, i, room) } else { 0.0 }
     let y = top
     let used_children: f32 = 0.0
     let count: u64 = 0u64
     loop (j: u64 = i + 1) {
         if j >= end { break () } else {
-            let h = clamp_h(decl, j, if fill && heights[j] is ui.Sizing.Fill { share } else { laid.nat[j].h })
+            let h = clamp_h(decl, j, match flex_weight(heights[j]) {
+                .Some(weight) if fill => weighted_len(share, weight)
+                _ => laid.nat[j].h
+            })
             laid.target[j].y = y
             laid.target[j].h = h
             used_children = used_children + h

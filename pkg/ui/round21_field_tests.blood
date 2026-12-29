@@ -318,11 +318,19 @@ test "Round 21: Shift+Space, Cmd+A/C/X/V, Cmd+Z/Shift+Z, and WindowHost clipboar
             lw.input_with(mut lapp, cmd_key('a'), field_app_draw, field_app_on)
             lw.clipboard = "stale"
             assert live_sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 120, b: 0, t_ns: 7u64 }, mut lw, mut lapp, field_app_draw, field_app_on)
-            assert lapp.value.value == "keep"
-            assert lapp.value.selection.anchor == 0u64 && lapp.value.selection.caret == 4u64
-            assert lw.eph.selection is Option.Some(lsel) && lsel.anchor == 0u32 && lsel.head == 4u32
-            assert live_sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 0, t_ns: 8u64 }, mut lw, mut lapp, field_app_draw, field_app_on)
-            assert lapp.value.value == "keep" && lw.clipboard == ""
+            if ui.host_capabilities().has(ui.CAP_GLASS) {
+                // macOS headless maintains an in-memory clipboard: Cmd+X cuts into it and Cmd+V restores.
+                assert lapp.value.value == ""
+                assert live_sh.clipboard_read() == .Some("keep")
+                assert live_sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 0, t_ns: 8u64 }, mut lw, mut lapp, field_app_draw, field_app_on)
+                assert lapp.value.value == "keep" && lw.clipboard == "keep"
+            } else {
+                assert lapp.value.value == "keep"
+                assert lapp.value.selection.anchor == 0u64 && lapp.value.selection.caret == 4u64
+                assert lw.eph.selection is Option.Some(lsel) && lsel.anchor == 0u32 && lsel.head == 4u32
+                assert live_sh.route_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 0, t_ns: 8u64 }, mut lw, mut lapp, field_app_draw, field_app_on)
+                assert lapp.value.value == "keep" && lw.clipboard == ""
+            }
         }
     }
 }

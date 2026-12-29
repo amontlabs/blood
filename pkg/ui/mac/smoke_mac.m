@@ -4454,8 +4454,26 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
     // Headless defaults to silent/inbox-only without BLOOD_UI_HEADLESS_SCRIPT=1 (no canned events).
     HostEvent pre_ev[4];
     ok = ok && blood_ui_poll(h, 0, pre_ev, 4) == 0;
-    // Headless has no window, so even a zero-length clipboard clear still returns 0.
-    ok = ok && blood_ui_clipboard_write(h, NULL, 0) == 0;
+    // Headless keeps its own UTF-8 clipboard, up to 16 MiB, and never a partial read.
+    static const uint8_t clip_msg[] = "headless-clip";
+    const uint64_t clip_len = sizeof(clip_msg) - 1u;
+    uint8_t clip_buf[32] = { 0 };
+    ok = ok && blood_ui_clipboard_read(h, NULL, 0) == 0uLL;
+    ok = ok && blood_ui_clipboard_write(h, NULL, 4uLL) == 0uLL;
+    ok = ok && blood_ui_clipboard_write(0uLL, clip_msg, clip_len) == 0uLL;
+    ok = ok && blood_ui_clipboard_write(h, clip_msg, clip_len) == 1uLL;
+    ok = ok && blood_ui_clipboard_read(h, NULL, 0) == clip_len;
+    ok = ok && blood_ui_clipboard_read(h, clip_buf, 4uLL) == 0uLL && clip_buf[0] == 0u;
+    ok = ok && blood_ui_clipboard_read(h, clip_buf, sizeof(clip_buf)) == clip_len;
+    ok = ok && memcmp(clip_buf, clip_msg, (size_t)clip_len) == 0;
+    const uint64_t clip_max = 16uLL * 1024uLL * 1024uLL;
+    uint8_t *clip_big = (uint8_t *)calloc((size_t)clip_max + 1u, 1u);
+    ok = ok && clip_big && blood_ui_clipboard_write(h, clip_big, clip_max + 1uLL) == 0uLL;
+    ok = ok && blood_ui_clipboard_read(h, NULL, 0) == clip_len;
+    ok = ok && blood_ui_clipboard_write(h, clip_big, clip_max) == 1uLL && blood_ui_clipboard_read(h, NULL, 0) == clip_max;
+    free(clip_big);
+    ok = ok && blood_ui_clipboard_write(h, NULL, 0uLL) == 1uLL;
+    ok = ok && blood_ui_clipboard_read(h, NULL, 0) == 0uLL;
     ok = ok && blood_ui_post_event(0, 1u, 0, 0, 0) == 0;
 
     // Three identical EV_TICKs coalesce to one; consecutive trailing EV_MOVEs with matching mods

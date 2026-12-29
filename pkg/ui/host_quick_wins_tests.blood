@@ -303,7 +303,7 @@ test "Style.caret_ink overrides dim placeholder color and survives encode_gpu th
     assert q_td[0u64] > 0.7 && q_tl[0u64] < 0.05
 }
 
-test "host_clipboard_write rejects zero/headless handles and native hosts allow zero-length clear, macOS Edit/Window menus, and gated headless script" {
+test "host_clipboard_write rejects zero handles, keeps a headless clipboard on macOS only, and allows zero-length clear, macOS Edit/Window menus, and gated headless script" {
     provide { ui.WindowHost } {
         assert !ui.engine.host_clipboard_write(0u64, "")
         assert !ui.engine.host_clipboard_write(0u64, "secret")
@@ -311,7 +311,15 @@ test "host_clipboard_write rejects zero/headless handles and native hosts allow 
             let sh = ui.Window.open(128.0, 64.0, "clip-clear", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
             defer sh.close()
             assert sh.is_open()
-            assert !sh.clipboard_write("")
+            if ui.host_capabilities().has(ui.CAP_GLASS) {
+                assert sh.clipboard_read() is .None
+                assert sh.clipboard_write("hello headless")
+                assert sh.clipboard_read() == .Some("hello headless")
+                assert sh.clipboard_write("")
+                assert sh.clipboard_read() is .None
+            } else {
+                assert !sh.clipboard_write("")
+            }
         }
     }
     provide { std.sys.FsSys, std.sys.SystemFs } {
@@ -322,7 +330,6 @@ test "host_clipboard_write rejects zero/headless handles and native hosts allow 
         let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
 
         assert !sf.contains("if host == 0u64 || text.len == 0u64")
-        assert mac.contains("if (!s || !s->window || (len > 0uLL && !text)) return 0;")
         assert mac.contains("if (len == 0uLL) {\n            [pb clearContents];\n            return 1;\n        }")
         assert mac.contains("@selector(undo:)") && mac.contains("@selector(redo:)")
         assert mac.contains("@selector(cut:)") && mac.contains("@selector(copy:)")

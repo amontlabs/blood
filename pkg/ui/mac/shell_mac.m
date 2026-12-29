@@ -50,6 +50,7 @@
 #define UI_OVERLAY_INLINE_CAP 32u
 #define UI_TEXT_CTX_MAX_BYTES 1048576u
 #define UI_TEXT_CTX_KEEP_CAP  4096u
+#define UI_HEADLESS_CLIP_MAX  (16uLL * 1024uLL * 1024uLL)
 // Max lead accepted from CADisplayLink.targetTimestamp ahead of mach_absolute_time (covers 24-120 Hz
 // displays with triple buffering while rejecting stale or bogus post-sleep/mock timestamps).
 #define UI_DISPLAY_LINK_MAX_LEAD_NS 100000000uLL
@@ -222,6 +223,9 @@ typedef struct MacShell {
     bool               ime_in_key;
     bool               ime_had_preedit;
     bool               ime_key_repeat;
+    // Guarded by s->mu: a headless shell's own UTF-8 clipboard, NULL when empty.
+    uint8_t           *headless_clip;
+    uint64_t           headless_clip_len;
 
     // Headless telemetry: frames by kind, and Metal submit samples (microseconds).
     uint32_t           paint_n;
@@ -6397,9 +6401,27 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
     }
 }
 
+// Takes ownership of text (NULL to clear). Caller holds s->mu, or s has no other user left.
+static void set_headless_clip_locked(MacShell *s, uint8_t *text, uint64_t len) {
+    free(s->headless_clip);
+    s->headless_clip = text;
+    s->headless_clip_len = len;
+}
+
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     BORROW_SHELL(s, host);
-    if (!s || !s->window) return 0;
+    if (!s) return 0;
+    if (s->headless) {
+        pthread_mutex_lock(&s->mu);
+        uint64_t n = s->headless_clip_len;
+        if (out && cap) {
+            if (n > cap) n = 0uLL;
+            if (n) memcpy(out, s->headless_clip, (size_t)n);
+        }
+        pthread_mutex_unlock(&s->mu);
+        return n;
+    }
+    if (!s->window) return 0;
     @autoreleasepool {
         NSString *str = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
         NSUInteger n = [str lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
@@ -6412,7 +6434,19 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     BORROW_SHELL(s, host);
-    if (!s || !s->window || (len > 0uLL && !text)) return 0;
+    if (!s || (len > 0uLL && !text)) return 0;
+    if (s->headless) {
+        // Headless windows never touch the user's pasteboard, so parallel runs stay isolated.
+        if (len > UI_HEADLESS_CLIP_MAX) return 0;
+        uint8_t *copy = len ? (uint8_t *)malloc((size_t)len) : NULL;
+        if (len && !copy) return 0;
+        if (copy) memcpy(copy, text, (size_t)len);
+        pthread_mutex_lock(&s->mu);
+        set_headless_clip_locked(s, copy, len);
+        pthread_mutex_unlock(&s->mu);
+        return 1;
+    }
+    if (!s->window) return 0;
     @autoreleasepool {
         NSPasteboard *pb = NSPasteboard.generalPasteboard;
         if (len == 0uLL) {
@@ -7742,6 +7776,7 @@ static void finish_close_shell(MacShell *s) {
     s->a11y_sel_id = 0uLL;
     s->a11y_sel_start = 0u;
     s->a11y_sel_end = 0u;
+    set_headless_clip_locked(s, NULL, 0uLL);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->a11y_mu);
@@ -7821,6 +7856,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->overlay_hits_len = 0u;
     s->overlay_hits_blocking = 0u;
     s->overlay_hits_explicit = false;
+    set_headless_clip_locked(s, NULL, 0uLL);
     s->left_drag_owner = 0u;
     s->right_mouse_owner = 0u;
     s->middle_drag_owner = 0u;

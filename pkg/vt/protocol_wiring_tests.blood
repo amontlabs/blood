@@ -1001,3 +1001,24 @@ test "OSC 1337 CurrentDir and OSC 7 preserve wire order in terminal cwd" {
     t.feed_str("\x1b]7;file://host/third\x07\x1b]1337;CurrentDir=/fourth\x1b\\")
     assert t.cwd() == "/fourth"
 }
+
+test "invalid UTF-8 in OSC 0/1/2/7/8/9;9 keeps the prior title, cwd, and open hyperlink" {
+    let t = pw_term(4, 20, .Disabled)
+    t.feed_str("\x1b]0;Initial\x07\x1b]7;file:///work\x07\x1b]8;id=k1;https://example.com\x07A")
+    let _ = pw_drain(mut t)
+    assert t.title() == "Initial"
+    assert t.icon_title() == "Initial"
+    assert t.cwd() == "file:///work"
+
+    t.feed(b"\x1b]0;\xff\xfe\x07\x1b]1;\xff\x07\x1b]2;\xc0\xaf\x07\x1b]7;\xff\x07\x1b]9;9;\xff\xfe\x07\x1b]8;id=k2;\xff\xfe\x07B")
+    assert pw_drain(mut t).len() == 0
+    assert t.title() == "Initial"
+    assert t.icon_title() == "Initial"
+    assert t.cwd() == "file:///work"
+    assert t.hyperlink_at(0, 1) == .Some(Hyperlink { id: "k1", uri: "https://example.com" })
+
+    // Explicit empty payloads still close the link and clear the title.
+    t.feed_str("\x1b]8;;\x07C\x1b]2;\x07")
+    assert t.hyperlink_at(0, 2) is .None
+    assert t.title() == ""
+}

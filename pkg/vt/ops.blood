@@ -3523,10 +3523,12 @@ priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut
     if cmd == 0u64 || cmd == 1u64 || cmd == 2u64 {
         if !has_rest { return }
         if cmd != 1u64 && !std.bytes.eq(sink.title_str[0u64..sink.title_str.len()], rest) {
-            sink.title_str = std.bytes.to_str(rest) ?? ""
+            let .Some(title) = ox_to_str_opt(rest) else { return }
+            sink.title_str = move title
         }
         if cmd == 1u64 && !std.bytes.eq(sink.icon_str[0u64..sink.icon_str.len()], rest) {
-            sink.icon_str = std.bytes.to_str(rest) ?? ""
+            let .Some(icon) = ox_to_str_opt(rest) else { return }
+            sink.icon_str = move icon
         }
         if cmd == 0u64 && !std.bytes.eq(sink.icon_str[0u64..sink.icon_str.len()], sink.title_str[0u64..sink.title_str.len()]) {
             sink.icon_str = sink.title_str.clone()
@@ -3537,18 +3539,21 @@ priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut
         if has_rest { op_dispatch_osc4(mut sink, mut palette, term, rest) }
     } else if cmd == 7u64 {
         if !has_rest { return }
-        if !std.bytes.eq(sink.cwd_str[0u64..sink.cwd_str.len()], rest) { sink.cwd_str = std.bytes.to_str(rest) ?? "" }
+        if !std.bytes.eq(sink.cwd_str[0u64..sink.cwd_str.len()], rest) {
+            let .Some(cwd) = ox_to_str_opt(rest) else { return }
+            sink.cwd_str = move cwd
+        }
         if sink.other_count < MAX_QUEUED_OTHER { sink.push_event(.Cwd(sink.cwd_str.clone())) }
     } else if cmd == 8u64 {
         if !has_rest { return }
         let semi2: u64 = find_byte(rest, 0u64, ';')
         if semi2 >= rest.len() { return }
         let uri_bytes: [u8] = rest[semi2 + 1u64..rest.len()]
-        let uri_s: str = if uri_bytes.len() == 0u64 { "" } else { std.bytes.to_str(uri_bytes) ?? "" }
-        if uri_s.len() == 0u64 {
+        if uri_bytes.len() == 0u64 {
             if s.active_link is .Some(_) { s.active_link = .None; s.invalidate_style_cache() }
         } else {
-            s.active_link = .Some(Hyperlink { id: parse_osc8_id(rest[0u64..semi2]), uri: uri_s })
+            let .Some(uri) = ox_to_str_opt(uri_bytes) else { return }
+            s.active_link = .Some(Hyperlink { id: parse_osc8_id(rest[0u64..semi2]), uri: move uri })
             s.invalidate_style_cache()
         }
     } else if cmd == 9u64 {
@@ -3556,7 +3561,8 @@ priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut
         if rest.len() >= 2 && rest[0] == '9' && rest[1] == ';' {
             let path_bytes = rest[2..]
             if !std.bytes.eq(sink.cwd_str[..], path_bytes) {
-                sink.cwd_str = std.bytes.to_str(path_bytes) ?? ""
+                let .Some(cwd) = ox_to_str_opt(path_bytes) else { return }
+                sink.cwd_str = move cwd
             }
             if sink.other_count < MAX_QUEUED_OTHER {
                 sink.push_event(.Cwd(sink.cwd_str.clone()))

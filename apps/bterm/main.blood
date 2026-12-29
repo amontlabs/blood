@@ -2505,6 +2505,17 @@ priv fn bt_pane_in_active_tab(ws: LyWorkspace, pane_id: PaneId) -> bool {
     ly_find_pane_in_tab(ws.tabs[ws.active], pane_id) is .Some(_)
 }
 
+/// Tell every pane whether it can be seen: only the active tab of a shown window is on screen, and
+/// a zoomed pane hides the other panes of its tab.
+priv fn sync_pane_visibility(mut m: BtWinModel, window_shown: bool) {
+    for pane in mut m.panes {
+        let visible = window_shown
+            && bt_pane_in_active_tab(m.ws, pane.id)
+            && (m.ws.tabs[m.ws.active].zoomed ?? pane.id) == pane.id
+        pane.state.set_visible(visible)
+    }
+}
+
 priv fn bt_refresh_palette_entries_win(
     mut win: BtWin,
     platform: ui.terminal.HostPlatform,
@@ -2827,6 +2838,8 @@ priv fn bt_sync_window_layout(
         k += 1u64
     }
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+        let shown = app.wins[wi2].visible || app.wins[wi2].pending_show
+        sync_pane_visibility(mut app.wins[wi2].model, shown)
         bt_sync_native_title(mut app.wins[wi2])
         app.wins[wi2].model.dirty = true
     }
@@ -3184,6 +3197,7 @@ priv fn bt_open_window(
         if !app.is_headless && !is_quick && !app.wins[wi].pending_show {
             app.wins[wi].sh.set_visible(true)
             app.wins[wi].visible = true
+            sync_pane_visibility(mut app.wins[wi].model, true)
         }
     }
     if !is_quick {
@@ -3523,6 +3537,7 @@ priv fn bt_request_quit(
             bt_step_present_window(mut app.wins[wi], now_ns, false, true)
             app.wins[wi].sh.set_visible(true)
             app.wins[wi].visible = true
+            sync_pane_visibility(mut app.wins[wi].model, true)
             app.focused_win_id = owner_id
         }
     }
@@ -5030,6 +5045,7 @@ priv fn bt_handle_host_event(
                     app.wins[i].pending_show = false
                     app.wins[i].sh.set_visible(true)
                     app.wins[i].visible = true
+                    sync_pane_visibility(mut app.wins[i].model, true)
                     app.wins[i].model.dirty = true
                     break
                 }

@@ -119,6 +119,10 @@ pub enum PaneAction {
 }
 
 
+/// Maximum unfinished `OSC 99` chunks held per pane. When full, the notification that owns the
+/// oldest chunk is dropped.
+priv const MAX_HELD_NOTIFICATION_CHUNKS: u64 = 64
+
 /// Complete state of one terminal pane.
 pub struct PaneState {
     term: vt.Terminal,
@@ -148,6 +152,13 @@ pub struct PaneState {
     priv published_selection_text: Option<str>,
     priv published_selection_html: Option<str>,
     focused: bool,
+    priv visible: bool = true,
+    /// `OSC 99` chunks (`d=0`) waiting for the last chunk of their notification.
+    priv held_notifications: Vec<vt.KittyNotification> = Vec.new<vt.KittyNotification>(),
+    /// `key=value` pairs, separated by `:`, that an `OSC 99` `p=?` reply reports after the
+    /// occasions `PaneState` honors itself. The default names what a host needs to handle
+    /// forwarded chunks; add keys such as `a=focus` or `u=0,1,2` only when the host acts on them.
+    pub notification_capabilities: str = "p=title,body,?,close",
     overlay: Overlay,
     priv safepaste_entry_focused: bool = false,
     priv safepaste_focus_pending: bool = false,
@@ -489,6 +500,16 @@ pub fn PaneState.set_metrics(mut state: PaneState, metrics: CellMetrics, font_si
 pub fn PaneState.set_option_as_alt(mut state: PaneState, mode: vt.OptionAsAlt) {
     state.option_as_alt = mode
 }
+
+/// Tells the pane whether any of it can be seen: `false` for a pane in a background tab or a hidden
+/// window. New panes count as visible. `OSC 99` notifications with `o=invisible` are dropped while
+/// the pane is visible.
+pub fn PaneState.set_visible(mut state: PaneState, visible: bool) {
+    state.visible = visible
+}
+
+/// True unless the host hid the pane with `set_visible(false)`.
+pub fn PaneState.is_visible(state: PaneState) -> bool { state.visible }
 
 /// Enables or disables password-input mode. While enabled, floating IME preedit compositions are
 /// cleared and ignored so composition overlays never appear over password prompts (committed text
@@ -1264,6 +1285,70 @@ priv fn se_format_osc_color_reply(cmd: u64, c: Srgb, term: vt.OscTerminator) -> 
     b
 }
 
+/// Remove and return the held chunks of the notification `id`, in arrival order.
+priv fn take_held_notification(mut state: PaneState, id: str) -> Vec<vt.KittyNotification> {
+    let taken: Vec<vt.KittyNotification> = []
+    let kept: Vec<vt.KittyNotification> = []
+    let held = std.mem.replace(mut state.held_notifications, [])
+    for chunk in move held {
+        if chunk.id == id { taken.push(move chunk) } else { kept.push(move chunk) }
+    }
+    state.held_notifications = move kept
+    taken
+}
+
+/// Answer an `OSC 99` query, or forward a notification once it is complete and its occasion holds.
+///
+/// Any chunk may carry the occasion, so chunks wait here until the last one arrives and are then
+/// forwarded together or not at all. A host never keeps part of a notification it must not show.
+priv fn handle_notification(
+    mut state: PaneState,
+    move notification: vt.KittyNotification,
+    term: vt.OscTerminator,
+    mut actions: Vec<PaneAction>,
+) {
+    if notification.payload_type == "?" {
+        let reply = std.bytes.Bytes.with_capacity(96)
+        reply.push_str("\x1b]99;i=")
+        reply.push_str(if notification.id.len() > 0 { notification.id } else { "0" })
+        reply.push_str(":p=?;o=always,unfocused,invisible")
+        if state.notification_capabilities.len() > 0 {
+            reply.push_byte(':')
+            reply.push_str(state.notification_capabilities)
+        }
+        reply.push_str(if term is .Bel { "\x07" } else { "\x1b\\" })
+        actions.push(.SendBytes(move reply))
+        return
+    }
+    if notification.payload_type == "close" {
+        let _ = take_held_notification(mut state, notification.id)
+        actions.push(.OscExt(.KittyNotification { notification: move notification, term }))
+        return
+    }
+    if !notification.done {
+        if state.held_notifications.len() >= MAX_HELD_NOTIFICATION_CHUNKS {
+            let oldest = state.held_notifications[0].id.clone()
+            let _ = take_held_notification(mut state, oldest)
+        }
+        state.held_notifications.push(move notification)
+        return
+    }
+    let chunks = take_held_notification(mut state, notification.id)
+    chunks.push(move notification)
+    let suppressed = false
+    for chunk in chunks {
+        match chunk.occasion {
+            "unfocused" => { suppressed = state.focused },
+            "invisible" => { suppressed = state.visible },
+            _ => {},
+        }
+    }
+    if suppressed { return }
+    for chunk in move chunks {
+        actions.push(.OscExt(.KittyNotification { notification: move chunk, term }))
+    }
+}
+
 priv fn targets_system_clipboard(selection: str) -> bool {
     if selection.len() == 0 { return true }
     let bytes: [u8] = selection
@@ -1407,6 +1492,9 @@ priv fn se_handle_osc_ext(mut state: PaneState, move ext: vt.OscExtEvent, mut ac
                     actions.push(.OscExt(.Clipboard { selection, data: .None, term }))
                 }
             }
+        }
+        .KittyNotification { notification, term } => {
+            handle_notification(mut state, move notification, term, mut actions)
         }
         other => {
             actions.push(PaneAction.OscExt(move other))

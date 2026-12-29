@@ -530,8 +530,7 @@ priv fn ch_backdrop(mut v: ui.View<BtMsg>, msg: BtMsg) {
     v.decorative()
 }
 
-/// The glass shader uses its shadow channels for the rim. A flat parent
-/// carries the ambient shadow so the two effects can coexist.
+/// Rounded container behind a modal panel that casts its ambient shadow.
 priv fn ch_shadow_box(mut v: ui.View<BtMsg>, pal: ChPalette, width: f32, height: ui.Sizing) -> ui.Box {
     ui.Box {
         w: .Fixed { pt: width }, h: height,

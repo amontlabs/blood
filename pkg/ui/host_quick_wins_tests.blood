@@ -446,3 +446,72 @@ test "inline Box.border overlaid on gradient StyleId emits colored border quad v
     assert near(bi[0u64].to_f32(), 0.4, 0.01) && near(bi[1u64].to_f32(), 0.1, 0.01)
     assert near(bi[2u64].to_f32(), 0.2, 0.01) && near(bi[3u64].to_f32(), 0.5, 0.01)
 }
+
+@derive(Copy)
+priv struct GlassShadowApp {
+    glass: ui.Glass = ui.Glass.Surface
+    shadow_blur: f32 = 12.0
+    shadow_dy: f32 = 4.0
+    shadow_alpha: f32 = 0.5
+}
+
+priv fn glass_shadow_app_draw(s: GlassShadowApp, mut v: ui.View<u64>) {
+    let st = v.style(ui.Style {
+        glass: s.glass
+        bg: .Some(ui.Color.srgb(24u8, 28u8, 36u8, 0.5))
+        radius: 10.0
+        shadow_blur: s.shadow_blur
+        shadow_dy: s.shadow_dy
+        shadow_alpha: s.shadow_alpha
+    })
+    v.col("root", ui.Box { style: st, w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 48.0 } }, |mut _v| {})
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_glass_shadow(w: ui.Scene<u64>, mut fb: ui.engine.FrameBuffers) {
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+}
+
+test "glass surfaces emit a backing shadow rect and reach as far as flat ones, without allocating" {
+    let flat_st = ui.Style { shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.5 }
+    let surf_st = ui.Style { glass: .Surface, ..flat_st }
+    let pill_st = ui.Style { glass: .Pill, ..flat_st }
+    let at = ui.Rect.new(10.0, 20.0, 80.0, 30.0)
+    let flat_reach = ui.engine.surface_reach(flat_st, at, 0.75, .Off, .Present)
+    assert ui.engine.surface_reach(surf_st, at, 0.75, .Off, .Present) == flat_reach
+    assert ui.engine.surface_reach(pill_st, at, 0.75, .Off, .Present) == flat_reach
+
+    for g in [ui.Glass.Surface, ui.Glass.Pill] {
+        let app = GlassShadowApp { glass: g }
+        let w = ui.Scene.open<u64>(8, 200.0, 120.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, glass_shadow_app_draw)
+        let fb = ui.engine.FrameBuffers.empty()
+        fb.ensure_for(w.slab.v.decl, w.slab.shown)
+        encode_glass_shadow(w, mut fb)
+        assert fb.quads.len() == 2
+        let sq = fb.quads[0u64]
+        let gq = fb.quads[1u64]
+        assert sq.kind == ui.engine.QUAD_RECT
+        let sf = std.simd.f16x4.to_array(sq.fill)
+        assert sf[3u64].to_f32() == 0.0
+        let ss = std.simd.f16x4.to_array(sq.shadow)
+        assert near(ss[0u64].to_f32(), 12.0, 0.1)
+        assert near(ss[1u64].to_f32(), 4.0, 0.05)
+        assert near(ss[3u64].to_f32(), 0.5, 0.01)
+        let want_kind: u32 = if g is .Pill { ui.engine.QUAD_GLASS_PILL } else { ui.engine.QUAD_GLASS }
+        assert gq.kind == want_kind
+    }
+
+    // Without visible shadow, glass emits only the glass quad.
+    let no_sh = GlassShadowApp { glass: .Surface, shadow_blur: 0.0, shadow_dy: 0.0, shadow_alpha: 0.0 }
+    let w2 = ui.Scene.open<u64>(8, 200.0, 120.0)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(no_sh, mut sh2, ui.OutlineText {}, glass_shadow_app_draw)
+    let fb2 = ui.engine.FrameBuffers.empty()
+    fb2.ensure_for(w2.slab.v.decl, w2.slab.shown)
+    encode_glass_shadow(w2, mut fb2)
+    assert fb2.quads.len() == 1 && fb2.quads[0u64].kind == ui.engine.QUAD_GLASS
+}

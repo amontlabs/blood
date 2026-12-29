@@ -2,10 +2,12 @@
 namespace ui.kit
 
 priv const SELECT_RADIUS: f32 = 6.0
+/// Trigger height, and the only height a select takes in its parent, open or closed.
+priv const SELECT_HEIGHT: f32 = 34.0
 
 /// Themed dropdown select. Trigger lives at `key/trigger/action`; when `open`, each option
-/// lives at `key/menu/<index>/item` inside a non-blocking overlay column. Out-of-bounds
-/// `selected` falls back to `placeholder`.
+/// lives at `key/menu/<index>/item` inside a non-blocking overlay column that floats below the
+/// trigger without moving siblings. Out-of-bounds `selected` falls back to `placeholder`.
 pub fn select<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -23,8 +25,8 @@ pub fn select<Msg>(
     let ink = t.text
     let quiet = t.muted
     let has_sel = selected is .Some(ix) && ix < options.len()
-    v.col(key, ui.Box { h: .Hug, gap: 4.0 }, |mut v| {
-        v.stack("trigger", ui.Box { h: .Fixed { pt: 34.0 } }, |mut v| {
+    v.col(key, ui.Box { h: .Fixed { pt: SELECT_HEIGHT }, gap: 4.0 }, |mut v| {
+        v.stack("trigger", ui.Box { h: .Fixed { pt: SELECT_HEIGHT } }, |mut v| {
             let action_id = v.scope_id().child("action")
             let fg = if has_sel { ink } else { quiet }
             let (hover_bg, pressed_bg) = kit_button_fill_states(trigger_bg, fg)

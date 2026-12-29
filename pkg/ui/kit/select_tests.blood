@@ -357,3 +357,84 @@ test "warm rebuilds across all widgets allocate zero heap bytes" {
     assert std.perf.heap_allocs() == allocs
     assert std.perf.heap_bytes() == bytes
 }
+
+@derive(Eq, Show, Copy)
+priv enum OverlapMsg {
+    Toggle
+    Pick { index: u64 }
+    SiblingClick
+}
+
+@derive(Copy)
+priv struct OverlapApp {
+    open: bool = false
+    selected: Option<u64> = .None
+    last_pick: Option<u64> = .None
+    sibling_clicks: u64 = 0u64
+}
+
+priv fn overlap_draw(s: OverlapApp, mut v: ui.View<OverlapMsg>) {
+    v.col("root", ui.Box { gap: 8.0 }, |mut v| {
+        ui.kit.select(
+            mut v,
+            "sel",
+            "Choose",
+            OPTIONS,
+            s.selected,
+            s.open,
+            .Dark,
+            .Toggle,
+            |i| .Pick { index: i },
+        )
+        v.button_box("below", "Below sibling", .Fill, .Fixed { pt: 36.0 }, ui.StyleId.none(), .SiblingClick)
+    })
+}
+
+priv fn overlap_update(mut s: OverlapApp, move msg: OverlapMsg, move cmds: ui.Cmds<OverlapMsg>) -> ui.Cmds<OverlapMsg> {
+    match msg {
+        .Toggle => s.open = !s.open
+        .Pick { index } => {
+            s.selected = .Some(index)
+            s.last_pick = .Some(index)
+            s.open = false
+        }
+        .SiblingClick => s.sibling_clicks += 1u64
+    }
+    cmds
+}
+
+test "select dropdown floats as an overlay without shifting sibling controls and captures overlapping clicks" {
+    let app = OverlapApp {}
+    let w = ui.Scene.open<OverlapMsg>(128, 320.0, 240.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, overlap_draw)
+
+    let root = ui.key("root")
+    let sel = root.child("sel")
+    let below = root.child("below")
+    let .Some(below_closed_ix) = w.slab.shown.find(below) else { assert false; return }
+    let below_closed_rect = w.slab.shown.presented[below_closed_ix]
+    assert below_closed_rect.y == 42.0
+
+    // Open select: sibling control below keeps the exact same y coordinate.
+    w.input_with(mut app, .Activate { id: sel.child("trigger").child("action") }, overlap_draw, overlap_update)
+    let _ = w.step_with(app, mut sh, text, overlap_draw)
+    assert app.open
+    let .Some(below_open_ix) = w.slab.shown.find(below) else { assert false; return }
+    let below_open_rect = w.slab.shown.presented[below_open_ix]
+    assert below_open_rect == below_closed_rect
+
+    // Option 0 visually overlaps the sibling button below; clicking it picks option 0, not sibling.
+    let first_option = sel.child("menu").index(0u64).child("item")
+    let .Some(first_option_ix) = w.slab.shown.find(first_option) else { assert false; return }
+    let first_option_r = w.slab.shown.presented[first_option_ix]
+    let cx = first_option_r.x + first_option_r.w * 0.5
+    let cy = first_option_r.y + first_option_r.h * 0.5
+    assert cy >= below_open_rect.y && cy <= below_open_rect.bottom()
+    w.input_with(mut app, .Down { x: cx, y: cy }, overlap_draw, overlap_update)
+    w.input_with(mut app, .Up { x: cx, y: cy }, overlap_draw, overlap_update)
+    let _ = w.step_with(app, mut sh, text, overlap_draw)
+    assert app.last_pick == .Some(0u64) && app.sibling_clicks == 0u64 && !app.open
+}

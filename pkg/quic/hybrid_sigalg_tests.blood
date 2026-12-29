@@ -1,0 +1,155 @@
+/// Deterministic sans-I/O tests for the opt-in hybrid Ed448 + ML-DSA-44 signature scheme (`0xfe48`).
+namespace quic
+
+/// Test-only self-signed certificate over the hybrid key of `TEST_HYBRID_KEY_PEM` (SAN: DNS:localhost).
+priv const TEST_HYBRID_CERT_PEM: str = """
+-----BEGIN CERTIFICATE-----
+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
+-----END CERTIFICATE-----
+"""
+
+/// Test-only hybrid PKCS#8 key: the scheme's OID and a master seed of 32 bytes `0x07`.
+priv const TEST_HYBRID_KEY_PEM: str = """
+-----BEGIN PRIVATE KEY-----
+MD4CAQAwFQYTaZfQ75bhy9qPy6GIo/aOgt7rKQQiBCAHBwcHBwcHBwcHBwcHBwcH
+BwcHBwcHBwcHBwcHBwcHBw==
+-----END PRIVATE KEY-----
+"""
+
+/// As `TEST_HYBRID_KEY_PEM`, with a seed of 32 bytes `0x08`.
+priv const TEST_OTHER_HYBRID_KEY_PEM: str = """
+-----BEGIN PRIVATE KEY-----
+MD4CAQAwFQYTaZfQ75bhy9qPy6GIo/aOgt7rKQQiBCAICAgICAgICAgICAgICAgI
+CAgICAgICAgICAgICAgICA==
+-----END PRIVATE KEY-----
+"""
+
+/// SHA-256 of the DER SubjectPublicKeyInfo that the independent RustCrypto implementation of this
+/// scheme derives from the seed in `TEST_HYBRID_KEY_PEM`.
+priv const TEST_HYBRID_SPKI_SHA256: str = "e65ef6fee77c3e90574c363d6e0737c322674821826e525a13943c6356bee714"
+
+priv fn hybrid_server_cfg(key_pem: str, hybrid_sigalg: bool) -> ServerConfig {
+    ServerConfig {
+        cert_pem: bytes_from_str(TEST_HYBRID_CERT_PEM),
+        key_pem: bytes_from_str(key_pem),
+        hybrid_sigalg,
+    }
+}
+
+priv fn hybrid_client_cfg(hybrid_sigalg: bool) -> ClientConfig {
+    ClientConfig {
+        server_name: "localhost",
+        verify: .InsecureSkipVerify,
+        hybrid_sigalg,
+    }
+}
+
+test "hybrid_sigalg completes a TLS 1.3 handshake over an Ed448 + ML-DSA-44 certificate and exposes its SPKI" {
+    provide { Native } {
+        let cli_tls = ClientTlsCtx.new(hybrid_client_cfg(true))?
+        defer cli_tls.close()
+        let srv_tls = ServerTlsCtx.new(hybrid_server_cfg(TEST_HYBRID_KEY_PEM, true))?
+        defer srv_tls.close()
+
+        let now: u64 = 1_000_000_000u64
+        let (cli, srv) = handshake_pair(cli_tls, srv_tls, "localhost", TransportConfig {}, mut now)?
+        defer cli.destroy()
+        defer srv.destroy()
+        assert cli.is_handshake_completed() && srv.is_handshake_completed()
+
+        let spki = cli.peer_spki_der()?
+        assert spki.len() == 1457u64
+        let expected = std.bytes.Bytes.new()
+        assert expected.push_hex_decoded(TEST_HYBRID_SPKI_SHA256)? == 32u64
+        assert expected.view_of().eq(std.crypto.sha256(spki.view_of()))
+
+        let cli_ekm = cli.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)?
+        let srv_ekm = srv.export_keying_material("EXPORTER-example-auth", b"", true, 32u64)?
+        assert cli_ekm.view_of().eq(srv_ekm.view_of())
+    }
+}
+
+test "hybrid certificates need hybrid_sigalg on both ends and a matching key" {
+    provide { Native } {
+        // Without the option neither the key nor the certificate's algorithm is known.
+        match move (try ServerTlsCtx.new(hybrid_server_cfg(TEST_HYBRID_KEY_PEM, false))) {
+            .Ok(s) => { s.close(); assert false }
+            .Err(e) => assert e is .TlsError { .. }
+        }
+        match move (try ServerTlsCtx.new(hybrid_server_cfg(TEST_OTHER_HYBRID_KEY_PEM, true))) {
+            .Ok(s) => { s.close(); assert false }
+            .Err(e) => assert e is .TlsError { .. }
+        }
+
+        // A default client does not offer the scheme, even once the provider is loaded in-process.
+        let cli_tls = ClientTlsCtx.new(hybrid_client_cfg(false))?
+        defer cli_tls.close()
+        let srv_tls = ServerTlsCtx.new(hybrid_server_cfg(TEST_HYBRID_KEY_PEM, true))?
+        defer srv_tls.close()
+        let now: u64 = 1_000_000_000u64
+        match move (try handshake_pair(cli_tls, srv_tls, "localhost", TransportConfig {}, mut now)) {
+            .Ok(pair) => {
+                let (cli, srv) = move pair
+                let completed = cli.is_handshake_completed()
+                cli.destroy()
+                srv.destroy()
+                assert !completed
+            }
+            .Err(e) => assert e is .TlsError { .. }
+        }
+    }
+}
+
+test "hybrid_sigalg keeps standard certificates and peer verification working" {
+    provide { Native } {
+        let tr = TransportConfig {}
+        let cli_cfg = test_client_cfg(tr.clone(), ["h3"])
+        cli_cfg.hybrid_sigalg = true
+        let cli_tls = ClientTlsCtx.new(cli_cfg)?
+        defer cli_tls.close()
+        let srv_tls = ServerTlsCtx.new(test_server_cfg(tr.clone(), ["h3"]))?
+        defer srv_tls.close()
+
+        let now: u64 = 1_000_000_000u64
+        let (cli, srv) = handshake_pair(cli_tls, srv_tls, "localhost", tr.clone(), mut now)?
+        defer cli.destroy()
+        defer srv.destroy()
+        assert cli.is_handshake_completed() && srv.is_handshake_completed()
+        assert cli.peer_spki_der()?.view_of().eq(TEST_SERVER_SPKI_DER)
+    }
+}

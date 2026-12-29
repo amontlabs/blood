@@ -8,8 +8,9 @@
 /// `STOP_SENDING`, `CONNECTION_CLOSE`, key updates, and RFC 9221 unreliable datagrams) designed
 /// for direct HTTP/3 layering, and live UDP `Client` / `Server` endpoints over `std.sys.Net`.
 ///
-/// Trust boundary: `ffi` compiles `quic_shim.c` and links native `ngtcp2`, `ngtcp2_crypto_ossl`,
-/// `ssl`, and `crypto`, which execute as trusted native code with host process privileges.
+/// Trust boundary: `ffi` compiles `quic_shim.c` and `hybrid_sigalg.c` and links native `ngtcp2`,
+/// `ngtcp2_crypto_ossl`, `ssl`, and `crypto`, which execute as trusted native code with host process
+/// privileges.
 /// Consumers must explicitly opt in with `Dep { name: "quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }`
 /// and wire `provide { quic.Native }` at a root.
 Package {
@@ -60,13 +61,13 @@ Package {
             "blood_quic_conn_recv_udp_batch",
         ]
         macos: Link {
-            c_sources: ["quic_shim.c"]
+            c_sources: ["quic_shim.c", "hybrid_sigalg.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
             libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
         }
         linux: Link {
-            c_sources: ["quic_shim.c"]
+            c_sources: ["quic_shim.c", "hybrid_sigalg.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/include"]
             libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
             ld_flags: ["-L/usr/local/lib"]

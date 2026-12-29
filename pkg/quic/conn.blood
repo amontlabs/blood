@@ -104,6 +104,7 @@ pub fn ClientTlsCtx.new(config: ClientConfig) -> ClientTlsCtx needs { Native } f
         ca_pem_bytes.view_of(),
         ca_file_bytes.view_of(),
         verify_u32,
+        if config.hybrid_sigalg { 1u32 } else { 0u32 },
         mut err_buf.slice_mut(0, 256),
         mut err_len,
     ) else {
@@ -137,6 +138,7 @@ pub fn ServerTlsCtx.new(config: ServerConfig) -> ServerTlsCtx needs { Native } f
         config.cert_pem.view_of(),
         config.key_pem.view_of(),
         alpn_wire.view_of(),
+        if config.hybrid_sigalg { 1u32 } else { 0u32 },
         mut err_buf.slice_mut(0, 256),
         mut err_len,
     ) else {

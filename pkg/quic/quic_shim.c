@@ -9,7 +9,8 @@
  * - TX stream data uses fixed-address chunk nodes recycled through a per-connection freelist so
  *   pointers retained by ngtcp2 until `acked_stream_data_offset` never move or dangle.
  * - RX stream data uses fixed-size chunk queues bounded by QUIC flow control.
- * - Per-connection state has no shared mutable globals beyond one-time `ngtcp2_crypto_ossl_init`.
+ * - Per-connection state has no shared mutable globals beyond one-time `ngtcp2_crypto_ossl_init` and
+ *   the opt-in hybrid signature library context (`hybrid_sigalg.c`).
  */
 
 #ifdef __linux__
@@ -41,6 +42,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+
+#include "hybrid_sigalg.h"
 
 /* -------------------------------------------------------------------------- */
 /* Flat C-ABI status/error codes shared with `pkg/quic/ffi.blood`             */
@@ -381,6 +384,28 @@ static int bq_alpn_select_cb(
     return SSL_TLSEXT_ERR_OK;
 }
 
+/*
+ * The library context TLS objects are made in: OpenSSL's default one (NULL), or the private one that
+ * also offers the hybrid signature scheme. Returns 0 on success.
+ */
+static int bq_tls_libctx(uint32_t hybrid_sigalg, OSSL_LIB_CTX **out) {
+    *out = NULL;
+    if (!hybrid_sigalg) return 0;
+    *out = bq_hybrid_libctx();
+    return *out ? 0 : -1;
+}
+
+/* Reads one PEM certificate whose key decodes with the algorithms of `libctx`. */
+static X509 *bq_read_pem_cert(BIO *bio, OSSL_LIB_CTX *libctx) {
+    X509 *cert = X509_new_ex(libctx, NULL);
+    if (!cert) return NULL;
+    if (!PEM_read_bio_X509(bio, &cert, NULL, NULL)) {
+        X509_free(cert);
+        return NULL;
+    }
+    return cert;
+}
+
 void *blood_quic_tls_client_new(
     const uint8_t *alpn_wire,
     size_t alpn_len,
@@ -389,6 +414,7 @@ void *blood_quic_tls_client_new(
     const uint8_t *ca_file,
     size_t ca_file_len,
     uint32_t verify_peer,
+    uint32_t hybrid_sigalg,
     uint8_t *err_buf,
     size_t err_cap,
     size_t *err_len
@@ -402,6 +428,11 @@ void *blood_quic_tls_client_new(
         bq_set_err(err_buf, err_cap, err_len, "invalid ALPN list");
         return NULL;
     }
+    OSSL_LIB_CTX *libctx = NULL;
+    if (bq_tls_libctx(hybrid_sigalg, &libctx) != 0) {
+        bq_set_ossl_err(err_buf, err_cap, err_len, "hybrid signature provider unavailable");
+        return NULL;
+    }
 
     bq_tls_ctx *ctx = (bq_tls_ctx *)calloc(1, sizeof(*ctx));
     if (!ctx) {
@@ -412,7 +443,7 @@ void *blood_quic_tls_client_new(
     ctx->is_server = 0;
     ctx->verify_peer = verify_peer ? 1u : 0u;
 
-    ctx->ssl_ctx = SSL_CTX_new(TLS_client_method());
+    ctx->ssl_ctx = SSL_CTX_new_ex(libctx, NULL, TLS_client_method());
     if (!ctx->ssl_ctx) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_CTX_new failed");
         free(ctx);
@@ -454,7 +485,7 @@ void *blood_quic_tls_client_new(
             X509_STORE *store = SSL_CTX_get_cert_store(ctx->ssl_ctx);
             int loaded = 0;
             for (;;) {
-                X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+                X509 *cert = bq_read_pem_cert(bio, libctx);
                 if (!cert) break;
                 if (X509_STORE_add_cert(store, cert) == 1) {
                     loaded++;
@@ -516,6 +547,7 @@ void *blood_quic_tls_server_new(
     size_t key_len,
     const uint8_t *alpn_wire,
     size_t alpn_len,
+    uint32_t hybrid_sigalg,
     uint8_t *err_buf,
     size_t err_cap,
     size_t *err_len
@@ -529,6 +561,11 @@ void *blood_quic_tls_server_new(
         !key_pem || key_len == 0 || key_len > (size_t)INT_MAX ||
         !alpn_wire || alpn_len == 0 || alpn_len > 65535u) {
         bq_set_err(err_buf, err_cap, err_len, "invalid server TLS config");
+        return NULL;
+    }
+    OSSL_LIB_CTX *libctx = NULL;
+    if (bq_tls_libctx(hybrid_sigalg, &libctx) != 0) {
+        bq_set_ossl_err(err_buf, err_cap, err_len, "hybrid signature provider unavailable");
         return NULL;
     }
 
@@ -548,7 +585,7 @@ void *blood_quic_tls_server_new(
     memcpy(ctx->alpn_wire, alpn_wire, alpn_len);
     ctx->alpn_wire_len = alpn_len;
 
-    ctx->ssl_ctx = SSL_CTX_new(TLS_server_method());
+    ctx->ssl_ctx = SSL_CTX_new_ex(libctx, NULL, TLS_server_method());
     if (!ctx->ssl_ctx) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "SSL_CTX_new failed");
         bq_tls_release(ctx);
@@ -567,7 +604,7 @@ void *blood_quic_tls_server_new(
             bq_set_ossl_err(err_buf, err_cap, err_len, "BIO_new_mem_buf failed");
             goto fail;
         }
-        X509 *leaf = PEM_read_bio_X509(cbio, NULL, NULL, NULL);
+        X509 *leaf = bq_read_pem_cert(cbio, libctx);
         if (!leaf) {
             BIO_free(cbio);
             bq_set_ossl_err(err_buf, err_cap, err_len, "invalid server certificate PEM");
@@ -581,7 +618,7 @@ void *blood_quic_tls_server_new(
         }
         X509_free(leaf);
         for (;;) {
-            X509 *chain = PEM_read_bio_X509(cbio, NULL, NULL, NULL);
+            X509 *chain = bq_read_pem_cert(cbio, libctx);
             if (!chain) break;
             if (SSL_CTX_add_extra_chain_cert(ctx->ssl_ctx, chain) != 1) {
                 X509_free(chain);
@@ -601,7 +638,7 @@ void *blood_quic_tls_server_new(
             bq_set_ossl_err(err_buf, err_cap, err_len, "BIO_new_mem_buf failed");
             goto fail;
         }
-        EVP_PKEY *pkey = PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL);
+        EVP_PKEY *pkey = PEM_read_bio_PrivateKey_ex(kbio, NULL, NULL, NULL, libctx, NULL);
         BIO_free(kbio);
         if (!pkey) {
             bq_set_ossl_err(err_buf, err_cap, err_len, "invalid private key PEM");

@@ -276,11 +276,13 @@ typedef struct {
 } GlyphBlit;
 
 // A registered face: the descriptor CoreText makes a font of at any size (NULL for the system face),
-// plus optional per-slot OpenType feature settings and opt-in SF Pro AAT 'trak' tracking (guarded by font_mu).
+// plus optional per-slot OpenType feature settings, opt-in SF Pro AAT 'trak' tracking, and
+// opt-in device-pixel vertical metric snapping (guarded by font_mu).
 typedef struct {
     CTFontDescriptorRef desc;
     CFArrayRef          features;
     bool                optical_tracking;
+    bool                snap_metrics;
 } FaceSlot;
 
 typedef struct {
@@ -988,6 +990,14 @@ static bool face_optical_tracking(UiMetal *m, uint8_t face) {
     return on;
 }
 
+static bool face_snap_metrics(UiMetal *m, uint8_t face) {
+    if (!m) return false;
+    os_unfair_lock_lock(&m->font_mu);
+    bool on = m->faces[face].snap_metrics;
+    os_unfair_lock_unlock(&m->font_mu);
+    return on;
+}
+
 // `base` at weight w, or `base` itself when CoreText has no such weight of it.
 static CTFontRef with_weight(CTFontRef base, CGFloat pt, uint8_t w) {
     if (!base || w == 0) return base;
@@ -1302,6 +1312,7 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
     while (end > start && is_feature_ws(spec[end - 1u])) end--;
     CFMutableArrayRef arr = NULL;
     bool opt_trak = false;
+    bool opt_snap = false;
     if (start < end) {
         arr = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
         if (!arr) return false;
@@ -1351,6 +1362,8 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
             }
             if (memcmp(tag_ptr, "trak", 4u) == 0) {
                 opt_trak = (val != 0);
+            } else if (memcmp(tag_ptr, "snap", 4u) == 0) {
+                opt_snap = (val != 0);
             } else {
                 CFStringRef tag = CFStringCreateWithBytes(NULL, tag_ptr, 4, kCFStringEncodingASCII, false);
                 CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &val);
@@ -1373,6 +1386,7 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
     old_features = m->faces[face].features;
     m->faces[face].features = arr;
     m->faces[face].optical_tracking = opt_trak;
+    m->faces[face].snap_metrics = opt_snap;
     evict_cached_fonts_locked(m, (uint8_t)face);
     os_unfair_lock_unlock(&m->font_mu);
     if (old_features) CFRelease(old_features);
@@ -1400,9 +1414,18 @@ bool ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4
     uint8_t slot = face < FACE_SLOTS ? (uint8_t)face : 0u;
     CTFontRef font = copy_font(m, sm, slot);
     if (!font) return false;
-    out[0] = (float)CTFontGetAscent(font);
-    out[1] = (float)CTFontGetDescent(font);
-    out[2] = (float)CTFontGetLeading(font);
+    float asc = (float)CTFontGetAscent(font);
+    float desc = (float)CTFontGetDescent(font);
+    float lead = (float)CTFontGetLeading(font);
+    if (face_snap_metrics(m, slot)) {
+        float sc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
+        asc = roundf(asc * sc) / sc;
+        desc = roundf(desc * sc) / sc;
+        lead = roundf(lead * sc) / sc;
+    }
+    out[0] = asc;
+    out[1] = desc;
+    out[2] = lead;
     out[3] = (float)CTFontGetCapHeight(font);
     CFRelease(font);
     return true;
@@ -3858,6 +3881,11 @@ static bool shape_runs_to_glyphs(
             cur_asc = (float)CTFontGetAscent(cur_font);
             cur_desc = (float)CTFontGetDescent(cur_font);
             cur_cap = (float)CTFontGetCapHeight(cur_font);
+            if (face_snap_metrics(m, cur_face)) {
+                float msc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
+                cur_asc = roundf(cur_asc * msc) / msc;
+                cur_desc = roundf(cur_desc * msc) / msc;
+            }
         } else if (m->font_id_count == FONT_ID_CAP && m->last_font_id != cur_font_id) {
             cur_font_id = font_id_for_ctfont(m, cur_font);
         }
@@ -3886,7 +3914,16 @@ static bool shape_runs_to_glyphs(
                 // Match Blood layout's line box: ascent + descent + leading (1.0x metric
                 // height) with no paragraph spacing. CoreText's natural line height rounds up,
                 // which would drop trailing lines from an N-line box.
-                CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
+                float f_asc = (float)CTFontGetAscent(font);
+                float f_desc = (float)CTFontGetDescent(font);
+                float f_lead = (float)CTFontGetLeading(font);
+                if (face_snap_metrics(m, tr->face)) {
+                    float msc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
+                    f_asc = roundf(f_asc * msc) / msc;
+                    f_desc = roundf(f_desc * msc) / msc;
+                    f_lead = roundf(f_lead * msc) / msc;
+                }
+                CGFloat line_h = (CGFloat)f_asc + (CGFloat)f_desc + (CGFloat)f_lead;
                 if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
@@ -5246,24 +5283,13 @@ static const char kSrgbStrokeMSL[] =
 "    float2 vp = max(u.viewport_pt, float2(1.0f));\n"
 "    SSVOut o; o.pos = float4((pt.x / vp.x) * 2.0f - 1.0f, 1.0f - (pt.y / vp.y) * 2.0f, 0.0f, 1.0f); o.pt = pt; o.iid = iid; return o;\n"
 "}\n"
-"fragment float4 ss_fs(SSVOut in [[stage_in]], device const SSStrokeInst *strokes [[buffer(0)]], constant SSFrameUniforms &u [[buffer(1)]], device const SSClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]) {\n"
-"    device const SSStrokeInst &s = strokes[in.iid];\n"
-"    float aa = 1.0f / max(u.scale, 1.0f);\n"
-"    float2 p = ss_frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
-"    float clip_cov = 1.0f;\n"
-"    uint cix = s.meta.x;\n"
-"    if (cix != 0xFFFFFFFFu && cix < 16384u) {\n"
-"        clip_cov = ss_clip_cov(clips[cix], p, 0.5f / max(u.scale, 1.0f));\n"
-"        if (clip_cov <= 0.0005f) discard_fragment();\n"
-"    }\n"
-"    float hw = float(s.end_w.z);\n"
-"    float s0 = float(s.arc.x), s1 = float(s.arc.y);\n"
-"    bool is_arc = (s.meta.w == 2u);\n"
+"static inline float ss_stroke_d(float2 p, device const SSStrokeInst &s, float s0, float s1, bool is_arc, bool round_cap, float2 e0, float2 e1) {\n"
 "    float d, t;\n"
 "    if (is_arc) {\n"
 "        float2 c = s.ctrl.xy, v = p - c;\n"
 "        d = abs(length(v) - float(s.end_w.x));\n"
 "        float a0 = s.ctrl.z, sweep = s.ctrl.w - a0;\n"
+"        if (abs(sweep) >= 6.28318f && s0 <= 0.0f && s1 >= 1.0f) return d;\n"
 "        float ang = (dot(v, v) < 1e-12f) ? a0 : atan2(v.y, v.x);\n"
 "        float rel = fmod(ang - a0, 6.2831853f);\n"
 "        if (sweep >= 0.0f) { if (rel < 0.0f) rel += 6.2831853f; } else if (rel > 0.0f) { rel -= 6.2831853f; }\n"
@@ -5273,8 +5299,29 @@ static const char kSrgbStrokeMSL[] =
 "        t = ss_bez_t(p, p0, p1, p2);\n"
 "        d = length(p - ss_bez_at(p0, p1, p2, t));\n"
 "    }\n"
-"    if ((s.meta.z & 1u) != 0u) {\n"
-"        float2 e0, e1;\n"
+"    if (t < s0 || t > s1) {\n"
+"        if (!round_cap) return 1e9f;\n"
+"        return min(length(p - e0), length(p - e1));\n"
+"    }\n"
+"    if (round_cap) d = min(d, min(length(p - e0), length(p - e1)));\n"
+"    return d;\n"
+"}\n"
+"fragment float4 ss_fs(SSVOut in [[stage_in]], device const SSStrokeInst *strokes [[buffer(0)]], constant SSFrameUniforms &u [[buffer(1)]], device const SSClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]) {\n"
+"    device const SSStrokeInst &s = strokes[in.iid];\n"
+"    float step = 1.0f / max(u.scale, 1.0f);\n"
+"    float2 p = ss_frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
+"    float clip_cov = 1.0f;\n"
+"    uint cix = s.meta.x;\n"
+"    if (cix != 0xFFFFFFFFu && cix < 16384u) {\n"
+"        clip_cov = ss_clip_cov(clips[cix], p, 0.5f * step);\n"
+"        if (clip_cov <= 0.0005f) discard_fragment();\n"
+"    }\n"
+"    float hw = float(s.end_w.z);\n"
+"    float s0 = float(s.arc.x), s1 = float(s.arc.y);\n"
+"    bool is_arc = (s.meta.w == 2u);\n"
+"    bool round_cap = (s.meta.z & 1u) != 0u;\n"
+"    float2 e0 = float2(0.0f), e1 = float2(0.0f);\n"
+"    if (round_cap) {\n"
 "        if (is_arc) {\n"
 "            float2 c = s.ctrl.xy; float r = float(s.end_w.x); float a0 = s.ctrl.z, sweep = s.ctrl.w - a0;\n"
 "            e0 = c + r * float2(cos(a0 + sweep * s0), sin(a0 + sweep * s0));\n"
@@ -5283,12 +5330,25 @@ static const char kSrgbStrokeMSL[] =
 "            float2 p0 = s.ctrl.xy, p1 = s.ctrl.zw, p2 = s.end_w.xy;\n"
 "            e0 = ss_bez_at(p0, p1, p2, s0); e1 = ss_bez_at(p0, p1, p2, s1);\n"
 "        }\n"
-"        float d0 = length(p - e0), d1 = length(p - e1);\n"
-"        float cap_d = min(d0, d1);\n"
-"        if (t < s0 || t > s1) { if (cap_d > hw + aa) discard_fragment(); d = cap_d; }\n"
-"        else { d = min(d, cap_d); }\n"
-"    } else if (t < s0 || t > s1) { discard_fragment(); }\n"
-"    float cov = clamp((hw + 0.5f * aa - d) / max(aa, 1e-4f), 0.0f, 1.0f) * clip_cov;\n"
+"    }\n"
+"    float reach = 0.6f * step;\n"
+"    float dc = ss_stroke_d(p, s, s0, s1, is_arc, round_cap, e0, e1);\n"
+"    if (round_cap && dc > hw + reach) discard_fragment();\n"
+"    float cov;\n"
+"    if (round_cap && dc < hw - reach) {\n"
+"        cov = 1.0f;\n"
+"    } else {\n"
+"        const float offs[4] = { -0.375f, -0.125f, 0.125f, 0.375f };\n"
+"        int hits = 0;\n"
+"        for (int iy = 0; iy < 4; iy++) {\n"
+"            for (int ix = 0; ix < 4; ix++) {\n"
+"                float2 sp = p + float2(offs[ix], offs[iy]) * step;\n"
+"                if (ss_stroke_d(sp, s, s0, s1, is_arc, round_cap, e0, e1) <= hw) hits++;\n"
+"            }\n"
+"        }\n"
+"        cov = float(hits) * 0.0625f;\n"
+"    }\n"
+"    cov *= clip_cov;\n"
 "    if (cov <= 0.002f) discard_fragment();\n"
 "    float a = float(s.ink.a);\n"
 "    if (a <= 1e-5f) discard_fragment();\n"

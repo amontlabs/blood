@@ -229,3 +229,26 @@ test "base-pass Glass.LiquidDark and STROKE_SRGB render cleanly with non-overlay
         assert !js.contains("\"z\":1000")
     }
 }
+
+test "opt-in font_features snap aligns vertical metrics to device pixels at 1x without changing default" {
+    provide { ui.WindowHost } {
+        if !(std.os.target() is .MacOs) { return }
+        let sh = ui.Window.open(160.0, 80.0, "snap-1x", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer sh.close()
+        let raw = match sh.font_metrics(12.0, ui.FACE_MEDIUM) {
+            .Some(m) => m
+            .None => { assert false; ui.FontMetrics.fallback(1.0) }
+        }
+        assert sh.font_features(ui.FACE_MEDIUM, "trak,snap")
+        let snapped = match sh.font_metrics(12.0, ui.FACE_MEDIUM) {
+            .Some(m) => m
+            .None => { assert false; ui.FontMetrics.fallback(1.0) }
+        }
+        assert std.f32.floor(snapped.ascent) == snapped.ascent
+        assert std.f32.floor(snapped.descent) == snapped.descent
+        assert std.f32.floor(snapped.leading) == snapped.leading
+        assert (snapped.ascent - raw.ascent).abs() <= 0.501
+        assert (snapped.descent - raw.descent).abs() <= 0.501
+    }
+}

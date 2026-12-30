@@ -269,8 +269,9 @@ fn HostMemo.new(cap: u64) -> HostMemo {
 }
 
 /// Allocate only on first host layout. `HostText` includes the shell generation,
-/// fallback advance, and `fontset_rev`, so a new host or `Window.font` rebind
-/// invalidates every slot cleanly while steady-state `FACE_USER` frames hit.
+/// fallback advance, and `fontset_rev`, so a new host, a `Window.font` rebind or a
+/// display of another scale invalidates every slot cleanly while steady-state
+/// `FACE_USER` frames hit.
 pub fn Laid.begin_host(mut l: Laid, sh: ui.Window) -> ui.engine.HostText {
     let text = sh.host_text()
     host_memo_begin_host(mut l.memo, text)

@@ -264,9 +264,10 @@ priv fn push_broken_word_lines<T: ui.engine.TextSystem>(
     }
 }
 
-/// Pure `TextSystem` greedy word-wrapper matching `OutlineText.wrap` and `WrapCursor`
-/// on grapheme cluster boundaries, preserving leading spaces and stopping early at `max_lines`.
-priv fn wrap_lines_text_system<T: ui.engine.TextSystem>(
+/// Internal to `pkg/ui`: pure `TextSystem` greedy word-wrapper matching `OutlineText.wrap` and
+/// `WrapCursor` on grapheme cluster boundaries, preserving leading spaces and stopping early at
+/// `max_lines`.
+fn wrap_lines_text_system<T: ui.engine.TextSystem>(
     text: T,
     font: ui.Font,
     bytes: Vec<u8>,

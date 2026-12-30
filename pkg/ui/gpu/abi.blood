@@ -174,12 +174,13 @@ pub struct QuadInst {
     clip: simd<f32, 4>
     /// `QUAD_RECT`, `QUAD_VIBRANCY`, `QUAD_GLASS`, `QUAD_GLASS_PILL` or `QUAD_GLOW`.
     kind: u32
-    /// `QUAD_SQUIRCLE`, `QUAD_OVERLAY` and `QUAD_FROST` bits.
+    /// `QUAD_SQUIRCLE`, `QUAD_LIQUID_GLASS`, `QUAD_OVERLAY`, `QUAD_LIQUID_DARK` and `QUAD_FROST` bits.
     flags: u32
     /// Corner radii top-left, top-right, bottom-right, bottom-left in points.
     radii: simd<f16, 4>
     /// The border (a glass quad's rim) width in points, a glass quad's glow spread in points and
-    /// glow strength, and the frosted backdrop's opacity under `QUAD_FROST`.
+    /// glow strength, and the frosted backdrop's opacity under `QUAD_FROST`. Under
+    /// `QUAD_LIQUID_GLASS` the second lane is the opacity of the whole panel.
     border: simd<f16, 4>
     /// Linear-premultiplied sRGB rgba.
     fill: simd<f16, 4>
@@ -211,6 +212,12 @@ pub const MAX_MATERIALS: u32 = 8u32
 /// An overlay quad flagged `QUAD_FROST` first lays a blur of what the base layer drew under it
 /// inside its rounded rect, at the opacity in `border.w`; a base-layer quad has nothing under it
 /// to blur, so the flag does nothing there.
+///
+/// `QUAD_LIQUID_GLASS` with `QUAD_FROST` draws a `QUAD_RECT` as liquid glass on either layer: it
+/// bends and blurs what its own layer (and the one below) drew under it, by the strength in
+/// `border.w`, tinted by `fill`, and its shadow stays outside the panel. `QUAD_LIQUID_DARK` picks
+/// the dark material. A backend that can't read its target back draws the plain rect instead, so
+/// its fill, border and shadow lanes hold what that rect needs.
 pub const QUAD_SQUIRCLE: u32 = 1u32
 pub const QUAD_LIQUID_GLASS: u32 = 2u32
 pub const QUAD_OVERLAY: u32 = 4u32
@@ -1002,6 +1009,19 @@ pub fn frosted(q: ui.engine.QuadInst, frost: f32) -> ui.engine.QuadInst {
     let k: f32 = ui.clamp01(frost)
     let b = std.simd.f16x4.to_array(q.border)
     ui.engine.QuadInst { flags: q.flags | ui.engine.QUAD_FROST, border: std.simd.f16x4.from_array([b[0u64], b[1u64], b[2u64], k.to_f16()]), ..q }
+}
+
+/// `q` as liquid glass (`QUAD_LIQUID_GLASS`, with `QUAD_LIQUID_DARK` when `dark`) on a node of
+/// opacity `alpha_mul`. That opacity goes in `border.y`: the panel fades as a whole by it, whereas
+/// `q`'s inks alone, already scaled by it, would describe a thinner material.
+@budget(max_heap_allocs: 0)
+pub fn liquid_glass(q: ui.engine.QuadInst, dark: bool, alpha_mul: f32) -> ui.engine.QuadInst {
+    let b = std.simd.f16x4.to_array(q.border)
+    ui.engine.QuadInst {
+        flags: q.flags | ui.engine.QUAD_LIQUID_GLASS | (if dark { ui.engine.QUAD_LIQUID_DARK } else { 0u32 })
+        border: std.simd.f16x4.from_array([b[0u64], ui.clamp01(alpha_mul).to_f16(), b[2u64], b[3u64]])
+        ..q
+    }
 }
 
 /// Replaces `q.radii` with per-corner radii `[tl, tr, br, bl]` in points (`QUAD_FROST` blur uses `tl`).

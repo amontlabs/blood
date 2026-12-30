@@ -429,9 +429,11 @@ pub struct Style {
     blocks_input: bool = true
     /// On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid
     /// inside its rounded rect before it draws (`ui.QUAD_FROST`); 0 none, and none off the overlay.
+    /// On liquid glass, on either layer, how strongly it blurs what lies under it; 0 means 0.5.
     frost: f32 = 0.0
     /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
-    /// is its border, or a faint white one.
+    /// is its border, or a faint white one, or liquid glass (`ui.engine.QUAD_LIQUID_GLASS`), which
+    /// bends and blurs what lies under it, tinted by `bg`.
     glass: ui.Glass = ui.Glass.Flat
     /// Optional per-quad Liquid Glass optics (rim width, glow spread/strength, prism, sheen, corner, wash).
     glass_rim: Option<ui.GlassRim> = Option.None

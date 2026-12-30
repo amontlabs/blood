@@ -252,3 +252,1026 @@ test "opt-in font_features snap aligns vertical metrics to device pixels at 1x w
         assert (snapped.descent - raw.descent).abs() <= 0.501
     }
 }
+
+/// An offscreen frame read back from the GPU: `w` x `h` device pixels, `scale` to a point, BGRA8.
+priv struct Shot {
+    w: u64
+    h: u64
+    scale: f32
+    px: Vec<u8>
+}
+
+priv fn read_shot(sh: ui.Window, scale: f32) -> Shot needs { ui.WindowHost } {
+    let size = sh.pixel_size()
+    let px: Vec<u8> = Vec.filled(size.w.to_u64() * size.h.to_u64() * 4u64, 0u8)
+    assert px.len() > 0u64
+    assert sh.read_pixels(mut px.view_of_mut()) == px.len()
+    Shot { w: size.w.to_u64(), h: size.h.to_u64(), scale, px }
+}
+
+/// What `sh` holds in its frame buffers, drawn as it stands.
+priv fn shoot_frame(mut sh: ui.Window, scale: f32) -> Shot needs { ui.WindowHost } {
+    let no_text: [u8; 0] = []
+    assert sh.flush_offscreen(no_text, .Paint, false) > 0u64
+    read_shot(sh, scale)
+}
+
+/// A scene filling `sh`, stepped once through `draw` with state `s`, at 2x.
+priv fn open_scene<S>(mut sh: ui.Window, s: S, draw: |S, mut ui.View<SeMsg>| -> ()) -> ui.Scene<SeMsg> needs { ui.WindowHost } {
+    let size = sh.pixel_size()
+    let w = ui.Scene.open<SeMsg>(256u64, size.w.to_f32() * 0.5, size.h.to_f32() * 0.5)
+    w.prefer(.Instant)
+    let _ = w.step_host_with(s, mut sh, draw)
+    w
+}
+
+/// What `w` shows in `sh`, at 2x.
+priv fn shoot(mut w: ui.Scene<SeMsg>, mut sh: ui.Window) -> Shot needs { ui.WindowHost } {
+    assert sh.present_offscreen_masked(mut w, .Paint, false, ui.PassMask.Full) > 0u64
+    read_shot(sh, 2.0)
+}
+
+/// The first frame of `draw` with state `s`, at 2x.
+priv fn shoot_scene<S>(mut sh: ui.Window, s: S, draw: |S, mut ui.View<SeMsg>| -> ()) -> Shot needs { ui.WindowHost } {
+    let w = open_scene(mut sh, s, draw)
+    shoot(mut w, mut sh)
+}
+
+/// The color at `(x, y)` in points, as `0xRRGGBB`.
+priv fn Shot.rgb(s: Shot, x: f32, y: f32) -> u32 {
+    let at = ((y * s.scale).to_u64() * s.w + (x * s.scale).to_u64()) * 4u64
+    (s.px[at + 2u64].to_u32() << 16u32) | (s.px[at + 1u64].to_u32() << 8u32) | s.px[at].to_u32()
+}
+
+/// The darkest, the mean and the brightest green value inside `r`, in points.
+priv fn Shot.levels(s: Shot, r: ui.Rect) -> (f32, f32, f32) {
+    let lo: f32 = 255.0
+    let hi: f32 = 0.0
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for y in (r.y * s.scale).to_u64()..((r.y + r.h) * s.scale).to_u64() {
+        for x in (r.x * s.scale).to_u64()..((r.x + r.w) * s.scale).to_u64() {
+            let g = s.px[(y * s.w + x) * 4u64 + 1u64].to_f32()
+            lo = std.num.min<f32>(lo, g)
+            hi = std.num.max<f32>(hi, g)
+            sum += g
+            n += 1.0
+        }
+    }
+    (lo, sum / n, hi)
+}
+
+/// How many pixels inside `r`, in points, differ between two frames of the same size.
+priv fn Shot.changed(a: Shot, b: Shot, r: ui.Rect) -> u64 {
+    assert a.w == b.w && a.h == b.h
+    let n: u64 = 0u64
+    for y in (r.y * a.scale).to_u64()..((r.y + r.h) * a.scale).to_u64() {
+        for x in (r.x * a.scale).to_u64()..((r.x + r.w) * a.scale).to_u64() {
+            let at = (y * a.w + x) * 4u64
+            if a.px[at] != b.px[at] || a.px[at + 1u64] != b.px[at + 1u64] || a.px[at + 2u64] != b.px[at + 2u64] { n += 1u64 }
+        }
+    }
+    n
+}
+
+priv fn quad_band(q: ui.engine.QuadInst) -> u32 {
+    (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+}
+
+/// A liquid-glass panel over big white words, with a white bar declared after it.
+@derive(Copy)
+priv struct PanelScene {
+    overlay: bool = false
+    words: bool = true
+    panel: bool = true
+}
+
+priv fn draw_panel(s: PanelScene, mut v: ui.View<SeMsg>) {
+    v.stack("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x203040u32, 1.0)), overlay: s.overlay }),
+    }) { mut v =>
+        if s.words {
+            v.text_box("words", "MMMMMMMM", .Hug, .Hug, v.style(ui.Style {
+                font: ui.Font.sized(44.0, ui.FACE_BOLD),
+                color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+            }))
+        }
+        if s.panel {
+            v.rect("panel", ui.Box {
+                w: .Fixed { pt: 120.0 },
+                h: .Fixed { pt: 60.0 },
+                style: v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(0x181A1Fu32, 0.70)),
+                    border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.14)),
+                    border_w: 1.0,
+                    radius: 12.0,
+                    frost: 0.5,
+                    glass: .LiquidDark,
+                }),
+            })
+        }
+        v.col("bar_at", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+            v.rect("bar", ui.Box {
+                w: .Fixed { pt: 80.0 },
+                h: .Fixed { pt: 4.0 },
+                style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)) }),
+            })
+        }
+    }
+}
+
+test "liquid glass over text shows, blurs the text under it and stays under what follows, on both layers" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        for overlay in [false, true] {
+            let sh = ui.Window.open(200.0, 80.0, "panel", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+            defer sh.close()
+            let glass = shoot_scene(mut sh, PanelScene { overlay }, draw_panel)
+            let bare = shoot_scene(mut sh, PanelScene { overlay, panel: false }, draw_panel)
+            let empty = shoot_scene(mut sh, PanelScene { overlay, words: false }, draw_panel)
+            let inside = ui.Rect.new(16.0, 16.0, 88.0, 28.0)
+            let (a0, a1, a2) = glass.levels(inside)
+            let (b0, _b1, b2) = bare.levels(inside)
+            let (_c0, c1, _c2) = empty.levels(inside)
+            // Glass shows over text (mean differs from both bare and empty, and blurs the sharp text range).
+            assert (a1 - c1).abs() > 4.0
+            assert (a2 - a0) < (b2 - b0) * 0.6
+            // The white bar declared after the glass stays on top, and pixels outside the glass are untouched.
+            assert glass.rgb(40.0, 8.0) == 0xFFFFFFu32
+            assert glass.changed(bare, ui.Rect.new(121.0, 0.0, 79.0, 80.0)) == 0u64
+            assert glass.changed(bare, ui.Rect.new(0.0, 61.0, 200.0, 19.0)) == 0u64
+        }
+    }
+}
+
+/// Up to three panels side by side over the same words: dark liquid glass, light liquid glass, and
+/// (on the overlay, the only layer with something to frost) a frosted box.
+@derive(Copy)
+priv struct RowScene {
+    overlay: bool = false
+    dark: bool = true
+    light: bool = true
+    frost: bool = true
+    /// Declares the frosted box before the glass ones instead of after them.
+    frost_first: bool = false
+}
+
+priv fn panel_at(key: str, x: f32, st: ui.Style, mut v: ui.View<SeMsg>) {
+    v.col(key, ui.Box { pad: ui.Insets { left: x, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("box", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 60.0 }, style: v.style(st) })
+    }
+}
+
+priv fn draw_panel_row(s: RowScene, mut v: ui.View<SeMsg>) {
+    let tint = ui.Color.from_rgb(0x305020u32, 0.40)
+    v.stack("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x203040u32, 1.0)) }),
+    }) { mut v =>
+        v.text_box("words", "MWMWMWMW", .Hug, .Hug, v.style(ui.Style {
+            font: ui.Font.sized(60.0, ui.FACE_BOLD),
+            color: .Some(ui.Color.from_rgb(0xF0C020u32, 1.0)),
+        }))
+        let frosted = ui.Style { bg: .Some(tint), radius: 8.0, frost: 0.9, overlay: true }
+        if s.frost && s.frost_first { panel_at("frost", 136.0, frosted, mut v) }
+        if s.dark { panel_at("dark", 8.0, ui.Style { bg: .Some(tint), radius: 8.0, glass: .LiquidDark, overlay: s.overlay }, mut v) }
+        if s.light { panel_at("light", 72.0, ui.Style { bg: .Some(tint), radius: 8.0, frost: 0.8, glass: .LiquidLight, overlay: s.overlay }, mut v) }
+        if s.frost && !s.frost_first { panel_at("frost", 136.0, frosted, mut v) }
+    }
+}
+
+test "liquid glass panels and frosted boxes side by side each look as they do alone" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(200.0, 80.0, "panel-row", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        let none = shoot_scene(mut sh, RowScene { dark: false, light: false, frost: false }, draw_panel_row)
+        for overlay in [false, true] {
+            let dark = shoot_scene(mut sh, RowScene { overlay, light: false, frost: false }, draw_panel_row)
+            let light = shoot_scene(mut sh, RowScene { overlay, dark: false, frost: false }, draw_panel_row)
+            let frost = shoot_scene(mut sh, RowScene { overlay, dark: false, light: false }, draw_panel_row)
+            for frost_first in [false, true] {
+                let all = shoot_scene(mut sh, RowScene { overlay, frost_first }, draw_panel_row)
+                assert all.changed(none, ui.Rect.new(8.0, 10.0, 56.0, 60.0)) > 1000u64
+                assert all.changed(none, ui.Rect.new(72.0, 10.0, 56.0, 60.0)) > 1000u64
+                assert all.changed(dark, ui.Rect.new(8.0, 10.0, 56.0, 60.0)) == 0u64
+                assert all.changed(light, ui.Rect.new(72.0, 10.0, 56.0, 60.0)) == 0u64
+                // When dark/light are also on the overlay, frost's base-layer blur stays bit-identical.
+                if overlay {
+                    assert all.changed(frost, ui.Rect.new(136.0, 10.0, 56.0, 60.0)) == 0u64
+                }
+            }
+        }
+    }
+}
+
+/// One liquid-glass panel at `(20, 16)`, 80 x 48, over a grid of bright bars.
+@derive(Copy)
+priv struct FadeScene {
+    overlay: bool = false
+    panel: bool = true
+    glass: bool = true
+    opacity: f32 = 1.0
+    shadow: f32 = 0.0
+    /// An opaque white box under the panel, declared just before it on the same layer.
+    sheet: bool = false
+    /// A row of ten more panels along the bottom, past the most a layer draws as glass.
+    many: bool = false
+}
+
+priv fn draw_fade(s: FadeScene, mut v: ui.View<SeMsg>) {
+    let bar = ui.Color.from_rgb(0xC0D0F0u32, 1.0)
+    let glass_st = ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x181A1Fu32, if s.glass { 0.70 } else { 1.0 })),
+        border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.14)),
+        border_w: 1.0,
+        radius: 10.0,
+        frost: 0.5,
+        glass: if s.glass { .LiquidDark } else { .Flat },
+        overlay: s.overlay,
+    }
+    v.stack("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x405060u32, 1.0)) }),
+    }) { mut v =>
+        v.canvas_static("bars", ui.Size { w: 120.0, h: 120.0 }) { mut c =>
+            for i: u64 in 0..8 {
+                let x = 8.0 + i.to_f32() * 15.0
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 120.0), ui.canvas.StrokeStyle { width: 5.0, ink: bar })
+            }
+        }
+        if s.sheet {
+            v.rect("sheet", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 80.0 }, style: v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0)), overlay: s.overlay,
+            }) })
+        }
+        if s.panel {
+            v.col("at", ui.Box { pad: ui.Insets { left: 20.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("panel", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 48.0 }, style: v.style(ui.Style {
+                    opacity: s.opacity, shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: s.shadow, ..glass_st
+                }) })
+            }
+        }
+        if s.many {
+            v.row("many", ui.Box { pad: ui.Insets { left: 0.0, top: 96.0, right: 0.0, bottom: 0.0 }, gap: 2.0 }) { mut v =>
+                for i: u64 in 0..10 {
+                    v.stack_ix(i, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { radius: 2.0, ..glass_st }) }) { mut _v => }
+                }
+            }
+        }
+    }
+}
+
+test "liquid glass fades as a whole, keeps its shadow outside and draws in declaration order" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(120.0, 120.0, "panel-fade", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        let inside = ui.Rect.new(24.0, 20.0, 72.0, 40.0)
+        for overlay in [false, true] {
+            let bare = shoot_scene(mut sh, FadeScene { overlay, panel: false }, draw_fade)
+            let full = shoot_scene(mut sh, FadeScene { overlay }, draw_fade)
+            for step: u64 in 0..5 {
+                let opacity = step.to_f32() * 0.25
+                let fade = shoot_scene(mut sh, FadeScene { overlay, opacity }, draw_fade)
+                let worst: f32 = 0.0
+                for y in 40u64..120u64 {
+                    for x in 48u64..192u64 {
+                        let at = (y * fade.w + x) * 4u64 + 1u64
+                        let mix = ui.srgb_u8_to_linear(bare.px[at]) * (1.0 - opacity) + ui.srgb_u8_to_linear(full.px[at]) * opacity
+                        worst = std.num.max<f32>(worst, (ui.linear_to_srgb_u8(mix).to_f32() - fade.px[at].to_f32()).abs())
+                    }
+                }
+                assert worst <= 1.0
+                if step == 0u64 { assert fade.changed(bare, inside) == 0u64 }
+                else { assert fade.changed(bare, inside) > 1000u64 }
+            }
+            let lit = shoot_scene(mut sh, FadeScene { overlay, shadow: 0.6 }, draw_fade)
+            let under = ui.Rect.new(20.0, 66.0, 80.0, 12.0)
+            let (_, m0, _) = full.levels(under)
+            let (_, m1, _) = lit.levels(under)
+            assert lit.changed(full, inside) == 0u64
+            assert m1 < m0 - 4.0
+            let sheet = shoot_scene(mut sh, FadeScene { overlay, sheet: true }, draw_fade)
+            let white = shoot_scene(mut sh, FadeScene { overlay, sheet: true, panel: false }, draw_fade)
+            assert white.rgb(60.0, 40.0) == 0xFFFFFFu32
+            assert sheet.rgb(10.0, 40.0) == 0xFFFFFFu32
+            assert sheet.rgb(60.0, 40.0) != 0xFFFFFFu32
+            let many = shoot_scene(mut sh, FadeScene { overlay, many: true }, draw_fade)
+            let shown: u64 = 0u64
+            for i: u64 in 0..10 {
+                let at = ui.Rect.new(1.0 + i.to_f32() * 12.0, 98.0, 8.0, 16.0)
+                if many.changed(full, at) > 200u64 { shown += 1u64 }
+            }
+            assert shown == 10u64
+            assert many.changed(full, inside) == 0u64
+        }
+    }
+}
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+/// sRGB strokes under and over boxes and plain strokes, all on the base layer or all on the overlay.
+priv fn draw_stroke_order(overlay: bool, mut v: ui.View<SeMsg>) {
+    let srgb = ui.canvas.StrokeStyle { width: 8.0, caps: ui.CAP_ROUND | ui.canvas.STROKE_SRGB }
+    let plain = ui.canvas.StrokeStyle { width: 8.0, caps: ui.CAP_ROUND }
+    v.stack("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000u32, 1.0)), overlay }),
+    }) { mut v =>
+        v.canvas_static("under", ui.Size { w: 120.0, h: 80.0 }) { mut c =>
+            c.line(ui.canvas.Pt.new(10.0, 14.0), ui.canvas.Pt.new(110.0, 14.0), ui.canvas.StrokeStyle { ink: ink(0xFF0000u32), ..srgb })
+            // One canvas alternating between the two kinds of stroke, each crossing the one before.
+            c.line(ui.canvas.Pt.new(10.0, 56.0), ui.canvas.Pt.new(50.0, 56.0), ui.canvas.StrokeStyle { ink: ink(0xFF0000u32), ..srgb })
+            c.line(ui.canvas.Pt.new(20.0, 46.0), ui.canvas.Pt.new(20.0, 76.0), ui.canvas.StrokeStyle { ink: ink(0x00FF00u32), ..plain })
+            c.line(ui.canvas.Pt.new(10.0, 70.0), ui.canvas.Pt.new(50.0, 70.0), ui.canvas.StrokeStyle { ink: ink(0x0000FFu32), ..srgb })
+            // Half-covering white, over black: 50% in sRGB values, brighter when blended in linear light.
+            c.line(ui.canvas.Pt.new(70.0, 56.0), ui.canvas.Pt.new(110.0, 56.0), ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xFFFFFFu32, 0.5), ..srgb })
+            c.line(ui.canvas.Pt.new(70.0, 70.0), ui.canvas.Pt.new(110.0, 70.0), ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xFFFFFFu32, 0.5), ..plain })
+        }
+        v.col("cover_at", ui.Box { pad: ui.Insets { left: 60.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("cover", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 32.0 }, style: v.style(ui.Style { bg: .Some(ink(0x808080u32)) }) })
+        }
+        v.canvas_static("over", ui.Size { w: 120.0, h: 80.0 }) { mut c =>
+            c.line(ui.canvas.Pt.new(80.0, 8.0), ui.canvas.Pt.new(80.0, 32.0), ui.canvas.StrokeStyle { ink: ink(0x00FFFFu32), ..plain })
+            c.line(ui.canvas.Pt.new(100.0, 8.0), ui.canvas.Pt.new(100.0, 32.0), ui.canvas.StrokeStyle { ink: ink(0xFFFF00u32), ..srgb })
+        }
+    }
+}
+
+test "sRGB strokes keep their place among boxes and plain strokes" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        for overlay in [false, true] {
+            let sh = ui.Window.open(120.0, 80.0, "stroke-order", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+            defer sh.close()
+            let shot = shoot_scene(mut sh, overlay, draw_stroke_order)
+            assert shot.rgb(30.0, 14.0) == 0xFF0000u32
+            assert shot.rgb(90.0, 14.0) == 0x808080u32
+            assert shot.rgb(70.0, 24.0) == 0x808080u32
+            assert shot.rgb(80.0, 14.0) == 0x00FFFFu32
+            assert shot.rgb(100.0, 14.0) == 0xFFFF00u32
+            assert shot.rgb(20.0, 56.0) == 0x00FF00u32
+            assert shot.rgb(20.0, 70.0) == 0x0000FFu32
+            assert shot.rgb(40.0, 56.0) == 0xFF0000u32
+            assert shot.rgb(40.0, 70.0) == 0x0000FFu32
+            assert shot.rgb(20.0, 63.0) == 0x00FF00u32
+            let srgb_half = shot.rgb(90.0, 56.0) & 0xFFu32
+            let lin_half = shot.rgb(90.0, 70.0) & 0xFFu32
+            assert srgb_half >= 126u32 && srgb_half <= 129u32
+            assert lin_half >= 186u32 && lin_half <= 190u32
+        }
+    }
+}
+
+/// A stroke's centre line as `n` points an equal length apart, between fractions `s0` and `s1` of it.
+priv fn centre_line(st: ui.engine.StrokeInst, s0: f32, s1: f32, n: u64) -> Vec<ui.canvas.Pt> {
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    let arc = std.simd.u32x4.to_array(st.meta)[3u64] == ui.engine.STROKE_ARC
+    let fine: Vec<ui.canvas.Pt> = []
+    let run: Vec<f32> = []
+    let len: f32 = 0.0
+    for i: u64 in 0..1025 {
+        let t = i.to_f32() / 1024.0
+        let at = if arc {
+            let a = c[2u64] + (c[3u64] - c[2u64]) * t
+            ui.canvas.Pt.new(c[0u64] + e[0u64] * std.f32.cos(a), c[1u64] + e[0u64] * std.f32.sin(a))
+        } else {
+            let u = 1.0 - t
+            ui.canvas.Pt.new(
+                u * u * c[0u64] + 2.0 * u * t * c[2u64] + t * t * e[0u64],
+                u * u * c[1u64] + 2.0 * u * t * c[3u64] + t * t * e[1u64],
+            )
+        }
+        if i > 0u64 { len += ui.canvas.Pt.dist(fine[i - 1u64], at) }
+        fine.push(at)
+        run.push(len)
+    }
+    let out: Vec<ui.canvas.Pt> = []
+    let k: u64 = 0u64
+    for i in 0u64..n {
+        let want = len * (s0 + (s1 - s0) * i.to_f32() / (n - 1u64).to_f32())
+        while k < 1023u64 && run[k + 1u64] < want { k += 1u64 }
+        let f = ui.clamp01((want - run[k]) / std.num.max<f32>(run[k + 1u64] - run[k], 0.000001))
+        out.push(ui.canvas.Pt.new(fine[k].x + (fine[k + 1u64].x - fine[k].x) * f, fine[k].y + (fine[k + 1u64].y - fine[k].y) * f))
+    }
+    out
+}
+
+/// Compares the drawn alpha of `st` with its distance to the centre line, pixel by pixel: how many
+/// pixels it must fill, how many of those are not full, and how many have ink where there is none.
+/// The pixel along every edge, which anti-aliasing owns, counts for neither.
+priv fn judge_stroke(shot: Shot, st: ui.engine.StrokeInst) -> (u64, u64, u64) {
+    let win = std.simd.f16x4.to_array(st.arc)
+    let half = std.simd.f32x4.to_array(st.end_w)[2u64]
+    let round = (std.simd.u32x4.to_array(st.meta)[2u64] & ui.CAP_ROUND) != 0u32
+    let line = centre_line(st, win[0u64].to_f32(), win[1u64].to_f32(), 97u64)
+    let last = line.len() - 2u64
+    let slack = 1.0 / shot.scale
+    let due: u64 = 0u64
+    let lost: u64 = 0u64
+    let stray: u64 = 0u64
+    for y in 0u64..shot.h {
+        for x in 0u64..shot.w {
+            let p = ui.canvas.Pt.new((x.to_f32() + 0.5) / shot.scale, (y.to_f32() + 0.5) / shot.scale)
+            let near: f32 = 1000000.0
+            let edge = false
+            // Past the end of the segment before, so nearest to the corner between the two. Round caps
+            // make both ends such corners; without them nothing counts past the first or last point.
+            let past = round
+            for k in 0u64..last + 1u64 {
+                let (a, b) = (line[k], line[k + 1u64])
+                let (dx, dy) = (b.x - a.x, b.y - a.y)
+                let len = std.f32.sqrt(dx * dx + dy * dy)
+                let along = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len
+                if along < 0.0 {
+                    if past { near = std.num.min<f32>(near, ui.canvas.Pt.dist(p, a)) }
+                } else if along <= len {
+                    near = std.num.min<f32>(near, ((p.x - a.x) * dy - (p.y - a.y) * dx).abs() / len)
+                }
+                past = along > len
+                if round { continue }
+                if k == 0u64 && along.abs() < slack && ui.canvas.Pt.dist(p, a) < half + slack { edge = true }
+                if k == last && (along - len).abs() < slack && ui.canvas.Pt.dist(p, b) < half + slack { edge = true }
+            }
+            if round && past { near = std.num.min<f32>(near, ui.canvas.Pt.dist(p, line[last + 1u64])) }
+            if edge { continue }
+            let alpha = shot.px[(y * shot.w + x) * 4u64 + 3u64]
+            if near < half - slack {
+                due += 1u64
+                if alpha < 253u8 { lost += 1u64 }
+            } else if near > half + slack && alpha > 0u8 {
+                stray += 1u64
+            }
+        }
+    }
+    (due, lost, stray)
+}
+
+/// An sRGB stroke `width` wide through `ctrl`, whole or between two fractions of its length.
+priv fn srgb_stroke(p: [f32; 6], kind: u32, width: f32, s0: f32, s1: f32, caps: u32) -> ui.engine.StrokeInst {
+    ui.engine.stroke_inst(
+        p[0u64], p[1u64], p[2u64], p[3u64], p[4u64], p[5u64], width * 0.5, 1.0, s0, s1, 0.0, 0.0, 255u32,
+        kind, caps | ui.canvas.STROKE_SRGB, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 1.0, ui.engine.NO_CLIP,
+    )
+}
+
+test "sRGB strokes fill their whole width along lines, curves and arcs, and end square without round caps" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost, std.sys.SystemStdio } {
+        let sh = ui.Window.open(160.0, 120.0, "stroke-fill", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        defer sh.close()
+        let line = ui.engine.STROKE_LINE
+        let curve = ui.engine.STROKE_BEZIER
+        let arc = ui.engine.STROKE_ARC
+        let shapes: Vec<(str, [f32; 6], u32)> = [
+            ("line", [20.0, 90.0, 75.0, 60.0, 130.0, 30.0], line),
+            ("gentle", [20.0, 80.0, 80.0, 30.0, 140.0, 80.0], curve),
+            ("tight", [30.0, 100.0, 80.0, -70.0, 130.0, 100.0], curve),
+            ("hairpin", [20.0, 50.0, 250.0, 60.0, 22.0, 72.0], curve),
+            ("lopsided", [20.0, 20.0, 24.0, 100.0, 140.0, 100.0], curve),
+            ("flat", [20.0, 60.0, 60.0, 60.0, 140.0, 60.0], curve),
+            ("arc", [80.0, 60.0, 0.4, 3.9, 40.0, 0.0], arc),
+            ("arc back", [80.0, 60.0, 5.5, 1.2, 36.0, 0.0], arc),
+        ]
+        for shape in shapes {
+            for caps in [0u32, ui.CAP_ROUND] {
+                for win in [(0.0f32, 1.0f32), (0.25f32, 0.7f32)] {
+                    let st = srgb_stroke(shape.1, shape.2, 9.0, win.0, win.1, caps)
+                    sh.core.fb.clear()
+                    sh.core.fb.strokes.push(st)
+                    let shot = shoot_frame(mut sh, 1.0)
+                    let (due, lost, stray) = judge_stroke(shot, st)
+                    assert due > 200u64 && lost == 0u64 && stray == 0u64
+                }
+            }
+        }
+    }
+}
+
+/// The alpha `shot` has at `p`, in points.
+priv fn Shot.alpha(s: Shot, p: ui.canvas.Pt) -> f32 {
+    s.px[((p.y * s.scale).to_u64() * s.w + (p.x * s.scale).to_u64()) * 4u64 + 3u64].to_f32()
+}
+
+test "sRGB strokes dash and feather like plain ones" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost, std.sys.SystemStdio } {
+        let sh = ui.Window.open(160.0, 120.0, "stroke-dash", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        let shapes: Vec<(str, [f32; 6], u32)> = [
+            ("line", [20.0, 90.0, 75.0, 60.0, 130.0, 30.0], ui.engine.STROKE_LINE),
+            ("curve", [30.0, 100.0, 80.0, -70.0, 130.0, 100.0], ui.engine.STROKE_BEZIER),
+            ("arc", [80.0, 60.0, 0.4, 3.9, 40.0, 0.0], ui.engine.STROKE_ARC),
+        ]
+        for shape in shapes {
+            let p = shape.1
+            let line = centre_line(srgb_stroke(p, shape.2, 6.0, 0.0, 1.0, 0u32), 0.0, 1.0, 401u64)
+            let len: f32 = 0.0
+            for i in 1u64..line.len() { len += ui.canvas.Pt.dist(line[i - 1u64], line[i]) }
+            for dashed in [true, false] {
+                let shots: Vec<Shot> = []
+                for srgb in [ui.canvas.STROKE_SRGB, 0u32] {
+                    sh.core.fb.clear()
+                    sh.core.fb.strokes.push(ui.engine.stroke_inst(
+                        p[0u64], p[1u64], p[2u64], p[3u64], p[4u64], p[5u64], 3.0, len, 0.1, 1.0,
+                        if dashed { 0.0 } else { 80.0 }, if dashed { 12.0 } else { 0.0 }, 128u32,
+                        shape.2, srgb | (if dashed { ui.CAP_DASH } else { 0u32 }), ink(0xFFFFFFu32), 1.0, ui.engine.NO_CLIP,
+                    ))
+                    shots.push(shoot_frame(mut sh, 2.0))
+                }
+                let far: f32 = 0.0
+                let off: f32 = 0.0
+                let on_n: u64 = 0u64
+                let gap_n: u64 = 0u64
+                for i in 0u64..line.len() {
+                    let f = i.to_f32() / 400.0
+                    let phase = std.f32.fract(f * len / 12.0)
+                    // Stays clear of the edges of the window and of every dash.
+                    if f < 0.11 || f > 0.99 { continue }
+                    if dashed && !((phase > 0.08 && phase < 0.42) || (phase > 0.58 && phase < 0.92)) { continue }
+                    let want = if !dashed {
+                        let t = ui.clamp01((f - 0.1) * len * 2.0 / 80.0)
+                        t * t * 255.0
+                    } else if phase < 0.5 { 255.0 } else { 0.0 }
+                    if want > 254.0 { on_n += 1u64 } else { gap_n += 1u64 }
+                    let got = shots[0u64].alpha(line[i])
+                    far = std.num.max<f32>(far, (got - want).abs())
+                    off = std.num.max<f32>(off, (got - shots[1u64].alpha(line[i])).abs())
+                }
+                assert on_n > 50u64 && gap_n > 50u64
+                assert off <= 1.0
+                assert far <= (if dashed { 1.0 } else { 6.0 })
+            }
+        }
+    }
+}
+
+const TRACKED_TEXT: str = "The quick brown fox jumps over the lazy dog while seven wizards quietly box up the last jars of liquid"
+
+@derive(Copy)
+priv struct TextScene {
+    width: f32 = 200.0
+    font: ui.Font = ui.Font.sized(17.0, ui.FACE_REGULAR)
+}
+
+priv fn draw_paragraph(s: TextScene, mut v: ui.View<SeMsg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(0x000000u32)) }) }) { mut v =>
+        v.text_box("p", TRACKED_TEXT, .Fixed { pt: s.width }, .Hug, v.style(ui.Style { font: s.font, color: .Some(ink(0xFFFFFFu32)) }))
+        v.identify("p")
+    }
+}
+
+/// The lines `TRACKED_TEXT` is measured to wrap to.
+priv fn wrap_tracked(sh: ui.Window, s: TextScene) -> Vec<ui.engine.WrappedSpan> needs { ui.WindowHost } {
+    let bytes = std.bytes.of_str(TRACKED_TEXT)
+    let out: Vec<ui.engine.WrappedSpan> = []
+    provide { ui.engine.LiveHostText(sh.host_text()) } {
+        let _ = ui.engine.text_wrap_lines(s.font, bytes, 0u32, bytes.len().to_u32(), s.width, 0u64, mut out)
+    }
+    out
+}
+
+/// The right edge of the ink in the band of `shot` between `y0` and `y1`, in points.
+priv fn Shot.ink_right(s: Shot, y0: f32, y1: f32) -> f32 {
+    let right: u64 = 0u64
+    for y in (y0 * s.scale).to_u64()..std.num.min<u64>((y1 * s.scale).to_u64(), s.h) {
+        for x in right..s.w {
+            if s.px[(y * s.w + x) * 4u64 + 1u64] > 60u8 { right = x + 1u64 }
+        }
+    }
+    right.to_f32() / s.scale
+}
+
+test "a wrapped paragraph in an optically tracked face draws every line it was measured to have" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost, std.sys.SystemStdio } {
+        let sh = ui.Window.open(320.0, 240.0, "tracked", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        // A width at which the text needs one line more without tracking than with it.
+        let loose: Vec<u64> = []
+        for i: u64 in 0..50 { loose.push(wrap_tracked(sh, TextScene { width: 150.0 + i.to_f32() * 3.0 }).len()) }
+        assert sh.font_features(ui.FACE_REGULAR, "trak")
+        for i: u64 in 0..50 {
+            let s = TextScene { width: 150.0 + i.to_f32() * 3.0 }
+            let lines = wrap_tracked(sh, s)
+            if loose[i] == lines.len() { continue }
+            let shot = shoot_scene(mut sh, s, draw_paragraph)
+            let .Some(m) = sh.font_metrics(17.0, ui.FACE_REGULAR) else { assert false; return }
+            let line_h = m.ascent + m.descent + m.leading
+            assert lines.len() >= 3u64
+            for k in 0u64..lines.len() {
+                let run = TRACKED_TEXT[lines[k].byte_lo.to_u64()..lines[k].trim_hi.to_u64()]
+                let want_w = sh.measure_text(run, 17.0, ui.FACE_REGULAR, "")
+                let got_w = shot.ink_right(k.to_f32() * line_h, (k + 1u64).to_f32() * line_h)
+                assert (got_w - want_w).abs() <= 2.5
+            }
+            assert shot.ink_right(lines.len().to_f32() * line_h, 240.0) == 0.0
+        }
+    }
+}
+
+/// The scene `w` shows in `sh`, as exported.
+priv fn export_of(w: ui.Scene<SeMsg>, sh: ui.Window) -> str needs { ui.WindowHost } {
+    match ui.export_scene_json_with_host(w, sh, 2.0, 0.0, false, []) {
+        .Ok(js) => js
+        .Err(e) => { assert e == ""; "" }
+    }
+}
+
+/// The exported node called `key`, as JSON.
+priv fn node_of(js: str, key: str) -> str {
+    let at = js.find("{\"key\":\"${key}\",") ?? js.len()
+    assert at < js.len()
+    let rest = js[at + 1u64..js.len()]
+    rest[0u64..rest.find("{\"key\":") ?? rest.len()].clone()
+}
+
+/// What `node` holds under `name`: a string without its quotes, anything else as written.
+priv fn field_of(node: str, name: str) -> str {
+    let mark = "\"${name}\":"
+    let at = node.find(mark) ?? node.len()
+    assert at < node.len()
+    let rest = node[at + mark.len()..node.len()]
+    if rest.starts_with("\"") {
+        let text = rest[1u64..rest.len()]
+        return text[0u64..text.find("\"") ?? 0u64].clone()
+    }
+    if rest.starts_with("[") { return rest[0u64..(rest.find("]") ?? 0u64) + 1u64].clone() }
+    let comma = rest.find(",") ?? rest.len()
+    let brace = rest.find("}") ?? rest.len()
+    rest[0u64..std.num.min<u64>(comma, brace)].clone()
+}
+
+/// `#rrggbbaa` as `0xRRGGBB`, and its alpha.
+priv fn parse_hex(s: str) -> (u32, u32) {
+    assert s.len() == 9u64 && s.byte(0u64) == '#'
+    let v: u32 = 0u32
+    for i in 1u64..9u64 {
+        let c = s.byte(i)
+        v = (v << 4u32) | (if c >= 'a' { c - 'a' + 10u8 } else { c - '0' }).to_u32()
+    }
+    (v >> 8u32, v & 255u32)
+}
+
+/// Whether two `0xRRGGBB` colors differ by at most one step a channel: the rounding of a conversion.
+priv fn same_rgb(a: u32, b: u32) -> bool {
+    for shift in [0u32, 8u32, 16u32] {
+        let x = (a >> shift) & 255u32
+        let y = (b >> shift) & 255u32
+        if x > y + 1u32 || y > x + 1u32 { return false }
+    }
+    true
+}
+
+priv fn draw_states(_s: u64, mut v: ui.View<SeMsg>) {
+    let font = ui.Font.sized(18.0, ui.FACE_REGULAR)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(ink(0x101418u32)) }) }) { mut v =>
+        v.button_box("styled", "████", .Fixed { pt: 104.0 }, .Fixed { pt: 32.0 }, v.style(ui.Style {
+            font,
+            bg: .Some(ink(0x20304Au32)),
+            hover_bg: .Some(ink(0x3A5A2Cu32)),
+            pressed_bg: .Some(ink(0x6A2C2Cu32)),
+            border_w: 3.0,
+            border: .Some(ink(0x707880u32)),
+            hover_border: .Some(ink(0x90C080u32)),
+            pressed_border: .Some(ink(0xC08080u32)),
+            color: .Some(ink(0xB0C0D0u32)),
+            hover_color: .Some(ink(0xD0F0C0u32)),
+            pressed_color: .Some(ink(0xF0C0C0u32)),
+        }), .Click)
+        v.identify("styled")
+        // Nothing styled but the font: every color comes from the theme.
+        v.button_box("plain", "████", .Fixed { pt: 104.0 }, .Fixed { pt: 32.0 }, v.style(ui.Style { font, border_w: 3.0 }), .Click)
+        v.identify("plain")
+        // A row whose children take on its hover.
+        v.row("card", ui.Box { w: .Fixed { pt: 104.0 }, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style {
+            bg: .Some(ink(0x182028u32)), hover_bg: .Some(ink(0x384858u32)), border_w: 3.0,
+        }) }) { mut v =>
+            v.identify("card")
+            v.on_click(.Click)
+            v.text_box("label", "██", .Hug, .Hug, v.style(ui.Style {
+                font, color: .Some(ink(0x808890u32)), hover_color: .Some(ink(0xF0F4F8u32)), inherit_hover: true,
+            }))
+            v.identify("label")
+        }
+    }
+}
+
+priv fn ignore_se(mut _s: u64, move _msg: SeMsg, move cmds: ui.Cmds<SeMsg>) -> ui.Cmds<SeMsg> { cmds }
+
+test "the exported scene names the colors Metal paints at rest, under the pointer, pressed and focused" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost, std.sys.SystemStdio } {
+        for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+            let sh = ui.Window.open(140.0, 132.0, "states", theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+            defer sh.close()
+            let app: u64 = 0u64
+            let w = open_scene(mut sh, app, draw_states)
+            for state in ["", "hovered", "active", "focused"] {
+                for row: u64 in 0..3 {
+                    let key = ["styled", "plain", "card"][row]
+                    let id = ui.key("root").child(key)
+                    let y = 8.0 + row.to_f32() * 40.0
+                    w.input_with(mut app, ui.Input.Cancel, draw_states, ignore_se)
+                    w.input_with(mut app, ui.Input.Move { x: -1.0, y: -1.0 }, draw_states, ignore_se)
+                    if state == "hovered" || state == "active" {
+                        w.input_with(mut app, ui.Input.Move { x: 20.0, y: y + 8.0 }, draw_states, ignore_se)
+                    }
+                    if state == "active" { w.input_with(mut app, ui.Input.Down { x: 20.0, y: y + 8.0 }, draw_states, ignore_se) }
+                    if state == "focused" { w.input_with(mut app, ui.Input.Focus { id }, draw_states, ignore_se) }
+                    let _ = w.step_host_with(app, mut sh, draw_states)
+                    let shot = shoot(mut w, mut sh)
+                    let js = export_of(w, sh)
+                    let node = node_of(js, key)
+                    let (fill, _) = parse_hex(field_of(node, "fill"))
+                    let border_field = field_of(node, "border")
+                    let (border, _) = parse_hex(border_field[border_field.len() - 11u64..border_field.len() - 2u64])
+                    let ink_node = if row == 2u64 { node_of(js, "label") } else { node }
+                    let (text, _) = parse_hex(field_of(ink_node, "ink"))
+                    let ink_x = if row == 2u64 { 36.0f32 } else { 60.0f32 }
+                    assert same_rgb(fill, shot.rgb(14.0, y + 6.0))
+                    assert same_rgb(border, shot.rgb(9.5, y + 16.0))
+                    assert same_rgb(text, shot.rgb(ink_x, y + 16.0))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_wrap_and_roles(_s: u64, mut v: ui.View<SeMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: v.style(ui.Style { bg: .Some(ink(0x181A1Fu32)) }) }) { mut v =>
+        v.text_box("para", TRACKED_TEXT, .Fixed { pt: 140.0 }, .Hug, v.style(ui.Style {
+            font: ui.Font.sized(14.0, ui.FACE_REGULAR),
+            color: .Some(ink(0xFFFFFFu32)),
+        }))
+        v.identify("para")
+        v.col("menu_box", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 24.0 }, style: v.style(ui.Style { bg: .Some(ink(0x242832u32)) }) }) { mut v =>
+            v.identify("menu_box")
+            v.role(ui.engine.Role.Menu)
+            v.row("menu_item", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 } }) { mut v =>
+                v.identify("menu_item")
+                v.role(ui.engine.Role.MenuItem)
+                v.on_click(.Click)
+            }
+        }
+        v.rect("grp", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { bg: .Some(ink(0x242832u32)) }) })
+        v.identify("grp")
+        v.role(ui.engine.Role.Group)
+        v.rect("prog", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(ink(0x3B82F6u32)) }) })
+        v.identify("prog")
+        v.role(ui.engine.Role.Progress)
+    }
+}
+
+test "export_scene_json_with_host exports real wrapped lines, lineBreaks, clamped advance, and harmonized roles" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(200.0, 200.0, "wrap-roles", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        let app: u64 = 0u64
+        let w = open_scene(mut sh, app, draw_wrap_and_roles)
+        let js = export_of(w, sh)
+        let para = node_of(js, "para")
+        assert !para.contains("\"lines\":1,")
+        assert !para.contains("\"lineBreaks\":[]")
+        assert field_of(node_of(js, "menu_box"), "role") == "menu"
+        assert field_of(node_of(js, "menu_item"), "role") == "menuitem"
+        assert field_of(node_of(js, "grp"), "role") == "region"
+        assert field_of(node_of(js, "prog"), "role") == "progressbar"
+    }
+}
+
+/// Texts of one line, of several, and cut, stacked down a black page.
+priv fn draw_texts(_s: u64, mut v: ui.View<SeMsg>) {
+    let white: Option<ui.Color> = .Some(ink(0xFFFFFFu32))
+    let body = ui.Style { color: white, font: ui.Font.sized(13.0, ui.FACE_REGULAR) }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: v.style(ui.Style { bg: .Some(ink(0x000000u32)) }) }) { mut v =>
+        v.text_box("one", "Specimen Agjy 018", .Hug, .Hug, v.style(body))
+        v.identify("one")
+        // One word to a line, then two.
+        v.text_box("narrow", "Mountain Riverbed Woodland Seashore", .Fixed { pt: 60.0 }, .Hug, v.style(body))
+        v.identify("narrow")
+        v.text_box("wide", "Mountain Riverbed Woodland Seashore Mountain Riverbed Woodland Seashore", .Fixed { pt: 140.0 }, .Hug, v.style(body))
+        v.identify("wide")
+        // Its own breaks, one of them at an empty line, and white space at both ends.
+        v.text_box("breaks", "  first\nsecond\n\nfourth ", .Fixed { pt: 140.0 }, .Hug, v.style(body))
+        v.identify("breaks")
+        v.text_box("cut", "A label that is far too long for the box it is in", .Fixed { pt: 120.0 }, .Fixed { pt: 18.0 }, v.style(body))
+        v.identify("cut")
+        v.text_box("ended", "A label that is far too long for the box it is in", .Fixed { pt: 120.0 }, .Hug, v.style(ui.Style { text_cut: .End, ..body }))
+        v.identify("ended")
+    }
+}
+
+test "exported text has the lines, breaks and widths it is drawn with" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { ui.WindowHost } {
+        let adv_plain: f32 = 0.0
+        let adv_trak: f32 = 0.0
+        for features in ["", "trak"] {
+            let sh = ui.Window.open(200.0, 340.0, "texts", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+            defer sh.close()
+            assert sh.font_features(ui.FACE_REGULAR, features)
+            let app: u64 = 0u64
+            let w = open_scene(mut sh, app, draw_texts)
+            let js = export_of(w, sh)
+            let shot = shoot(mut w, mut sh)
+            let expected: [(str, str, str); 6] = [
+                ("one", "1", "[]"),
+                ("narrow", "5", "[9,18,25,27]"),
+                ("wide", "4", "[18,36,54]"),
+                ("breaks", "4", "[6,13,14]"),
+                ("cut", "1", "[]"),
+                ("ended", "1", "[]"),
+            ]
+            for i: u64 in 0..6 {
+                let (key, exp_lines, exp_breaks) = expected[i]
+                let node = node_of(js, key)
+                let .Some(ix) = w.slab.shown.find(ui.key("root").child(key)) else { assert false; return }
+                let at = w.slab.shown.presented[ix]
+                assert field_of(node, "lines") == exp_lines
+                assert field_of(node, "lineBreaks") == exp_breaks
+                let adv = (std.num.parse_f64(field_of(node, "advance")) catch { std.Malformed { .. } => -1.0 }).to_f32()
+                assert adv > 0.0 && adv <= at.w + 0.05
+                let drawn = shot.ink_right(at.y, at.y + at.h)
+                assert drawn <= adv + 0.5 && adv - drawn <= 2.0
+                if key == "one" {
+                    let measured = sh.measure_text("Specimen Agjy 018", 13.0, ui.FACE_REGULAR, "")
+                    assert std.f32.abs(adv - measured) <= 0.02
+                    if features == "" { adv_plain = adv } else { adv_trak = adv }
+                }
+            }
+        }
+        assert adv_trak > 0.0 && adv_trak < adv_plain
+    }
+}
+
+test "exported text without a host wraps by the outline metrics" {
+    let w = ui.Scene.open<SeMsg>(256u64, 200.0, 340.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_texts)
+    let js = match ui.export_scene_json(w, 2.0, 0.0, false) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; "" }
+    }
+    let expected: [(str, str, str, str); 6] = [
+        ("one", "1", "[]", "119.00"),
+        ("narrow", "4", "[9,18,27]", "56.00"),
+        ("wide", "4", "[18,36,54]", "119.00"),
+        ("breaks", "4", "[6,13,14]", "42.00"),
+        ("cut", "1", "[]", "112.00"),
+        ("ended", "1", "[]", "119.00"),
+    ]
+    for i: u64 in 0..6 {
+        let (key, exp_lines, exp_breaks, exp_adv) = expected[i]
+        let node = node_of(js, key)
+        assert field_of(node, "lines") == exp_lines
+        assert field_of(node, "lineBreaks") == exp_breaks
+        assert field_of(node, "advance") == exp_adv
+    }
+}
+
+priv fn draw_kinds(_s: u64, mut v: ui.View<SeMsg>) {
+    let roles: [(str, ui.engine.Role); 6] = [
+        ("group", .Group), ("menu", .Menu), ("menuitem", .MenuItem), ("popup", .PopUpButton), ("progress", .Progress), ("scroll", .ScrollView),
+    ]
+    let stroke = ui.canvas.StrokeStyle { width: 2.0, ink: ink(0xD8DEE9u32) }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: v.style(ui.Style { bg: .Some(ink(0x101418u32)) }) }) { mut v =>
+        for i: u64 in 0..6 {
+            v.stack_ix(i, ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 10.0 } }) { mut v =>
+                v.identify(roles[i].0)
+                v.role(roles[i].1)
+            }
+        }
+        // A fill these leaves never paint.
+        v.text_box("words", "words", .Hug, .Hug, v.style(ui.Style { bg: .Some(ink(0xFF0000u32)), color: .Some(ink(0xEEF0F4u32)) }))
+        v.identify("words")
+        v.surface_styled("page", 7u32, .Fixed { pt: 40.0 }, .Fixed { pt: 20.0 }, v.style(ui.Style { bg: .Some(ink(0xFF0000u32)) }))
+        v.identify("page")
+        // Icons at half opacity, whose own ink is opaque.
+        v.row("faded", ui.Box { gap: 4.0, style: v.style(ui.Style { opacity: 0.5 }) }) { mut v =>
+            v.canvas_static("strokes", ui.Size { w: 12.0, h: 12.0 }) { mut c => c.line(ui.canvas.Pt.new(1.0, 6.0), ui.canvas.Pt.new(11.0, 6.0), stroke) }
+            v.icon_mark("minus")
+            v.identify("strokes")
+            v.system_symbol("tinted", "star.fill", 12.0, 10.0, 2u8, ui.IconTint.Color { color: ink(0x40C080u32) })
+            v.identify("tinted")
+            v.system_symbol("native", "star.fill", 12.0, 10.0, 2u8, ui.IconTint.Native { alpha: 1.0 })
+            v.identify("native")
+        }
+        v.rect("ramp", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 10.0 }, style: v.style(ui.Style {
+            bg: .Some(ink(0xFF0000u32)), gradient: .Some(ui.Gradient { from: ink(0x102030u32), to: ink(0x304050u32) }),
+        }) })
+        v.identify("ramp")
+    }
+}
+
+test "exported nodes carry ARIA roles, only the fills they paint and the ink of their icons" {
+    let w = ui.Scene.open<SeMsg>(256u64, 200.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_kinds)
+    let js = match ui.export_scene_json(w, 2.0, 0.0, false) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; "" }
+    }
+    let exp_roles: [(str, str); 6] = [
+        ("group", "region"), ("menu", "menu"), ("menuitem", "menuitem"),
+        ("popup", "button"), ("progress", "progressbar"), ("scroll", "region"),
+    ]
+    for i: u64 in 0..6 {
+        assert field_of(node_of(js, exp_roles[i].0), "role") == exp_roles[i].1
+    }
+    let words = node_of(js, "words")
+    assert field_of(words, "role") == "label"
+    assert field_of(words, "fill") == "#00000000"
+    assert field_of(words, "ink") == "#eef0f4ff"
+
+    assert field_of(node_of(js, "page"), "fill") == "#00000000"
+    assert field_of(node_of(js, "ramp"), "fill") == "#00000000"
+
+    let strokes = node_of(js, "strokes")
+    assert field_of(strokes, "role") == "img"
+    assert field_of(strokes, "paintedOpacity") == "0.50"
+    assert field_of(strokes, "icon") == "minus"
+    assert field_of(strokes, "ink") == "#d8dee9ff"
+
+    let tinted = node_of(js, "tinted")
+    assert field_of(tinted, "role") == "img"
+    assert field_of(tinted, "paintedOpacity") == "0.50"
+    assert field_of(tinted, "icon") == "star.fill"
+    assert field_of(tinted, "ink") == "#40c080ff"
+
+    let native = node_of(js, "native")
+    assert field_of(native, "role") == "img"
+    assert field_of(native, "paintedOpacity") == "0.50"
+    assert field_of(native, "icon") == "star.fill"
+    assert field_of(native, "ink") == "#00000000"
+}
+
+/// Every way a surface can blur what lies under it, and the ones that look like it but do not.
+priv fn draw_backdrops(_s: u64, mut v: ui.View<SeMsg>) {
+    let tint: Option<ui.Color> = .Some(ui.Color.from_rgb(0x305020u32, 0.40))
+    let styles: [(str, ui.Style); 9] = [
+        ("base glass", ui.Style { bg: tint, glass: .LiquidDark }),
+        ("overlay glass", ui.Style { bg: tint, glass: .LiquidLight, frost: 0.2, overlay: true }),
+        ("overlay frost", ui.Style { bg: tint, frost: 0.6, overlay: true }),
+        ("base frost", ui.Style { bg: tint, frost: 0.6 }),
+        ("overlay flat", ui.Style { bg: tint, overlay: true }),
+        ("lit glass", ui.Style { bg: tint, glass: .Surface }),
+        ("vibrant glass", ui.Style { bg: tint, glass: .LiquidDark, vibrancy: true }),
+        ("glass gradient", ui.Style { glass: .LiquidDark, frost: 0.5, gradient: .Some(ui.Gradient { from: ink(0x102030u32), to: ink(0x304050u32) }) }),
+        ("frost gradient", ui.Style { frost: 0.5, overlay: true, gradient: .Some(ui.Gradient { from: ink(0x102030u32), to: ink(0x304050u32) }) }),
+    ]
+    v.row("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i: u64 in 0..9 {
+            v.stack_ix(i, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(styles[i].1) }) { mut v => v.identify(styles[i].0) }
+        }
+    }
+}
+
+test "hasBackdropFilter is true exactly where the encoder asks for a blur" {
+    let w = ui.Scene.open<SeMsg>(256u64, 200.0, 40.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_backdrops)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut sh.core.fb)
+    let js = match ui.export_scene_json(w, 2.0, 0.0, false) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; "" }
+    }
+    let cases: [(str, bool, str); 9] = [
+        ("base glass", true, "#00000000"),
+        ("overlay glass", true, "#00000000"),
+        ("overlay frost", true, "#30502066"),
+        ("base frost", false, "#30502066"),
+        ("overlay flat", false, "#30502066"),
+        ("lit glass", false, "#30502066"),
+        ("vibrant glass", false, "#00000000"),
+        ("glass gradient", false, "#00000000"),
+        ("frost gradient", true, "#00000000"),
+    ]
+    for i: u64 in 0..9 {
+        let (key, exp_blur, exp_fill) = cases[i]
+        let node = node_of(js, key)
+        let says = field_of(node, "hasBackdropFilter") == "true"
+        assert says == exp_blur
+        assert field_of(node, "fill") == exp_fill
+        let box = field_of(node, "box")
+        let encoded_blur = false
+        for q in sh.core.fb.quads {
+            let r = std.simd.f32x4.to_array(q.rect)
+            if box.starts_with("[${r[0u64].to_u64()}.00,") && (q.flags & ui.engine.QUAD_FROST) != 0u32 {
+                encoded_blur = true
+            }
+        }
+        assert says == encoded_blur
+    }
+}

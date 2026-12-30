@@ -6642,6 +6642,9 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
         NSScreen *target = s->window.screen ?: [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
         if (!target) return 0u;
         fill_display_metrics(target, out);
+        // The scale this window renders and rounds text at. A window on no screen keeps its own,
+        // whichever screen stands in for it here.
+        if (s->scale > 0.0f) out->scale = s->scale;
     }
     return 1u;
 }

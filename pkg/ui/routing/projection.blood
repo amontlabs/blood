@@ -480,8 +480,8 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         let snap_fade = shown.style[i].transition is .Snap
         let inherit_ov = false
         let next_fade = if snap_fade { false } else { cur_fade }
-        // Resolve the layer once, in tree order. Only a declared overlay
-        // owns a backdrop or frosts the content underneath it.
+        // Resolve the layer once, in tree order. Only a declared overlay owns a
+        // backdrop or frosts the base layer; liquid glass blurs wherever it sits.
         if p_node != ui.NO_NODE {
             let p_ix = p_node.to_u64()
             if any_overlay && !shown.style[i].overlay && shown.style[p_ix].overlay {
@@ -502,7 +502,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             if motion.styling { motion.surface_at(id, mut st[0u64], t_ns) }
             if inherit_ov {
                 st[0u64].overlay = true
-                st[0u64].frost = 0.0
+                if !ui.engine.is_liquid_style(st[0u64]) { st[0u64].frost = 0.0 }
             }
             if next_fade != cur_fade { st[0u64].fade_exit = next_fade }
         }

@@ -1,9 +1,18 @@
 /// Read-only full-tree `tern.scene/1` JSON exporter over committed `ui.Scene` slabs.
 ///
+/// Every node reports what the encoder paints for it on that frame: the fill, border and ink of its
+/// hover, press and visible focus, the theme's colors where its style names none, and
+/// `hasBackdropFilter` only where something under it is blurred. A declared fill that never shows
+/// (on a text, canvas or native view leaf, or under a gradient) is not reported. Text reports the
+/// lines the layout wraps it to, or the width it is cut to; those lines break at spaces, while
+/// CoreText may also break a drawn one after a hyphen or a slash. Nodes that left the tree and
+/// still fade out are not part of the scene.
+///
 /// Mirrors the kept-node normalization rule, single-icon ownership, multiplicative paintedOpacity,
-/// ancestor clip intersection (`ui.engine.clip_to`), real hit-testing (`Scene.pick`), real CoreText
-/// text metrics (`Window.font_metrics` + `measure_host_text`), `chrome.lights`, `hasBackdropFilter`,
-/// and strict fail-closed `NaN`/`Inf` refusal (`ERR_NON_FINITE_GEOMETRY`).
+/// ancestor clip intersection (`ui.engine.clip_to`), real hit-testing (`Scene.pick`), real host
+/// text metrics, `chrome.lights`, and strict fail-closed refusal of `NaN`/`Inf`
+/// (`ERR_NON_FINITE_GEOMETRY`), of missing host metrics (`ERR_MISSING_TEXT_METRICS`), and of frame
+/// arrays that disagree in length (`ERR_PROVENANCE_OR_SCHEMA`).
 namespace ui
 
 priv fn se_check_finite(v: f32, field: str) -> Result<(), str> {
@@ -19,6 +28,13 @@ priv fn se_check_finite_rect(r: ui.Rect, field: str) -> Result<(), str> {
     se_check_finite(r.w, "${field}.w")?
     se_check_finite(r.h, "${field}.h")?
     .Ok(())
+}
+
+priv fn se_check_finite_color(c: ui.Color, node: u64, field: str) -> Result<(), str> {
+    if std.f32.is_finite(c.r) && std.f32.is_finite(c.g) && std.f32.is_finite(c.b) && std.f32.is_finite(c.a) {
+        return .Ok(())
+    }
+    .Err("ERR_NON_FINITE_GEOMETRY: non-finite float in node[${node}].${field}")
 }
 
 priv fn se_push_f2(mut b: std.bytes.Bytes, v: f32) {
@@ -147,18 +163,16 @@ priv struct SeMarkInfo {
 
 priv fn se_role_name(r: ui.engine.Role) -> str {
     match r {
-        .Group => "group"
+        .Group | .ScrollView | .Embed => "region"
         .Grid => "grid"
-        .ScrollView => "region"
         .List => "list"
         .ListItem => "listitem"
         .Heading => "heading"
         .Label => "label"
-        .Button => "button"
+        .Button | .PopUpButton => "button"
         .TextField => "textbox"
         .Switch => "switch"
         .Dialog => "dialog"
-        .Embed => "region"
         .Slider => "slider"
         .Splitter => "splitter"
         .Link => "link"
@@ -166,7 +180,9 @@ priv fn se_role_name(r: ui.engine.Role) -> str {
         .Checkbox => "checkbox"
         .Radio => "radio"
         .RadioGroup => "radiogroup"
-        _ => "region"
+        .Menu => "menu"
+        .MenuItem => "menuitem"
+        .Progress => "progressbar"
     }
 }
 
@@ -252,43 +268,83 @@ priv fn se_icon_symbol_name(d: ui.engine.Decl, ix: u32) -> str {
     ""
 }
 
-priv fn se_canvas_stroke_ink(d: ui.engine.Decl, s: ui.engine.Shown, node: u32) -> Option<ui.Color> {
-    // Check live projected strokes first, then static declared strokes.
-    let li: u64 = 0u64
-    while li < s.lives.len() {
-        let rec = s.lives[li]
-        if rec.node == node && rec.from < rec.to && rec.from.to_u64() < s.live.len() {
-            let arr = s.live[rec.from.to_u64()].ink.to_array()
-            let a = arr[3u64].to_f32()
-            if a > 0.001 {
-                return .Some(ui.Color {
-                    r: arr[0u64].to_f32() / a,
-                    g: arr[1u64].to_f32() / a,
-                    b: arr[2u64].to_f32() / a,
-                    a,
-                })
-            }
+/// Linear-premultiplied `ink` as a straight color, less the node opacity `alpha` multiplied into it.
+priv fn se_straight_ink(ink: [f16; 4], alpha: f32) -> Option<ui.Color> {
+    let a = ink[3u64].to_f32()
+    if !(a > 0.001) || !(alpha > 0.0) { return .None }
+    .Some(ui.Color {
+        r: ink[0u64].to_f32() / a,
+        g: ink[1u64].to_f32() / a,
+        b: ink[2u64].to_f32() / a,
+        a: std.num.min<f32>(a / alpha, 1.0),
+    })
+}
+
+/// The first visible ink canvas `node` draws with: its strokes as they show, else (all of them
+/// clipped away) as declared, else its triangles'.
+priv fn se_canvas_ink(d: ui.engine.Decl, s: ui.engine.Shown, node: u32) -> Option<ui.Color> {
+    for rec in s.lives {
+        if rec.node != node { continue }
+        for j in rec.from.to_u64()..std.num.min<u64>(rec.to.to_u64(), s.live.len()) {
+            if se_straight_ink(s.live[j].ink.to_array(), rec.alpha) is .Some(c) { return .Some(c) }
         }
-        li += 1u64
     }
-    let ci: u64 = 0u64
-    while ci < d.canvases.len() {
-        let rec = d.canvases[ci]
-        if rec.node == node && rec.from < rec.to && rec.from.to_u64() < d.strokes.len() {
-            let arr = d.strokes[rec.from.to_u64()].ink.to_array()
-            let a = arr[3u64].to_f32()
-            if a > 0.001 {
-                return .Some(ui.Color {
-                    r: arr[0u64].to_f32() / a,
-                    g: arr[1u64].to_f32() / a,
-                    b: arr[2u64].to_f32() / a,
-                    a,
-                })
-            }
+    for rec in d.canvases {
+        if rec.node != node { continue }
+        for j in rec.from.to_u64()..std.num.min<u64>(rec.to.to_u64(), d.strokes.len()) {
+            if se_straight_ink(d.strokes[j].ink.to_array(), 1.0) is .Some(c) { return .Some(c) }
         }
-        ci += 1u64
+    }
+    for j in 0u64..std.num.min<u64>(s.tris.len(), s.tri_nodes.len()) {
+        if s.tri_nodes[j] == node && se_straight_ink(s.tris[j].ink_a.to_array(), s.alpha[node.to_u64()]) is .Some(c) {
+            return .Some(c)
+        }
     }
     .None
+}
+
+/// The ink icon `node` is drawn in, or `.None` for one with colors of its own: a multicolor
+/// symbol, a file icon, an emoji or an image.
+priv fn se_icon_ink(d: ui.engine.Decl, s: ui.engine.Shown, node: u64, theme: ui.tokens.Theme) -> Option<ui.Color> {
+    for ic in d.icons {
+        if ic.node.to_u64() != node { continue }
+        if !(ic.spec.kind is ui.IconKind.Symbol) { return .None }
+        return match ic.spec.tint {
+            ui.IconTint.Native { alpha: _ } => .None
+            ui.IconTint.Color { color } => .Some(color)
+            ui.IconTint.StyleInk => .Some(se_style_ink(s, node, theme))
+        }
+    }
+    se_canvas_ink(d, s, node.to_u32())
+}
+
+/// The ink node `i` draws text and symbols in, in the state it shows.
+priv fn se_style_ink(s: ui.engine.Shown, i: u64, theme: ui.tokens.Theme) -> ui.Color {
+    let state = ui.engine.paint_state(s.state[i], s.focus_visible)
+    ui.engine.resolve_ink_color(s.style[i], state) ?? ui.engine.theme_palette(theme).text
+}
+
+/// Whether a node of kind `k` paints a surface at all: a text, canvas, icon or native view leaf
+/// shows only its content, whatever its style declares.
+priv fn se_has_surface(k: ui.engine.Kind) -> bool {
+    !(k is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ })
+}
+
+/// The fill and border color node `i` paints, in the state it shows. A vibrancy hole has neither,
+/// and a gradient takes the place of the fill.
+priv fn se_surface_colors(s: ui.engine.Shown, i: u64, theme: ui.tokens.Theme) -> (ui.Color, ui.Color) {
+    let clear = ui.Color.clear()
+    let st = s.style[i]
+    if st.vibrancy || !se_has_surface(s.kind[i]) { return (clear, clear) }
+    let state = ui.engine.paint_state(s.state[i], s.focus_visible)
+    let flat = st.gradient is .None
+    let is_btn = s.kind[i] is ui.engine.Kind.Button
+    let fill = if flat { ui.engine.resolve_quad_fill(st, is_btn, state, theme) } else { clear }
+    let border = match ui.engine.resolve_quad_border(st, state) {
+        .Some(c) => c
+        .None => if flat && st.border_w > 0.0 { ui.engine.theme_palette(theme).border } else { clear }
+    }
+    (fill, border)
 }
 
 priv fn se_has_canvas(d: ui.engine.Decl, ix: u32) -> bool {
@@ -321,10 +377,6 @@ priv fn se_font_family(face: u8) -> str {
     if face == ui.FACE_MONO { "monospace" } else { "system-ui" }
 }
 
-priv fn se_font_size(f: ui.Font) -> f32 {
-    if f.size_pt > 0.0 { f.size_pt } else { 13.0 * (if f.scale > 0.0 { f.scale } else { 1.0 }) }
-}
-
 priv fn se_is_ancestor_of(d: ui.engine.Decl, anc: u64, node: u64) -> bool {
     let cur = node
     let hops: u64 = 0u64
@@ -338,53 +390,183 @@ priv fn se_is_ancestor_of(d: ui.engine.Decl, anc: u64, node: u64) -> bool {
     false
 }
 
-priv fn se_line_breaks_of(s: str) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let i: u64 = 0u64
-    while i < s.len() {
-        if s.byte(i) == '\n' {
-            out.push(i + 1u64)
-        }
-        i += 1u64
-    }
-    out
-}
-
+/// Shaped text metrics: the host's, or the outline ones that headless layouts are tested with.
 priv service SeTextMetrics {
-    fn measure(text: [u8], size_pt: f32, face: u8) -> f32
-    fn metrics(size_pt: f32, face: u8) -> Option<ui.FontMetrics>
+    /// Width of `run` on one line; `0.0` when the host cannot measure it.
+    fn measure(font: ui.Font, run: [u8]) -> f32
+    fn metrics(font: ui.Font) -> Option<ui.FontMetrics>
+    /// Distance from the start of `run` to each of the byte offsets `stops`, as shaped together.
+    fn offsets(font: ui.Font, run: [u8], stops: [u64], mut xs: [f32]) -> bool
+    /// Collects the lines `run` wraps to at `width`, and returns their height.
+    fn wrap(font: ui.Font, run: Vec<u8>, width: f32, mut lines: Vec<ui.engine.WrappedSpan>) -> f32
 }
 
 priv layer SeTextMetrics.Offline: SeTextMetrics {
-    fn measure(_text: [u8], _size_pt: f32, _face: u8) -> f32 { 0.0 }
-    fn metrics(_size_pt: f32, _face: u8) -> Option<ui.FontMetrics> { .None }
+    fn measure(font: ui.Font, run: [u8]) -> f32 {
+        ui.engine.host_fallback_width(ui.OutlineText {}.advance, font.effective_scale(), run)
+    }
+    fn metrics(font: ui.Font) -> Option<ui.FontMetrics> { .Some(ui.FontMetrics.fallback(font.effective_scale())) }
+    fn offsets(_font: ui.Font, _run: [u8], _stops: [u64], mut _xs: [f32]) -> bool { false }
+    fn wrap(font: ui.Font, run: Vec<u8>, width: f32, mut lines: Vec<ui.engine.WrappedSpan>) -> f32 {
+        let space: Vec<u8> = [32u8]
+        provide { ui.engine.NoHostText } {
+            ui.engine.wrap_lines_text_system(ui.OutlineText {}, font, run, space, 0u32, run.len().to_u32(), width, 0u64, mut lines)
+        }
+        ui.OutlineText {}.line * font.effective_scale()
+    }
 }
 
-priv layer SeTextMetrics.Live(handle: u64): SeTextMetrics needs { ui.WindowHost } {
-    fn measure(text: [u8], size_pt: f32, face: u8) -> f32 {
-        let empty: [u8] = text[0u64..0u64]
-        ui.WindowHost.measure_text(handle, text, size_pt, face.to_u64(), empty)
-    }
-    fn metrics(size_pt: f32, face: u8) -> Option<ui.FontMetrics> {
-        let slots: [f32; 4] = [0.0; 4]
-        let got = ui.WindowHost.font_metrics(handle, size_pt, face.to_u64(), mut slots)
-        if got == ui.FONT_METRICS_LEN {
-            let m = ui.FontMetrics {
-                ascent: slots[0u64],
-                descent: slots[1u64],
-                leading: slots[2u64],
-                cap_height: slots[3u64],
-            }
-            if m.valid() { .Some(m) } else { .None }
-        } else {
-            .None
+priv layer SeTextMetrics.Live(text: ui.engine.HostText): SeTextMetrics needs { ui.WindowHost } {
+    fn measure(font: ui.Font, run: [u8]) -> f32 {
+        provide { ui.engine.HostTextProbe.Live } {
+            ui.engine.HostTextProbe.measure(text.handle, run, font.effective_pt(), font.face)
         }
     }
+    fn metrics(font: ui.Font) -> Option<ui.FontMetrics> {
+        provide { ui.engine.HostTextProbe.Live } {
+            ui.engine.HostTextProbe.metrics(text.handle, font.effective_pt(), font.face)
+        }
+    }
+    fn offsets(font: ui.Font, run: [u8], stops: [u64], mut xs: [f32]) -> bool {
+        provide { ui.engine.LiveHostText(text) } { ui.engine.text_line_stops(font, run, stops, mut xs) }
+    }
+    fn wrap(font: ui.Font, run: Vec<u8>, width: f32, mut lines: Vec<ui.engine.WrappedSpan>) -> f32 {
+        provide { ui.engine.LiveHostText(text) } {
+            ui.engine.text_wrap_lines(font, run, 0u32, run.len().to_u32(), width, 0u64, mut lines) ?? 0.0
+        }
+    }
+}
+
+/// The text node `i` shows: its own, or what an input method is composing in it.
+priv fn se_text_of(d: ui.engine.Decl, s: ui.engine.Shown, i: u64) -> str {
+    if !(d.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Button) { return "" }
+    if s.field_preedit_node.to_u64() == i && s.field_text.len() > 0u64 {
+        return se_slice_bytes(s.field_text.view_of(), 0u32, s.field_text.len().to_u32())
+    }
+    se_slice_bytes(d.bytes.view_of(), d.text_at[i], d.text_len[i])
+}
+
+/// How a node's text is laid out.
+priv struct SeTextLayout {
+    /// From the top of the first line to its baseline.
+    baseline: f32
+    /// Width of the widest line, without the white space around it.
+    advance: f32
+    /// Where each line after the first starts, in bytes of the trimmed text.
+    breaks: Vec<u64>
+}
+
+/// How far text may run past its box, in points, before CoreText wraps it or drops a line: enough
+/// for the rounding of a box that was sized to its text.
+priv const SE_BOX_SLACK: f64 = 0.00015
+
+/// Width of `run` on one line, refusing the zero a host answers when it cannot measure text.
+priv fn se_measure(font: ui.Font, run: str, node: u64) -> Result<f32, str> needs { SeTextMetrics } {
+    if run.is_empty() { return .Ok(0.0) }
+    let bytes = std.bytes.of_str(run)
+    let w = SeTextMetrics.measure(font, bytes.view_of())
+    if !std.f32.is_finite(w) || !(w > 0.0) {
+        return .Err("ERR_MISSING_TEXT_METRICS: no text width for node[${node}]")
+    }
+    .Ok(w)
+}
+
+/// Width of `run` cut to `max_w` as the host draws it: the clusters that leave room for the
+/// ellipsis, less the spaces before it, where they stand in the uncut line.
+priv fn se_cut_width(font: ui.Font, run: str, max_w: f32, node: u64) -> Result<f32, str> needs { SeTextMetrics } {
+    let dots = se_measure(font, "…", node)?
+    let owned = std.bytes.of_str(run)
+    let bytes = owned.view_of()
+    let n = bytes.len
+    let stops: Vec<u64> = [0u64]
+    let at: u64 = 0u64
+    while at < n {
+        at = std.num.max<u64>(ui.next_utf8_cluster(bytes, at, n), at + 1u64)
+        stops.push(at)
+    }
+    let xs: Vec<f32> = Vec.filled(stops.len(), 0.0)
+    if !SeTextMetrics.offsets(font, bytes, stops.view_of(), mut xs.view_of_mut()) {
+        for k in 1u64..stops.len() { xs[k] = SeTextMetrics.measure(font, bytes[0u64..stops[k]]) }
+    }
+    let k: u64 = 0u64
+    while k + 1u64 < stops.len() && (xs[k + 1u64] - xs[0u64]).abs() + dots <= max_w { k += 1u64 }
+    while k > 0u64 && bytes[stops[k] - 1u64] == ' ' { k -= 1u64 }
+    let w = (xs[k] - xs[0u64]).abs() + dots
+    se_check_finite(w, "node[${node}].text.advance")?
+    .Ok(w)
+}
+
+/// Lays out `text`, what node `i` shows in `font`, by the rules it is drawn with. A box taller than
+/// a line wraps it, unless its style keeps it on one line (`text_trim`, `text_cut`). A single line
+/// too long for its box ends in an ellipsis; in a field it scrolls instead.
+priv fn se_lay_out_text<Msg>(w: ui.Scene<Msg>, i: u64, text: str, font: ui.Font) -> Result<SeTextLayout, str> needs { SeTextMetrics } {
+    let d = w.slab.v.decl
+    let s = w.slab.shown
+    let st = s.style[i]
+    let cell = w.slab.laid.is_cell_medium()
+    let editor = ui.engine.is_multiline_field(d, i)
+    let tr = if !(d.kind[i] is ui.engine.Kind.Button) { ui.engine.inset_rect(s.presented[i], st.pad) }
+        else if editor { ui.engine.editor_text_rect_in(s.presented[i], st.pad, cell) }
+        else { ui.engine.button_text_rect_in(s.presented[i], st.pad, cell) }
+    let field = editor
+    let width = tr.w
+    for t in s.field_slides {
+        if t.node.to_u64() == i {
+            field = true
+            width = std.num.max<f32>(width, t.min_w)
+        }
+    }
+    let baseline = match SeTextMetrics.metrics(font) {
+        .Some(m) => m.base()
+        .None => return .Err("ERR_MISSING_TEXT_METRICS: host font_metrics unavailable for node[${i}]")
+    }
+    let breaks: Vec<u64> = []
+    let one_line = !field && (st.text_trim is ui.TextTrim.Cap || st.text_cut != ui.TextCut.None)
+    let drawn_pt = ui.engine.size_pt_to_milli(font.effective_pt()).to_f32() / 16.0
+    if !one_line && ui.engine.text_run_is_wrapped(0u8, drawn_pt, tr.h) {
+        let run: Vec<u8> = []
+        std.buf.push_str(mut run.items, text)
+        let lines: Vec<ui.engine.WrappedSpan> = []
+        let line_h = SeTextMetrics.wrap(font, run, (width.to_f64() + SE_BOX_SLACK).to_f32(), mut lines)
+        let room = if line_h > 0.0 { ((tr.h.to_f64() + SE_BOX_SLACK) / line_h.to_f64()).to_u64() } else { 1u64 }
+        let start = text.len() - text.trim_start().len()
+        let end = text.trim_end().len()
+        let advance: f32 = 0.0
+        let shown = false
+        for k in 0u64..lines.len() {
+            let lo = lines[k].byte_lo.to_u64()
+            // Only the lines that fit the box show, and blank ones around the text are not part of it.
+            if lo >= end || (shown && k >= room) { break }
+            if lines[k].byte_hi.to_u64() <= start { continue }
+            if shown { breaks.push(lo - start) }
+            shown = true
+            let hi = std.num.min<u64>(lines[k].trim_hi.to_u64(), end)
+            if hi > lo { advance = std.num.max<f32>(advance, se_measure(font, text[lo..hi].trim(), i)?) }
+        }
+        return .Ok(SeTextLayout { baseline, advance, breaks })
+    }
+    let line = text
+    if !field {
+        for c in s.text_cuts {
+            let (head_len, tail_len) = (c.span.prefix_len.to_u64(), c.span.suffix_len.to_u64())
+            if c.node.to_u64() != i || head_len + tail_len > text.len() { continue }
+            let head = text[0u64..head_len]
+            let tail = text[text.len() - tail_len..text.len()]
+            line = if c.span.ellipsis { "${head}…${tail}" } else { "${head}${tail}" }
+        }
+    }
+    // The host cuts a line more than a point too long, in any box with room for more than the dots.
+    let advance = if !field && width > 20.0 && se_measure(font, line, i)? > width + 1.0 {
+        se_cut_width(font, line, width, i)?
+    } else {
+        se_measure(font, line.trim(), i)?
+    }
+    .Ok(SeTextLayout { baseline, advance, breaks })
 }
 
 priv fn se_export_impl<Msg>(
     w: ui.Scene<Msg>,
-    live_host: bool,
+    theme: ui.tokens.Theme,
     scale: f32,
     inset: f32,
     fullscreen: bool,
@@ -398,7 +580,15 @@ priv fn se_export_impl<Msg>(
 
     let d = w.slab.v.decl
     let s = w.slab.shown
-    let n = std.num.min<u64>(d.len(), s.presented.len())
+    // Rows from `exiting_from` on are nodes that left and still fade out: they have no declaration.
+    let n = d.len()
+    let rows = s.id.len()
+    if d.kind.len() != n || d.parent.len() != n || d.msg.len() != n || d.font.len() != n
+        || d.text_at.len() != n || d.text_len.len() != n || s.exiting_from.to_u64() != n || rows < n
+        || s.kind.len() != rows || s.presented.len() != rows || s.clip.len() != rows
+        || s.alpha.len() != rows || s.state.len() != rows || s.style.len() != rows {
+        return .Err("ERR_PROVENANCE_OR_SCHEMA: mismatched scene array lengths")
+    }
     let vp = ui.Rect { x: 0.0, y: 0.0, w: w.slab.v.vw, h: w.slab.v.vh }
     se_check_finite_rect(vp, "window")?
     let li_chk: u64 = 0u64
@@ -406,7 +596,6 @@ priv fn se_export_impl<Msg>(
         se_check_finite_rect(lights[li_chk], "chrome.lights")?
         li_chk += 1u64
     }
-    let bytes = d.bytes.view_of()
 
     // Identify single direct icon children owned by an interactive/semantic parent (PARITY_SPEC.md A2.1).
     let icon_child_count: Vec<u32> = Vec.filled(n, 0u32)
@@ -481,6 +670,11 @@ priv fn se_export_impl<Msg>(
         se_check_finite(alpha, "node[${i}].paintedOpacity")?
         se_check_finite(st.radius, "node[${i}].radius")?
         se_check_finite(st.border_w, "node[${i}].border_w")?
+        se_check_finite(st.frost, "node[${i}].frost")?
+        se_check_finite(st.shadow_alpha, "node[${i}].shadow_alpha")?
+        let (fill, border) = se_surface_colors(s, i, theme)
+        se_check_finite_color(fill, i, "fill")?
+        se_check_finite_color(border, i, "border")?
 
         let clip_raw = s.clip[i]
         se_check_finite_rect(clip_raw, "node[${i}].clip")?
@@ -493,30 +687,27 @@ priv fn se_export_impl<Msg>(
         let is_text = d.kind[i] is ui.engine.Kind.Text
         let has_msg = d.msg[i].is_some()
         let interactive = is_btn || has_msg || mi.interactive
-        let text_str = if is_text || is_btn { se_slice_bytes(bytes, d.text_at[i], d.text_len[i]) } else { "" }
+        let text_str = se_text_of(d, s, i)
         let trimmed_text = text_str.trim()
-        let has_text = !trimmed_text.is_empty()
+        let font = ui.Font { face: ui.engine.effective_face(d.font[i], st), ..d.font[i] }
+        // Text of no size draws nothing.
+        let has_text = !trimmed_text.is_empty() && font.effective_pt() > 0.0
         let has_img = se_has_image(d, i.to_u32())
         let has_cv = se_has_canvas(d, i.to_u32())
-        let bg_c = match st.bg {
-            .Some(c) => c
-            .None => ui.Color.clear()
-        }
-        let border_c = match st.border {
-            .Some(c) => c
-            .None => ui.Color.clear()
-        }
-        let has_backdrop_filter = (st.overlay && (st.frost > 0.001 || (st.glass is ui.Glass.LiquidDark) || (st.glass is ui.Glass.LiquidLight)))
-            || st.frost > 0.001
-        let paints_bg = bg_c.a > 0.001
-        let paints_border = st.border_w > 0.0 && border_c.a > 0.001
-        let paints_fx = st.shadow_alpha > 0.001 || has_backdrop_filter || !(st.glass is ui.Glass.Flat) || st.gradient.is_some()
+        let is_native_view = d.kind[i] is ui.engine.Kind.Surface { slot: _ }
+        let has_surface = se_has_surface(d.kind[i])
+        let has_backdrop_filter = has_surface && !st.vibrancy && ui.engine.backdrop_frost(st, 1.0) > 0.001
+        let paints_bg = fill.a > 0.001
+        let paints_border = st.border_w > 0.0 && border.a > 0.001
+        let paints_fx = has_surface && (st.shadow_alpha > 0.001 || has_backdrop_filter || st.vibrancy
+            || !(st.glass is ui.Glass.Flat) || st.gradient.is_some())
         let has_semantic = !mi.label.is_empty() || !mi.id_str.is_empty() || !mi.role.is_empty()
 
         let keep = alpha > 0.001
             && clip_vis.w > 0.0
             && clip_vis.h > 0.0
-            && (interactive || has_semantic || has_text || is_icon_node[i] || has_img || has_cv || paints_bg || paints_border || paints_fx)
+            && (interactive || has_semantic || has_text || is_icon_node[i] || has_img || has_cv || is_native_view
+                || paints_bg || paints_border || paints_fx)
 
         if !keep {
             kept_keys.push(move parent_key)
@@ -544,23 +735,15 @@ priv fn se_export_impl<Msg>(
             se_check_finite_rect(ib, "node[${i}].iconBox")?
         }
 
-        // Harmonized ink: emitted ONLY on text or icon nodes (reads canvas stroke ink for icon_mark leaves).
-        let ink_c = if has_text {
-            match st.color {
-                .Some(c) => c
-                .None => ui.Color.clear()
-            }
+        // Harmonized ink: emitted ONLY on text or icon nodes, a node with both in that of its text.
+        let ink = if has_text {
+            se_style_ink(s, i, theme)
         } else if !own_icon.is_empty() {
-            match st.color {
-                .Some(c) if c.a > 0.001 => c
-                _ => match se_canvas_stroke_ink(d, s, icon_owner_node) {
-                    .Some(sc) => sc
-                    .None => ui.Color.clear()
-                }
-            }
+            se_icon_ink(d, s, icon_owner_node.to_u64(), theme) ?? ui.Color.clear()
         } else {
             ui.Color.clear()
         }
+        se_check_finite_color(ink, i, "ink")?
 
         // Harmonized hit: verified via Scene.pick(.Control, cx, cy) ONLY on interactive nodes.
         let hit_rect = ui.Rect.zero()
@@ -657,18 +840,13 @@ priv fn se_export_impl<Msg>(
         }
         out.push_str("],\"fill\":")
         // Liquid glass nodes have transparent CSS background (their tint lives in the backdrop filter).
-        let emitted_fill = if (st.glass is ui.Glass.LiquidDark) || (st.glass is ui.Glass.LiquidLight) {
-            ui.Color.clear()
-        } else {
-            bg_c
-        }
-        se_push_color_hex(mut out, emitted_fill)
+        se_push_color_hex(mut out, if ui.engine.is_liquid_style(st) { ui.Color.clear() } else { fill })
         out.push_str(",\"ink\":")
-        se_push_color_hex(mut out, ink_c)
+        se_push_color_hex(mut out, ink)
         out.push_str(",\"border\":[")
         se_push_f2(mut out, st.border_w)
         out.push_byte(',')
-        se_push_color_hex(mut out, border_c)
+        se_push_color_hex(mut out, border)
         out.push_str("],\"radius\":")
         se_push_f2(mut out, st.radius)
         out.push_str(",\"hasBackdropFilter\":")
@@ -678,48 +856,24 @@ priv fn se_export_impl<Msg>(
         if has_text {
             se_push_json_str(mut out, trimmed_text)
             out.push_str("],\"font\":")
-            let f = if i < d.font.len() && (d.font[i].size_pt > 0.0 || d.font[i].explicit_face) { d.font[i] } else { st.font }
-            let sz = se_font_size(f)
-            se_check_finite(sz, "node[${i}].text.size")?
-            se_push_json_str(mut out, se_font_family(f.face))
+            let sz = font.effective_pt()
+            se_push_json_str(mut out, se_font_family(font.face))
             out.push_str(",\"size\":")
             se_push_f2(mut out, sz)
             out.push_str(",\"weight\":")
-            out.push_u64(se_font_weight(f.face))
-
-            let lbreaks = se_line_breaks_of(trimmed_text)
-            let nlines = lbreaks.len() + 1u64
-            let baseline = if live_host {
-                match SeTextMetrics.metrics(sz, f.face) {
-                    .Some(fm) => fm.base()
-                    .None => return .Err("ERR_MISSING_TEXT_METRICS: host font_metrics unavailable for ${unique_key}")
-                }
-            } else {
-                ui.FontMetrics.fallback(sz / 13.0).base()
-            }
-            let advance = if live_host {
-                let raw_bytes = std.bytes.of_str(trimmed_text)
-                SeTextMetrics.measure(raw_bytes.view_of(), sz, f.face)
-            } else {
-                rect.w
-            }
-            se_check_finite(baseline, "node[${i}].text.baseline")?
-            se_check_finite(advance, "node[${i}].text.advance")?
-            if baseline <= 0.0 || advance <= 0.0 {
-                return .Err("ERR_MISSING_TEXT_METRICS: zero baseline/advance on ${unique_key}")
-            }
-
+            out.push_u64(se_font_weight(font.face))
+            let laid = se_lay_out_text(w, i, text_str, font)?
             out.push_str(",\"baseline\":")
-            se_push_f2(mut out, baseline)
+            se_push_f2(mut out, laid.baseline)
             out.push_str(",\"advance\":")
-            se_push_f2(mut out, advance)
+            se_push_f2(mut out, laid.advance)
             out.push_str(",\"lines\":")
-            out.push_u64(nlines)
+            out.push_u64(laid.breaks.len() + 1u64)
             out.push_str(",\"lineBreaks\":[")
             let bi: u64 = 0u64
-            while bi < lbreaks.len() {
+            while bi < laid.breaks.len() {
                 if bi > 0u64 { out.push_byte(',') }
-                out.push_u64(lbreaks[bi])
+                out.push_u64(laid.breaks[bi])
                 bi += 1u64
             }
             out.push_str("]}")
@@ -748,22 +902,25 @@ priv fn se_export_impl<Msg>(
     }
 }
 
-/// Exports `tern.scene/1` JSON from `w` without a live host (for headless outline-text tests).
+/// Exports `tern.scene/1` JSON from `w` without a live host, measuring text the way `ui.OutlineText`
+/// lays it out (for headless tests) and painting unset colors from `theme`.
 /// Returns `.Err("ERR_NON_FINITE_GEOMETRY: ...")` on any NaN/Inf field.
 pub fn export_scene_json<Msg>(
     w: ui.Scene<Msg>,
     scale: f32,
     inset: f32,
     fullscreen: bool,
+    theme: ui.tokens.Theme = ui.tokens.Theme.Dark,
 ) -> Result<str, str> {
     let no_lights: [ui.Rect] = []
     provide { SeTextMetrics.Offline } {
-        se_export_impl(w, false, scale, inset, fullscreen, no_lights)
+        se_export_impl(w, theme, scale, inset, fullscreen, no_lights)
     }
 }
 
-/// Exports `tern.scene/1` JSON from `w` backed by real live CoreText host metrics (`Window.font_metrics`,
-/// `WindowHost.measure_text`) and explicit `chrome.lights`. Fails closed on NaN/Inf or unavailable host metrics.
+/// Exports `tern.scene/1` JSON from `w` in the theme of `sh`, backed by its real host text metrics
+/// (`WindowHost.{measure_text, font_metrics, field_offsets}`) and explicit `chrome.lights`. Fails
+/// closed on NaN/Inf or unavailable host metrics.
 pub fn export_scene_json_with_host<Msg>(
     w: ui.Scene<Msg>,
     sh: ui.Window,
@@ -772,11 +929,11 @@ pub fn export_scene_json_with_host<Msg>(
     fullscreen: bool,
     lights: [ui.Rect],
 ) -> Result<str, str> needs { ui.WindowHost } {
-    let handle = sh.core.host_handle()
-    if handle == 0u64 {
+    let text = sh.host_text()
+    if text.handle == 0u64 {
         return .Err("ERR_MISSING_TEXT_METRICS: WindowHost handle is closed")
     }
-    provide { SeTextMetrics.Live(handle) } {
-        se_export_impl(w, true, scale, inset, fullscreen, lights)
+    provide { SeTextMetrics.Live(text) } {
+        se_export_impl(w, sh.core.theme, scale, inset, fullscreen, lights)
     }
 }

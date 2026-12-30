@@ -5012,6 +5012,7 @@ static const char kLiquidGlassMSL[] =
 "struct LGQuadInst { float4 rect; float4 clip; uint kind; uint flags; half4 radii; half4 border; half4 fill; half4 second_ink; half4 shadow; };\n"
 "struct LGVOut { float4 pos [[position]]; float2 pt; };\n"
 "struct LGBlurVOut { float4 pos [[position]]; float2 uv; };\n"
+"struct LGBlurUniforms { float4 step_uv; float4 clamp_uv; };\n"
 "static inline float3 lg_lin_to_srgb(float3 c) {\n"
 "    float3 lo = 12.92f * c;\n"
 "    float3 hi = 1.055f * pow(max(c, float3(0.0f)), float3(1.0f / 2.4f)) - 0.055f;\n"
@@ -5027,7 +5028,7 @@ static const char kLiquidGlassMSL[] =
 "    float2 uv[3]  = { float2(0.0f, 1.0f),   float2(2.0f, 1.0f),  float2(0.0f, -1.0f) };\n"
 "    LGBlurVOut o; o.pos = float4(pos[vid], 0.0f, 1.0f); o.uv = uv[vid]; return o;\n"
 "}\n"
-"static inline float4 lg_srgb_gauss_1d(texture2d<float> tex, float2 uv, float2 step_uv) {\n"
+"static inline float4 lg_srgb_gauss_1d(texture2d<float> tex, float2 uv, float2 step_uv, float4 cl) {\n"
 "    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
 "    const float inv2s2 = 1.0f / (2.0f * 7.75f * 7.75f);\n"
 "    float4 acc = float4(0.0f);\n"
@@ -5035,7 +5036,8 @@ static const char kLiquidGlassMSL[] =
 "    for (int i = -20; i <= 20; i++) {\n"
 "        float fi = float(i);\n"
 "        float w = exp(-fi * fi * inv2s2);\n"
-"        float4 c = tex.sample(s, uv + step_uv * fi);\n"
+"        float2 su = clamp(uv + step_uv * fi, cl.xy, cl.zw);\n"
+"        float4 c = tex.sample(s, su);\n"
 "        float3 sr = (c.a > 1e-5f) ? (lg_lin_to_srgb(c.rgb / c.a) * c.a) : float3(0.0f);\n"
 "        acc += float4(sr, c.a) * w;\n"
 "        wsum += w;\n"
@@ -5044,11 +5046,11 @@ static const char kLiquidGlassMSL[] =
 "    float3 st = (avg.a > 1e-5f) ? (avg.rgb / avg.a) : float3(0.0f);\n"
 "    return float4(lg_srgb_to_lin(clamp(st, 0.0f, 1.0f)) * avg.a, avg.a);\n"
 "}\n"
-"fragment float4 lg_blur_h_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant float2 &step_uv [[buffer(0)]]) {\n"
-"    return lg_srgb_gauss_1d(src, in.uv, float2(step_uv.x, 0.0f));\n"
+"fragment float4 lg_blur_h_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant LGBlurUniforms &bu [[buffer(0)]]) {\n"
+"    return lg_srgb_gauss_1d(src, in.uv, float2(bu.step_uv.x, 0.0f), bu.clamp_uv);\n"
 "}\n"
-"fragment float4 lg_blur_v_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant float2 &step_uv [[buffer(0)]]) {\n"
-"    return lg_srgb_gauss_1d(src, in.uv, float2(0.0f, step_uv.y));\n"
+"fragment float4 lg_blur_v_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant LGBlurUniforms &bu [[buffer(0)]]) {\n"
+"    return lg_srgb_gauss_1d(src, in.uv, float2(0.0f, bu.step_uv.y), bu.clamp_uv);\n"
 "}\n"
 "static inline float lg_corner_r(float2 p, float4 rad) {\n"
 "    return (p.y < 0.0f) ? ((p.x < 0.0f) ? rad.x : rad.y) : ((p.x >= 0.0f) ? rad.z : rad.w);\n"
@@ -5129,10 +5131,16 @@ static const char kLiquidGlassMSL[] =
 "            sample_pt = pt - normal * shift;\n"
 "        }\n"
 "    }\n"
-"    float2 uv = clamp(sample_pt / max(u.viewport_pt, float2(1.0f)), float2(0.001f), float2(0.999f));\n"
+"    float2 r_lo = u.rect.xy + float2(0.5f / max(u.params.x, 1.0f));\n"
+"    float2 r_hi = u.rect.xy + u.rect.zw - float2(0.5f / max(u.params.x, 1.0f));\n"
+"    float2 cl_pt = clamp(sample_pt, r_lo, max(r_lo, r_hi));\n"
+"    float2 uv = clamp(cl_pt / max(u.viewport_pt, float2(1.0f)), float2(0.0005f), float2(0.9995f));\n"
+"    float2 b_lo = (u.rect.xy + float2(1.0f)) / max(u.viewport_pt, float2(1.0f));\n"
+"    float2 b_hi = (u.rect.xy + u.rect.zw - float2(1.0f)) / max(u.viewport_pt, float2(1.0f));\n"
+"    float2 buv = clamp(uv, b_lo, max(b_lo, b_hi));\n"
 "    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
 "    float4 sh_lin = sharp_tex.sample(s, uv);\n"
-"    float4 wd_lin = blur_tex.sample(s, uv);\n"
+"    float4 wd_lin = blur_tex.sample(s, buv);\n"
 "    float3 sh_srgb = lg_lin_to_srgb(sh_lin.a > 1e-5f ? (sh_lin.rgb / sh_lin.a) : float3(0.0f));\n"
 "    float3 wd_srgb = lg_lin_to_srgb(wd_lin.a > 1e-5f ? (wd_lin.rgb / wd_lin.a) : float3(0.0f));\n"
 "    float k = u.tone.x;\n"
@@ -5359,7 +5367,7 @@ static bool ensure_srgb_stroke_pipeline(UiMetal *m) {
 
 static bool ensure_blur_textures(UiMetal *m);
 
-static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> target_tex) {
+static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> target_tex, const float *clamp_rect_pt) {
     if (!ensure_blur_textures(m) || !ensure_liquid_glass_pipeline(m, target_tex)) return false;
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     if (!blit) return false;
@@ -5369,7 +5377,34 @@ static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTe
         toTexture:m->sharp_copy_tex destinationSlice:0 destinationLevel:0
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
-    float step_uv[2] = { 1.0f / (float)m->blur_w, 1.0f / (float)m->blur_h };
+    float vw = m->width_pt > 0u ? (float)m->width_pt : 1.0f;
+    float vh = m->height_pt > 0u ? (float)m->height_pt : 1.0f;
+    float sx = 1.0f / (float)m->blur_w;
+    float sy = 1.0f / (float)m->blur_h;
+    float h_lo_x = 0.5f / (float)target_tex.width;
+    float h_lo_y = 0.5f / (float)target_tex.height;
+    float h_hi_x = 1.0f - h_lo_x;
+    float h_hi_y = 1.0f - h_lo_y;
+    float v_lo_x = 0.5f * sx;
+    float v_lo_y = 0.5f * sy;
+    float v_hi_x = 1.0f - v_lo_x;
+    float v_hi_y = 1.0f - v_lo_y;
+    if (clamp_rect_pt) {
+        float rx0 = clamp_rect_pt[0] / vw;
+        float ry0 = clamp_rect_pt[1] / vh;
+        float rx1 = (clamp_rect_pt[0] + clamp_rect_pt[2]) / vw;
+        float ry1 = (clamp_rect_pt[1] + clamp_rect_pt[3]) / vh;
+        h_lo_x = fminf(fmaxf(rx0 + h_lo_x, h_lo_x), h_hi_x);
+        h_lo_y = fminf(fmaxf(ry0 + h_lo_y, h_lo_y), h_hi_y);
+        h_hi_x = fmaxf(h_lo_x, fminf(rx1 - 0.5f / (float)target_tex.width, h_hi_x));
+        h_hi_y = fmaxf(h_lo_y, fminf(ry1 - 0.5f / (float)target_tex.height, h_hi_y));
+        v_lo_x = fminf(fmaxf(rx0 + v_lo_x, v_lo_x), v_hi_x);
+        v_lo_y = fminf(fmaxf(ry0 + v_lo_y, v_lo_y), v_hi_y);
+        v_hi_x = fmaxf(v_lo_x, fminf(rx1 - 0.5f * sx, v_hi_x));
+        v_hi_y = fmaxf(v_lo_y, fminf(ry1 - 0.5f * sy, v_hi_y));
+    }
+    float bu_h[8] = { sx, sy, 0.0f, 0.0f, h_lo_x, h_lo_y, h_hi_x, h_hi_y };
+    float bu_v[8] = { sx, sy, 0.0f, 0.0f, v_lo_x, v_lo_y, v_hi_x, v_hi_y };
     MTLRenderPassDescriptor *hp = [MTLRenderPassDescriptor renderPassDescriptor];
     hp.colorAttachments[0].texture = m->blur_tex_a;
     hp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -5378,7 +5413,7 @@ static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTe
     if (!he) return false;
     [he setRenderPipelineState:m->lg_blur_h_pso];
     [he setFragmentTexture:m->sharp_copy_tex atIndex:0];
-    [he setFragmentBytes:step_uv length:sizeof(step_uv) atIndex:0];
+    [he setFragmentBytes:bu_h length:sizeof(bu_h) atIndex:0];
     [he drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [he endEncoding];
 
@@ -5390,7 +5425,7 @@ static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTe
     if (!ve) return false;
     [ve setRenderPipelineState:m->lg_blur_v_pso];
     [ve setFragmentTexture:m->blur_tex_a atIndex:0];
-    [ve setFragmentBytes:step_uv length:sizeof(step_uv) atIndex:0];
+    [ve setFragmentBytes:bu_v length:sizeof(bu_v) atIndex:0];
     [ve drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [ve endEncoding];
     return true;
@@ -6392,7 +6427,7 @@ static bool encode_frame_passes(
             }
             [enc endEncoding];
             enc = nil;
-            bool ok_blur = encode_srgb_gauss_blur(m, cb, target_tex);
+            bool ok_blur = encode_srgb_gauss_blur(m, cb, target_tex, f->base_liq_u[li].rect);
             MTLRenderPassDescriptor *lp = [MTLRenderPassDescriptor renderPassDescriptor];
             lp.colorAttachments[0].texture = target_tex;
             lp.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -6473,7 +6508,12 @@ static bool encode_frame_passes(
             if (f->frost_liquid[i]) has_liquid = true;
             else has_non_liquid = true;
         }
-        bool liquid_ready = has_liquid && encode_srgb_gauss_blur(m, cb, target_tex);
+        const float *ov_clamp = NULL;
+        uint32_t liq_cnt = 0u;
+        for (uint32_t i = 0; i < f->frost_n; i++) {
+            if (f->frost_liquid[i]) { ov_clamp = f->liquid_u[i].rect; liq_cnt++; }
+        }
+        bool liquid_ready = has_liquid && encode_srgb_gauss_blur(m, cb, target_tex, liq_cnt == 1u ? ov_clamp : NULL);
         bool blurred = liquid_ready;
         if (has_non_liquid) {
             float sx = 1.0f / (float)m->blur_w;

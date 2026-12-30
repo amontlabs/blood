@@ -3778,7 +3778,8 @@ static bool shape_runs_to_glyphs(
     bool cur_has_features = false;
     bool cur_is_mono = false;
     bool cur_has_color = false;
-    float cur_asc = 0.0f, cur_desc = 0.0f, cur_cap = 0.0f;
+    float cur_asc = 0.0f, cur_desc = 0.0f, cur_lead = 0.0f, cur_cap = 0.0f;
+    bool cur_snap = false;
     for (uint32_t i = 0; i < run_count; i++) {
         const TextRun *tr = &runs[i];
         bool is_ov = (tr->align & 0x80u) != 0;
@@ -3884,11 +3885,14 @@ static bool shape_runs_to_glyphs(
             cur_has_color = (traits & kCTFontColorGlyphsTrait) != 0u;
             cur_asc = (float)CTFontGetAscent(cur_font);
             cur_desc = (float)CTFontGetDescent(cur_font);
+            cur_lead = (float)CTFontGetLeading(cur_font);
             cur_cap = (float)CTFontGetCapHeight(cur_font);
-            if (face_snap_metrics(m, cur_face)) {
+            cur_snap = face_snap_metrics(m, cur_face);
+            if (cur_snap) {
                 float msc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
                 cur_asc = roundf(cur_asc * msc) / msc;
                 cur_desc = roundf(cur_desc * msc) / msc;
+                cur_lead = roundf(cur_lead * msc) / msc;
             }
         } else if (m->font_id_count == FONT_ID_CAP && m->last_font_id != cur_font_id) {
             cur_font_id = font_id_for_ctfont(m, cur_font);
@@ -3908,6 +3912,14 @@ static bool shape_runs_to_glyphs(
             double h_milli_d = round((double)tr->rect[3] * 1000.0);
             uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
             uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
+            // Blood layout's line box: ascent, descent and leading, with nothing between two lines.
+            CGFloat line_h = (CGFloat)(cur_asc + cur_desc + cur_lead);
+            if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)size_pt;
+            // CoreText drops a line without room for the whole of the font's own descent under its
+            // baseline. Snapped line boxes can round up to half a point of that away, and a line may
+            // stick out of the box by another half. So the frame is a point taller than the box. Its
+            // lines go down from its top, so they stay put.
+            const double frame_extra = 1.0;
             CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
             if (!frame) {
                 // The caller lends its text only until present returns. A cached CTFrame
@@ -3915,29 +3927,20 @@ static bool shape_runs_to_glyphs(
                 CFStringRef str = CFStringCreateWithBytes(NULL, run_text, run_len,
                                                           kCFStringEncodingUTF8, false);
                 if (!str) continue;
-                // Match Blood layout's line box: ascent + descent + leading (1.0x metric
-                // height) with no paragraph spacing. CoreText's natural line height rounds up,
-                // which would drop trailing lines from an N-line box.
-                float f_asc = (float)CTFontGetAscent(font);
-                float f_desc = (float)CTFontGetDescent(font);
-                float f_lead = (float)CTFontGetLeading(font);
-                if (face_snap_metrics(m, tr->face)) {
-                    float msc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
-                    f_asc = roundf(f_asc * msc) / msc;
-                    f_desc = roundf(f_desc * msc) / msc;
-                    f_lead = roundf(f_lead * msc) / msc;
-                }
-                CGFloat line_h = (CGFloat)f_asc + (CGFloat)f_desc + (CGFloat)f_lead;
-                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
+                // Pin every line to the line box. CoreText's natural line height rounds up, and
+                // its line spacing adds the leading of the font, or of the one a line falls back
+                // to for a script or an emoji: either would push trailing lines out of the box.
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
-                CTParagraphStyleSetting psettings[4] = {
+                CGFloat line_space = 0.0;
+                CTParagraphStyleSetting psettings[5] = {
                     { kCTParagraphStyleSpecifierLineHeightMultiple, sizeof(CGFloat), &line_mult },
                     { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(CGFloat), &para_space },
                     { kCTParagraphStyleSpecifierMinimumLineHeight, sizeof(CGFloat), &line_h },
                     { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(CGFloat), &line_h },
+                    { kCTParagraphStyleSpecifierMaximumLineSpacing, sizeof(CGFloat), &line_space },
                 };
-                CTParagraphStyleRef pstyle = CTParagraphStyleCreate(psettings, 4);
+                CTParagraphStyleRef pstyle = CTParagraphStyleCreate(psettings, 5);
                 // The same font and tracking as the measured lines: layout sized this box for
                 // them, so any wider text would wrap into a line the box has no room for.
                 CFDictionaryRef fattrs = font_attrs_for_ctfont_mode(m, font, face_optical_tracking(m, tr->face));
@@ -3953,7 +3956,7 @@ static bool shape_runs_to_glyphs(
                 if (fs) m->txb_frame_builds++;
 #endif
                 CGMutablePathRef path = fs ? CGPathCreateMutable() : NULL;
-                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], tr->rect[3]));
+                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], (CGFloat)tr->rect[3] + frame_extra));
                 frame = (fs && path) ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL) : NULL;
                 if (frame && __builtin_expect(m->trace.enabled, 0)) {
                     m->trace.cur.line_builds++;
@@ -3967,8 +3970,12 @@ static bool shape_runs_to_glyphs(
             if (frame) {
                 CFArrayRef lines = CTFrameGetLines(frame);
                 CFIndex nlines = lines ? CFArrayGetCount(lines) : 0;
-                // Every line the frame holds draws: origins come in 64-line chunks of stack
-                // scratch, so a long paragraph is never cut at an arbitrary line count.
+                // As in selection and the scene exporter, a line shows unless it sticks out of the
+                // box by more than half a point. The taller frame can hold one that does.
+                double room = fmax(floor(((double)tr->rect[3] + 0.5) / line_h), 1.0);
+                if ((double)nlines > room) nlines = (CFIndex)room;
+                // Origins come in 64-line chunks of stack scratch, so a long paragraph is never
+                // cut at an arbitrary line count.
                 CGPoint origins[64];
                 uint8_t al = tr->align & 0x03u;
                 for (CFIndex first = 0; ok && first < nlines; first += 64) {
@@ -3980,7 +3987,11 @@ static bool shape_runs_to_glyphs(
                         if (al == 1u || al == 2u) {
                             bx += (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
                         }
-                        float by = tr->rect[1] + tr->rect[3] - (float)origins[li].y;
+                        // Snapped baselines are where a single line has its own, on a device pixel
+                        // that is not always one of CoreText's whole points.
+                        float by = cur_snap
+                            ? tr->rect[1] + (float)((double)(first + li) * line_h) + cur_lead * 0.5f + cur_asc
+                            : tr->rect[1] + tr->rect[3] - (float)(origins[li].y - frame_extra);
                         ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
                         if (!ok) break;
                     }

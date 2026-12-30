@@ -1,23 +1,33 @@
 /// Read-only full-tree `tern.scene/1` JSON exporter over committed `ui.Scene` slabs.
 ///
 /// Every node reports what the encoder paints for it on that frame: the fill, border and ink of its
-/// hover, press and visible focus, the theme's colors where its style names none, and
-/// `hasBackdropFilter` only where something under it is blurred. A declared fill that never shows
-/// (on a text, canvas or native view leaf, or under a gradient) is not reported. Text reports the
-/// lines the layout wraps it to, or the width it is cut to; those lines break at spaces, while
-/// CoreText may also break a drawn one after a hyphen or a slash. Nodes that left the tree and
-/// still fade out are not part of the scene.
+/// hover, press and visible focus, the theme's colors where its style names none, the largest of its
+/// corner radii as the shaders cut them to its box, and `hasBackdropFilter` only where something
+/// under it is blurred. What a style declares but never shows is not reported: the fill, border and
+/// corners of a text, canvas, icon or native view leaf, and the fill under a gradient. Text reports
+/// the lines the layout wraps it to, or the width it is cut to; those lines break at spaces, while
+/// CoreText may also break a drawn one after a hyphen or a slash, and so need fewer. Nodes that left
+/// the tree and still fade out are not part of the scene.
 ///
 /// Mirrors the kept-node normalization rule, single-icon ownership, multiplicative paintedOpacity,
 /// ancestor clip intersection (`ui.engine.clip_to`), real hit-testing (`Scene.pick`), real host
-/// text metrics, `chrome.lights`, and strict fail-closed refusal of `NaN`/`Inf`
-/// (`ERR_NON_FINITE_GEOMETRY`), of missing host metrics (`ERR_MISSING_TEXT_METRICS`), and of frame
-/// arrays that disagree in length (`ERR_PROVENANCE_OR_SCHEMA`).
+/// text metrics, `chrome.lights`, and strict fail-closed refusal of `NaN`, `Inf` and numbers past
+/// `SE_MAX_MAGNITUDE` (`ERR_NON_FINITE_GEOMETRY`), of missing host metrics
+/// (`ERR_MISSING_TEXT_METRICS`), and of frame arrays that disagree in length
+/// (`ERR_PROVENANCE_OR_SCHEMA`).
 namespace ui
 
+/// Largest magnitude of a number in an exported scene. An `f32` past it has no fraction left to
+/// write out, and one far past it does not fit the integer that `se_push_f2` formats.
+priv const SE_MAX_MAGNITUDE: f32 = 1.0e7
+
+/// Refuses a `v` that `se_push_f2` cannot write out.
 priv fn se_check_finite(v: f32, field: str) -> Result<(), str> {
     if !std.f32.is_finite(v) {
         return .Err("ERR_NON_FINITE_GEOMETRY: non-finite float in ${field}")
+    }
+    if v.abs() > SE_MAX_MAGNITUDE {
+        return .Err("ERR_NON_FINITE_GEOMETRY: out-of-range float in ${field}")
     }
     .Ok(())
 }
@@ -330,12 +340,26 @@ priv fn se_has_surface(k: ui.engine.Kind) -> bool {
     !(k is ui.engine.Kind.Text | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ })
 }
 
-/// The fill and border color node `i` paints, in the state it shows. A vibrancy hole has neither,
-/// and a gradient takes the place of the fill.
-priv fn se_surface_colors(s: ui.engine.Shown, i: u64, theme: ui.tokens.Theme) -> (ui.Color, ui.Color) {
+/// What the surface of a node is painted with.
+@derive(Copy)
+priv struct SeSurface {
+    fill: ui.Color = ui.Color.clear()
+    border_w: f32 = 0.0
+    border: ui.Color = ui.Color.clear()
+    /// The largest of its corner radii.
+    radius: f32 = 0.0
+}
+
+/// The surface node `i` paints, in the state it shows. A vibrancy hole has only corners, and a
+/// gradient takes the place of the fill.
+priv fn se_surface(s: ui.engine.Shown, i: u64, theme: ui.tokens.Theme) -> SeSurface {
+    if !se_has_surface(s.kind[i]) { return SeSurface {} }
     let clear = ui.Color.clear()
     let st = s.style[i]
-    if st.vibrancy || !se_has_surface(s.kind[i]) { return (clear, clear) }
+    let at = s.presented[i]
+    let r = ll_clamp_radii(ui.engine.resolve_corner_radii(st, at), at)
+    let radius = std.num.max<f32>(std.num.max<f32>(r[0u64], r[1u64]), std.num.max<f32>(r[2u64], r[3u64]))
+    if st.vibrancy { return SeSurface { radius } }
     let state = ui.engine.paint_state(s.state[i], s.focus_visible)
     let flat = st.gradient is .None
     let is_btn = s.kind[i] is ui.engine.Kind.Button
@@ -344,7 +368,7 @@ priv fn se_surface_colors(s: ui.engine.Shown, i: u64, theme: ui.tokens.Theme) ->
         .Some(c) => c
         .None => if flat && st.border_w > 0.0 { ui.engine.theme_palette(theme).border } else { clear }
     }
-    (fill, border)
+    SeSurface { fill, border_w: ui.nonneg_f32(st.border_w), border, radius }
 }
 
 priv fn se_has_canvas(d: ui.engine.Decl, ix: u32) -> bool {
@@ -456,9 +480,12 @@ priv struct SeTextLayout {
     breaks: Vec<u64>
 }
 
-/// How far text may run past its box, in points, before CoreText wraps it or drops a line: enough
-/// for the rounding of a box that was sized to its text.
+/// How far a line may run past its box, in points, before CoreText wraps it: enough for the
+/// rounding of a box that was sized to its text.
 priv const SE_BOX_SLACK: f64 = 0.00015
+
+/// How far a line may stick out of the bottom of its box, in points, and still show.
+priv const SE_LINE_OVERHANG: f64 = 0.5
 
 /// Width of `run` on one line, refusing the zero a host answers when it cannot measure text.
 priv fn se_measure(font: ui.Font, run: str, node: u64) -> Result<f32, str> needs { SeTextMetrics } {
@@ -491,9 +518,7 @@ priv fn se_cut_width(font: ui.Font, run: str, max_w: f32, node: u64) -> Result<f
     let k: u64 = 0u64
     while k + 1u64 < stops.len() && (xs[k + 1u64] - xs[0u64]).abs() + dots <= max_w { k += 1u64 }
     while k > 0u64 && bytes[stops[k] - 1u64] == ' ' { k -= 1u64 }
-    let w = (xs[k] - xs[0u64]).abs() + dots
-    se_check_finite(w, "node[${node}].text.advance")?
-    .Ok(w)
+    .Ok((xs[k] - xs[0u64]).abs() + dots)
 }
 
 /// Lays out `text`, what node `i` shows in `font`, by the rules it is drawn with. A box taller than
@@ -528,7 +553,7 @@ priv fn se_lay_out_text<Msg>(w: ui.Scene<Msg>, i: u64, text: str, font: ui.Font)
         std.buf.push_str(mut run.items, text)
         let lines: Vec<ui.engine.WrappedSpan> = []
         let line_h = SeTextMetrics.wrap(font, run, (width.to_f64() + SE_BOX_SLACK).to_f32(), mut lines)
-        let room = if line_h > 0.0 { ((tr.h.to_f64() + SE_BOX_SLACK) / line_h.to_f64()).to_u64() } else { 1u64 }
+        let room = if line_h > 0.0 { ((tr.h.to_f64() + SE_LINE_OVERHANG) / line_h.to_f64()).to_u64() } else { 1u64 }
         let start = text.len() - text.trim_start().len()
         let end = text.trim_end().len()
         let advance: f32 = 0.0
@@ -669,12 +694,18 @@ priv fn se_export_impl<Msg>(
         se_check_finite_rect(rect, "node[${i}].box")?
         se_check_finite(alpha, "node[${i}].paintedOpacity")?
         se_check_finite(st.radius, "node[${i}].radius")?
+        if st.radii is .Some(rs) {
+            se_check_finite(rs.tl, "node[${i}].radii.tl")?
+            se_check_finite(rs.tr, "node[${i}].radii.tr")?
+            se_check_finite(rs.br, "node[${i}].radii.br")?
+            se_check_finite(rs.bl, "node[${i}].radii.bl")?
+        }
         se_check_finite(st.border_w, "node[${i}].border_w")?
         se_check_finite(st.frost, "node[${i}].frost")?
         se_check_finite(st.shadow_alpha, "node[${i}].shadow_alpha")?
-        let (fill, border) = se_surface_colors(s, i, theme)
-        se_check_finite_color(fill, i, "fill")?
-        se_check_finite_color(border, i, "border")?
+        let surface = se_surface(s, i, theme)
+        se_check_finite_color(surface.fill, i, "fill")?
+        se_check_finite_color(surface.border, i, "border")?
 
         let clip_raw = s.clip[i]
         se_check_finite_rect(clip_raw, "node[${i}].clip")?
@@ -697,8 +728,8 @@ priv fn se_export_impl<Msg>(
         let is_native_view = d.kind[i] is ui.engine.Kind.Surface { slot: _ }
         let has_surface = se_has_surface(d.kind[i])
         let has_backdrop_filter = has_surface && !st.vibrancy && ui.engine.backdrop_frost(st, 1.0) > 0.001
-        let paints_bg = fill.a > 0.001
-        let paints_border = st.border_w > 0.0 && border.a > 0.001
+        let paints_bg = surface.fill.a > 0.001
+        let paints_border = surface.border_w > 0.0 && surface.border.a > 0.001
         let paints_fx = has_surface && (st.shadow_alpha > 0.001 || has_backdrop_filter || st.vibrancy
             || !(st.glass is ui.Glass.Flat) || st.gradient.is_some())
         let has_semantic = !mi.label.is_empty() || !mi.id_str.is_empty() || !mi.role.is_empty()
@@ -840,15 +871,15 @@ priv fn se_export_impl<Msg>(
         }
         out.push_str("],\"fill\":")
         // Liquid glass nodes have transparent CSS background (their tint lives in the backdrop filter).
-        se_push_color_hex(mut out, if ui.engine.is_liquid_style(st) { ui.Color.clear() } else { fill })
+        se_push_color_hex(mut out, if ui.engine.is_liquid_style(st) { ui.Color.clear() } else { surface.fill })
         out.push_str(",\"ink\":")
         se_push_color_hex(mut out, ink)
         out.push_str(",\"border\":[")
-        se_push_f2(mut out, st.border_w)
+        se_push_f2(mut out, surface.border_w)
         out.push_byte(',')
-        se_push_color_hex(mut out, border)
+        se_push_color_hex(mut out, surface.border)
         out.push_str("],\"radius\":")
-        se_push_f2(mut out, st.radius)
+        se_push_f2(mut out, surface.radius)
         out.push_str(",\"hasBackdropFilter\":")
         out.push_str(if has_backdrop_filter { "true" } else { "false" })
 
@@ -857,12 +888,15 @@ priv fn se_export_impl<Msg>(
             se_push_json_str(mut out, trimmed_text)
             out.push_str("],\"font\":")
             let sz = font.effective_pt()
+            se_check_finite(sz, "node[${i}].text.size")?
             se_push_json_str(mut out, se_font_family(font.face))
             out.push_str(",\"size\":")
             se_push_f2(mut out, sz)
             out.push_str(",\"weight\":")
             out.push_u64(se_font_weight(font.face))
             let laid = se_lay_out_text(w, i, text_str, font)?
+            se_check_finite(laid.baseline, "node[${i}].text.baseline")?
+            se_check_finite(laid.advance, "node[${i}].text.advance")?
             out.push_str(",\"baseline\":")
             se_push_f2(mut out, laid.baseline)
             out.push_str(",\"advance\":")
@@ -904,7 +938,7 @@ priv fn se_export_impl<Msg>(
 
 /// Exports `tern.scene/1` JSON from `w` without a live host, measuring text the way `ui.OutlineText`
 /// lays it out (for headless tests) and painting unset colors from `theme`.
-/// Returns `.Err("ERR_NON_FINITE_GEOMETRY: ...")` on any NaN/Inf field.
+/// Returns `.Err("ERR_NON_FINITE_GEOMETRY: ...")` on any NaN, Inf or out-of-range field.
 pub fn export_scene_json<Msg>(
     w: ui.Scene<Msg>,
     scale: f32,
@@ -920,7 +954,7 @@ pub fn export_scene_json<Msg>(
 
 /// Exports `tern.scene/1` JSON from `w` in the theme of `sh`, backed by its real host text metrics
 /// (`WindowHost.{measure_text, font_metrics, field_offsets}`) and explicit `chrome.lights`. Fails
-/// closed on NaN/Inf or unavailable host metrics.
+/// closed on NaN, Inf, out-of-range numbers or unavailable host metrics.
 pub fn export_scene_json_with_host<Msg>(
     w: ui.Scene<Msg>,
     sh: ui.Window,

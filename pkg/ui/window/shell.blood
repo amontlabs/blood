@@ -1040,8 +1040,8 @@ pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool n
 /// host, rejected slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
 ///
 /// Two entries are no OpenType features, and off by default: `trak` spaces the system UI face by
-/// its optical tracking table, on wrapped lines as on single ones, and `snap` rounds the slot's
-/// line metrics to whole device pixels.
+/// its optical tracking table, and `snap` rounds the slot's line metrics to whole device pixels,
+/// both on wrapped lines as on single ones.
 pub fn Window.font_features(mut sh: ui.Window, face: u8, features: str) -> bool needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return false }
     let bytes = ui.engine.shell_bytes(features)

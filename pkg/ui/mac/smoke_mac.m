@@ -4914,6 +4914,8 @@ static bool fx_shot(const QuadInst *q, uint32_t qn, const StrokeInst *s, uint32_
 
 // Liquid glass and sRGB strokes, on either layer, reach a window's drawables exactly as they reach an
 // offscreen frame. Where they cannot be drawn, the same quads and strokes show as plain ones.
+// `out_live` counts the layers read back: four windows' own and one overlay, less any that had no
+// drawable to show for the frame.
 static bool verify_effect_layers(int *out_live) {
     static uint8_t got[FX_BYTES], want[FX_BYTES], bare[FX_BYTES];
     QuadInst q[3] = { quad(0, 0, 96, 64, 0.1f, 0.2f, 0.4f), quad(20, 28, 60, 8, 0.9f, 0.1f, 0.1f), quad(24, 14, 48, 36, 0, 0, 0) };
@@ -4969,6 +4971,7 @@ static bool verify_effect_layers(int *out_live) {
     (void)fx_draw(m, q, 3, s, 2);
     ui_metal_destroy(m);
     if (over.last) {
+        *out_live += 1;
         q[2].flags = overlay;
         bool split = fx_shot(q + 2, 1, s, 2, false, want) && fx_read(over.last, got) && memcmp(got, want, FX_BYTES) == 0;
         if (!split) fprintf(stderr, "effect_layers failed: overlay layer display-only=%d\n", over.last.framebufferOnly);

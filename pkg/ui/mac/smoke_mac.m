@@ -351,6 +351,7 @@ extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
 extern uint32_t ui_metal_test_overlay_state(UiMetal *m);
+extern void ui_metal_test_reject_effects(UiMetal *m, bool reject);
 
 static void signal_reload(void *ctx) {
     dispatch_semaphore_signal((__bridge dispatch_semaphore_t)ctx);
@@ -4861,6 +4862,121 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     return ok;
 }
 
+// A layer that keeps the last texture it handed out, to read back what a frame put on screen.
+@interface SmokeCaptureMetalLayer : CAMetalLayer
+@property (nonatomic, strong) id<MTLTexture> last;
+@end
+
+@implementation SmokeCaptureMetalLayer
+- (id<CAMetalDrawable>)nextDrawable {
+    id<CAMetalDrawable> drawable = [super nextDrawable];
+    self.last = drawable.texture;
+    return drawable;
+}
+@end
+
+enum { FX_W = 192, FX_H = 128, FX_BYTES = FX_W * FX_H * 4 };
+
+// The texels of a layer's texture that nothing draws to any more.
+static bool fx_read(id<MTLTexture> t, uint8_t *out) {
+    if (!t || t.framebufferOnly || t.width != FX_W || t.height != FX_H) return false;
+    id<MTLBuffer> buf = [t.device newBufferWithLength:FX_BYTES options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[t.device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(FX_W, FX_H, 1) toBuffer:buf destinationOffset:0
+        destinationBytesPerRow:FX_W * 4 destinationBytesPerImage:FX_BYTES];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    memcpy(out, buf.contents, FX_BYTES);
+    return true;
+}
+
+static UiMetal *fx_open(CAMetalLayer *layer) {
+    return ui_metal_create((__bridge void *)layer, FX_W / 2, FX_H / 2, 2.0f, layer == nil);
+}
+
+static bool fx_draw(UiMetal *m, const QuadInst *q, uint32_t qn, const StrokeInst *s, uint32_t sn) {
+    return ui_metal_render_frame(m, q, qn, NULL, 0, NULL, 0, NULL, 0, NULL, 0, s, sn, NULL, 0, NULL, 0, 0, 0) != 0u;
+}
+
+// What an offscreen frame holds, through the effect shaders or, with reject, as if they did not build.
+static bool fx_shot(const QuadInst *q, uint32_t qn, const StrokeInst *s, uint32_t sn, bool reject, uint8_t *out) {
+    UiMetal *m = fx_open(nil);
+    if (!m) return false;
+    ui_metal_test_reject_effects(m, reject);
+    bool ok = fx_draw(m, q, qn, s, sn) && ui_metal_read_pixels(m, out, FX_BYTES) == FX_BYTES;
+    ui_metal_destroy(m);
+    return ok;
+}
+
+// Liquid glass and sRGB strokes, on either layer, reach a window's drawables exactly as they reach an
+// offscreen frame. Where they cannot be drawn, the same quads and strokes show as plain ones.
+static bool verify_effect_layers(int *out_live) {
+    static uint8_t got[FX_BYTES], want[FX_BYTES], bare[FX_BYTES];
+    QuadInst q[3] = { quad(0, 0, 96, 64, 0.1f, 0.2f, 0.4f), quad(20, 28, 60, 8, 0.9f, 0.1f, 0.1f), quad(24, 14, 48, 36, 0, 0, 0) };
+    q[2].fill = (blood_f16x4){ 0.02f, 0.06f, 0.02f, 0.3f };
+    q[2].border = (blood_f16x4){ 1, 1, 0, 0.5f };
+    q[2].second_ink = (blood_f16x4){ 0.2f, 0.2f, 0.2f, 0.2f };
+    StrokeInst s[2] = { wire(0, 1), wire(0, 1) };
+    for (int i = 0; i < 2; i++) {
+        s[i].ctrl = (blood_f32x4){ 10, i ? 54 : 10, 48, 32 };
+        s[i].end_w = (blood_f32x4){ 86, i ? 10 : 54, 1.5f, 88 };
+        s[i].arc = (blood_f16x4){ 0, 1, 0, 0 };
+        s[i].meta[3] = 0u;
+    }
+    const uint32_t liquid = 2u | 8u | 16u, srgb = 32u, overlay = 4u;
+    bool ok = fx_shot(q, 2, NULL, 0, false, bare);
+    *out_live = 0;
+    for (uint32_t i = 0; i < 4 && ok; i++) {
+        uint32_t layer_flag = i >= 2 ? overlay : 0u, qn = (i & 1u) ? 3u : 2u, sn = (i & 1u) ? 0u : 2u;
+        q[2].flags = liquid | layer_flag;
+        s[0].meta[2] = s[1].meta[2] = 1u | srgb | layer_flag;
+        ok = fx_shot(q, qn, s, sn, false, want) && memcmp(want, bare, FX_BYTES) != 0;
+        SmokeCaptureMetalLayer *layer = [SmokeCaptureMetalLayer layer];
+        UiMetal *m = fx_open(layer);
+        if (!m) return false;
+        // Until a frame has an effect, drawables stay display-only, which is cheaper.
+        (void)fx_draw(m, q, 2, NULL, 0);
+        bool cheap = layer.last.framebufferOnly;
+        (void)fx_draw(m, q, qn, s, sn);
+        ui_metal_destroy(m); // Waits for the frame.
+        // A machine without a display hands out no drawables.
+        if (!layer.last) continue;
+        *out_live += 1;
+        ok = ok && cheap && fx_read(layer.last, got) && memcmp(got, want, FX_BYTES) == 0;
+        if (!ok) fprintf(stderr, "effect_layers failed: scene %u display-only first=%d then=%d\n", i, cheap, layer.last.framebufferOnly);
+    }
+
+    // Without the shaders: the glass in its own fill and border, the strokes blended as plain ones.
+    q[2].flags = liquid;
+    s[0].meta[2] = s[1].meta[2] = 1u | srgb;
+    bool plain = fx_shot(q, 3, s, 2, true, got);
+    q[2].flags = 0u;
+    s[0].meta[2] = s[1].meta[2] = 1u;
+    plain = plain && fx_shot(q, 3, s, 2, false, want) && memcmp(got, want, FX_BYTES) == 0;
+    if (!plain) fprintf(stderr, "effect_layers failed: fallback\n");
+
+    // A second layer for the overlay has no pixels under it to blur: glass shows its own paint there.
+    SmokeCaptureMetalLayer *base = [SmokeCaptureMetalLayer layer], *over = [SmokeCaptureMetalLayer layer];
+    UiMetal *m = fx_open(base);
+    if (!m) return false;
+    ui_metal_set_overlay_layer(m, (__bridge void *)over);
+    q[2].flags = liquid | overlay;
+    s[0].meta[2] = s[1].meta[2] = 1u | srgb | overlay;
+    (void)fx_draw(m, q, 3, s, 2);
+    ui_metal_destroy(m);
+    if (over.last) {
+        q[2].flags = overlay;
+        bool split = fx_shot(q + 2, 1, s, 2, false, want) && fx_read(over.last, got) && memcmp(got, want, FX_BYTES) == 0;
+        if (!split) fprintf(stderr, "effect_layers failed: overlay layer display-only=%d\n", over.last.framebufferOnly);
+        ok = ok && split;
+    }
+    return ok && plain;
+}
+
 static uint32_t smoke_drain_ev_keys(uint64_t h, HostEvent *first_out) {
     uint32_t count = 0u;
     HostEvent evs[16];
@@ -7332,6 +7448,8 @@ int main(int argc, char **argv) {
             bool glyph_budget = verify_glyph_budget_and_atlas_wake();
             int ov_alloc = 0;
             bool overlay = verify_overlay_layer_lifecycle(&ov_alloc);
+            int fx_live = 0;
+            bool effects = verify_effect_layers(&fx_live);
             bool frac_clip = verify_fractional_scale_clip_seam();
             bool async_wakes = ui_shell_test_async_wakes();
             bool icon_wake = ui_shell_test_icon_ready_wake();
@@ -7351,11 +7469,12 @@ int main(int argc, char **argv) {
             bool a11y_text = verify_a11y_text();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s wheel_scale=%s modal_budget=%s embed_webview=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d effect_layers=%s fx_live=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s wheel_scale=%s modal_budget=%s embed_webview=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
                    overlay ? "ok" : "FAILED", ov_alloc,
+                   effects ? "ok" : "FAILED", fx_live,
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", menu_key_repeat ? "ok" : "FAILED",
@@ -7372,7 +7491,7 @@ int main(int argc, char **argv) {
                    text_context ? "ok" : "FAILED",
                    a11y_text ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && wheel_scale && modal_budget && embed_webview && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && effects && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && wheel_scale && modal_budget && embed_webview && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
         }
     }
 #endif

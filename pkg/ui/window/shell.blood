@@ -485,9 +485,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
     let kind: ui.engine.FrameKind = if modal_ev.kind == ui.engine.EV_RESIZE {
         let rw = ui.nonneg_f32(modal_ev.a.to_f32() / 16.0)
         let rh = ui.nonneg_f32(modal_ev.b.to_f32() / 16.0)
-        let rescaled = st.sh.sync_backing_scale()
-        if rescaled { st.text = st.sh.host_text() }
-        if rw == st.vw && rh == st.vh && !rescaled {
+        if rw == st.vw && rh == st.vh {
             ui.engine.FrameKind.Paint
         } else {
             st.vw = rw
@@ -508,6 +506,11 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         } else {
             ui.engine.FrameKind.Idle
         }
+    }
+    // A window dragged to a display of another scale keeps its size, but its text measures anew.
+    if modal_ev.kind == ui.engine.EV_RESIZE && st.sh.sync_backing_scale() {
+        st.text = st.sh.host_text()
+        kind = .Relayout
     }
     if moves && st.motion.sizing_busy(st.shown_ns) { kind = .Relayout }
     if kind is ui.engine.FrameKind.Idle {

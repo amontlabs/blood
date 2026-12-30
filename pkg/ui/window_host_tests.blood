@@ -1351,6 +1351,10 @@ test "Retina backing-scale sync_next_present, same-size live_relayout_cb Paint, 
         assert cb_ix > 0 && poll_ix > cb_ix
         let cb_body: str = wh[cb_ix..poll_ix].clone()
         assert cb_body.contains("if rw == st.vw && rh == st.vh {\n            ui.engine.FrameKind.Paint")
+        // A new backing scale lays text out again at an unchanged size too, here and for routed events.
+        assert cb_body.contains("st.sh.sync_backing_scale() {\n        st.text = st.sh.host_text()\n        kind = .Relayout")
+        let core: str = std.sys.Fs.read_text("pkg/ui/window/core.blood")?
+        assert core.contains("if d.ev.kind == EV_RESIZE { let _ = sh.sync_backing_scale() }")
         // The live-resize frame swaps prev and shown in O(1) before commit, copying no rows.
         assert cb_body.contains("swap_shown(mut st)\n    ui.engine.commit(st.decl, st.laid, st.eph, st.prev,")
         assert !wh.contains("copy_from(")

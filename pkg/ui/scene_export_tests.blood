@@ -334,6 +334,18 @@ priv fn Shot.changed(a: Shot, b: Shot, r: ui.Rect) -> u64 {
     n
 }
 
+/// The largest difference in any one channel between two frames of the same size inside `r`, in points.
+priv fn Shot.gap(a: Shot, b: Shot, r: ui.Rect) -> u8 {
+    assert a.w == b.w && a.h == b.h
+    let most: u8 = 0u8
+    for y in (r.y * a.scale).to_u64()..((r.y + r.h) * a.scale).to_u64() {
+        for at in (y * a.w + (r.x * a.scale).to_u64()) * 4u64..(y * a.w + ((r.x + r.w) * a.scale).to_u64()) * 4u64 {
+            most = std.num.max<u8>(most, std.num.max<u8>(a.px[at], b.px[at]) - std.num.min<u8>(a.px[at], b.px[at]))
+        }
+    }
+    most
+}
+
 priv fn quad_band(q: ui.engine.QuadInst) -> u32 {
     (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
 }
@@ -556,6 +568,9 @@ test "liquid glass fades as a whole, keeps its shadow outside and draws in decla
             let (_, m1, _) = lit.levels(under)
             assert lit.changed(full, inside) == 0u64
             assert m1 < m0 - 4.0
+            // The shadow a plain box of that shape casts.
+            let flat = shoot_scene(mut sh, FadeScene { overlay, shadow: 0.6, glass: false }, draw_fade)
+            assert lit.gap(flat, under) <= 1u8
             let sheet = shoot_scene(mut sh, FadeScene { overlay, sheet: true }, draw_fade)
             let white = shoot_scene(mut sh, FadeScene { overlay, sheet: true, panel: false }, draw_fade)
             assert white.rgb(60.0, 40.0) == 0xFFFFFFu32
@@ -813,7 +828,7 @@ test "sRGB strokes dash and feather like plain ones" {
     }
 }
 
-const TRACKED_TEXT: str = "The quick brown fox jumps over the lazy dog while seven wizards quietly box up the last jars of liquid"
+priv const TRACKED_TEXT: str = "The quick brown fox jumps over the lazy dog while seven wizards quietly box up the last jars of liquid"
 
 @derive(Copy)
 priv struct TextScene {
@@ -1056,10 +1071,13 @@ priv fn draw_texts(_s: u64, mut v: ui.View<SeMsg>) {
         v.text_box("one", "Specimen Agjy 018", .Hug, .Hug, v.style(body))
         v.identify("one")
         // One word to a line, then two.
-        v.text_box("narrow", "Mountain Riverbed Woodland Seashore", .Fixed { pt: 60.0 }, .Hug, v.style(body))
+        v.text_box("narrow", "River Stone Cloud Maple", .Fixed { pt: 60.0 }, .Hug, v.style(body))
         v.identify("narrow")
         v.text_box("wide", "Mountain Riverbed Woodland Seashore Mountain Riverbed Woodland Seashore", .Fixed { pt: 140.0 }, .Hug, v.style(body))
         v.identify("wide")
+        // A word that is itself too long for a line.
+        v.text_box("long", "Incomprehensibilities", .Fixed { pt: 60.0 }, .Hug, v.style(body))
+        v.identify("long")
         // Its own breaks, one of them at an empty line, and white space at both ends.
         v.text_box("breaks", "  first\nsecond\n\nfourth ", .Fixed { pt: 140.0 }, .Hug, v.style(body))
         v.identify("breaks")
@@ -1083,21 +1101,33 @@ test "exported text has the lines, breaks and widths it is drawn with" {
             let w = open_scene(mut sh, app, draw_texts)
             let js = export_of(w, sh)
             let shot = shoot(mut w, mut sh)
-            let expected: [(str, str, str); 6] = [
+            let .Some(m) = sh.font_metrics(13.0, ui.FACE_REGULAR) else { assert false; return }
+            let expected: [(str, str, str); 7] = [
                 ("one", "1", "[]"),
-                ("narrow", "5", "[9,18,25,27]"),
+                ("narrow", "4", "[6,12,18]"),
                 ("wide", "4", "[18,36,54]"),
+                ("long", "", ""),
                 ("breaks", "4", "[6,13,14]"),
                 ("cut", "1", "[]"),
                 ("ended", "1", "[]"),
             ]
-            for i: u64 in 0..6 {
+            for i: u64 in 0..7 {
                 let (key, exp_lines, exp_breaks) = expected[i]
                 let node = node_of(js, key)
                 let .Some(ix) = w.slab.shown.find(ui.key("root").child(key)) else { assert false; return }
                 let at = w.slab.shown.presented[ix]
-                assert field_of(node, "lines") == exp_lines
-                assert field_of(node, "lineBreaks") == exp_breaks
+                // As many lines as the layout made room for.
+                if key != "cut" {
+                    let rows = std.f32.round(at.h / (m.ascent + m.descent + m.leading)).to_u64()
+                    assert field_of(node, "lines") == "${rows}"
+                }
+                // Where a word too long for a line breaks is up to the font.
+                if key == "long" {
+                    assert field_of(node, "lines") != "1" && field_of(node, "lineBreaks") != "[]"
+                } else {
+                    assert field_of(node, "lines") == exp_lines
+                    assert field_of(node, "lineBreaks") == exp_breaks
+                }
                 let adv = (std.num.parse_f64(field_of(node, "advance")) catch { std.Malformed { .. } => -1.0 }).to_f32()
                 assert adv > 0.0 && adv <= at.w + 0.05
                 let drawn = shot.ink_right(at.y, at.y + at.h)
@@ -1122,15 +1152,16 @@ test "exported text without a host wraps by the outline metrics" {
         .Ok(v) => v
         .Err(e) => { assert e == ""; "" }
     }
-    let expected: [(str, str, str, str); 6] = [
+    let expected: [(str, str, str, str); 7] = [
         ("one", "1", "[]", "119.00"),
-        ("narrow", "4", "[9,18,27]", "56.00"),
+        ("narrow", "4", "[6,12,18]", "35.00"),
         ("wide", "4", "[18,36,54]", "119.00"),
+        ("long", "3", "[8,16]", "56.00"),
         ("breaks", "4", "[6,13,14]", "42.00"),
         ("cut", "1", "[]", "112.00"),
         ("ended", "1", "[]", "119.00"),
     ]
-    for i: u64 in 0..6 {
+    for i: u64 in 0..7 {
         let (key, exp_lines, exp_breaks, exp_adv) = expected[i]
         let node = node_of(js, key)
         assert field_of(node, "lines") == exp_lines
@@ -1273,5 +1304,111 @@ test "hasBackdropFilter is true exactly where the encoder asks for a blur" {
             }
         }
         assert says == encoded_blur
+    }
+}
+
+/// A button over an opaque page, and a chip that fades out when it goes.
+priv fn draw_checked(chip: bool, mut v: ui.View<SeMsg>) {
+    let words: Option<ui.Color> = .Some(ink(0xEEF0F4u32))
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(0x101418u32)) }) }) { mut v =>
+        v.button_box("box", "words", .Fixed { pt: 80.0 }, .Fixed { pt: 24.0 }, v.style(ui.Style {
+            bg: .Some(ink(0x20304Au32)), border: .Some(ink(0x707880u32)), border_w: 1.0, color: words,
+        }), .Click)
+        if chip { v.text_box("chip", "leaving", .Hug, .Hug, v.style(ui.Style { color: words, fade_exit: true })) }
+    }
+}
+
+priv fn toggle_se(mut s: bool, move _msg: SeMsg, move cmds: ui.Cmds<SeMsg>) -> ui.Cmds<SeMsg> {
+    s = !s
+    cmds
+}
+
+priv fn open_checked(chip: bool, mut sh: ui.FakeShell) -> ui.Scene<SeMsg> {
+    let w = ui.Scene.open<SeMsg>(256u64, 200.0, 100.0)
+    let _ = w.step_with(chip, mut sh, ui.OutlineText {}, draw_checked)
+    w
+}
+
+test "the exporter refuses a color or an effect that is not a number, naming the node and the field" {
+    let nan = 0.0f32 / 0.0f32
+    for (what, channels) in [("fill", 4u64), ("border", 4u64), ("ink", 4u64), ("frost", 1u64), ("shadow_alpha", 1u64)] {
+        for channel in 0u64..channels {
+            let sh = ui.FakeShell {}
+            let w = open_checked(false, mut sh)
+            assert ui.export_scene_json(w, 1.0, 0.0, false) is .Ok(_)
+            let .Some(ix) = w.slab.shown.find(ui.key("root").child("box")) else { assert false; return }
+            let bad: Option<ui.Color> = .Some(ui.Color {
+                r: if channel == 0u64 { nan } else { 0.5 },
+                g: if channel == 1u64 { nan } else { 0.5 },
+                b: if channel == 2u64 { nan } else { 0.5 },
+                a: if channel == 3u64 { nan } else { 1.0 },
+            })
+            let st = w.slab.shown.style[ix]
+            w.slab.shown.style[ix] = match what {
+                "fill" => ui.Style { bg: bad, ..st }
+                "border" => ui.Style { border: bad, ..st }
+                "ink" => ui.Style { color: bad, ..st }
+                "frost" => ui.Style { frost: nan, ..st }
+                _ => ui.Style { shadow_alpha: nan, ..st }
+            }
+            let .Err(e) = ui.export_scene_json(w, 1.0, 0.0, false) else { assert what == "refused"; return }
+            assert e == "ERR_NON_FINITE_GEOMETRY: non-finite float in node[${ix}].${what}"
+        }
+    }
+}
+
+/// `v` with its last element there twice, or gone.
+priv fn resize_by_one<T: std.Clone>(mut v: Vec<T>, longer: bool) {
+    if longer { v.push(v[v.len() - 1u64].clone()) } else { v.truncate(v.len() - 1u64) }
+}
+
+test "the exporter refuses a frame whose arrays disagree in length, but not one with nodes still fading out" {
+    for what in ["parent", "id", "kind", "presented", "clip", "alpha", "state", "style"] {
+        for longer in [false, true] {
+            let sh = ui.FakeShell {}
+            let w = open_checked(false, mut sh)
+            match what {
+                "parent" => resize_by_one(mut w.slab.v.decl.parent, longer)
+                "id" => resize_by_one(mut w.slab.shown.id, longer)
+                "kind" => resize_by_one(mut w.slab.shown.kind, longer)
+                "presented" => resize_by_one(mut w.slab.shown.presented, longer)
+                "clip" => resize_by_one(mut w.slab.shown.clip, longer)
+                "alpha" => resize_by_one(mut w.slab.shown.alpha, longer)
+                "state" => resize_by_one(mut w.slab.shown.state, longer)
+                _ => resize_by_one(mut w.slab.shown.style, longer)
+            }
+            let .Err(e) = ui.export_scene_json(w, 1.0, 0.0, false) else { assert what == "refused"; return }
+            assert e == "ERR_PROVENANCE_OR_SCHEMA: mismatched scene array lengths"
+        }
+    }
+
+    // A node that left has no declaration any more: its row follows the declared ones until it is gone.
+    let sh = ui.FakeShell {}
+    let chip = true
+    let w = open_checked(chip, mut sh)
+    let now: u64 = 2_000_000_000u64
+    w.input_with(mut chip, .Tick { now_ns: now }, draw_checked, toggle_se)
+    let _ = w.step_with(chip, mut sh, ui.OutlineText {}, draw_checked)
+    ui.dispatch_with(mut w, mut chip, .Click, draw_checked, toggle_se)
+    w.input_with(mut chip, .Tick { now_ns: now + 16_666_667u64 }, draw_checked, toggle_se)
+    let _ = w.step_with(chip, mut sh, ui.OutlineText {}, draw_checked)
+    assert !chip && w.slab.shown.id.len() > w.slab.v.decl.len()
+    let js = match ui.export_scene_json(w, 1.0, 0.0, false) {
+        .Ok(v) => v
+        .Err(e) => { assert e == ""; "" }
+    }
+    assert js.contains("\"runs\":[\"words\"]") && !js.contains("leaving")
+}
+
+test "a new backing scale drops every cached text layout once, and an unknown one keeps them" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    // Between a 2x display and a 1x one, and back to the same one after being on none.
+    let seen: [(f32, bool); 7] = [
+        (2.0, true), (2.0, false), (1.0, true), (0.0, false), (0.0 / 0.0, false), (1.0, false), (2.0, true),
+    ]
+    for (scale, is_new) in seen {
+        let before = sh.host_text()
+        assert ui.note_backing_scale(mut sh, scale) == is_new
+        assert (sh.host_text() == before) == !is_new
     }
 }

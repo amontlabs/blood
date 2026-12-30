@@ -8,6 +8,11 @@ namespace ui.canvas
 /// Bit in `StrokeInst.meta[2]` (`caps`) elevating a stroke onto the modal overlay layer, matching
 /// `ui.QUAD_OVERLAY` (`4u32`) and disjoint from `ui.CAP_ROUND` (`1u32`) and `ui.CAP_DASH` (`16u32`).
 pub const STROKE_OVERLAY: u32 = ui.engine.QUAD_OVERLAY
+/// Opt-in bit in `StrokeInst.meta[2]` (`caps`) requesting sRGB-space antialiasing blend
+/// (`MTLPixelFormatBGRA8Unorm` view, matching 8-bit non-sRGB 2D compositors like CSS/Skia/wgpu
+/// `Bgra8Unorm`), disjoint from `CAP_ROUND` (`1`), `STROKE_OVERLAY` (`4`), `CAP_DASH` (`16`), and
+/// `UI_STROKE_BAND_MASK` (`0xFF00`).
+pub const STROKE_SRGB: u32 = 32u32
 
 priv const META_CLIP: u64 = 0u64
 priv const META_DUTY: u64 = 1u64

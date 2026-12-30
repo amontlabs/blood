@@ -1009,7 +1009,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             ui.engine.glass_quad(at, clip, kind, flags, eff_radius, fill, rim_ink, rim, alpha)
         }
         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
-        let eff_frost: f32 = if is_liquid && overlay {
+        let eff_frost: f32 = if is_liquid {
             if frost > 0.0 { frost } else { 0.5 * alpha }
         } else {
             frost

@@ -104,6 +104,7 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define QUAD_LIQUID_GLASS 2u
 #define QUAD_LIQUID_DARK  8u
 #define QUAD_FROST        16u
+#define STROKE_SRGB_BIT   32u
 
 typedef struct {
     float rect[4];        // x, y, w, h in pt
@@ -114,6 +115,8 @@ typedef struct {
     float light[4];       // g1, band, bead_strength, lens_strength
     float params[4];      // scale, cap, squircle, radii_tl
     float radii[4];       // tl, tr, br, bl
+    float border_srgb[4]; // straight sRGB border RGB + alpha
+    float border_meta[4]; // x = border_w_pt, y/z/w = 0
 } LiquidGlassUniforms;
 
 typedef struct {
@@ -311,6 +314,10 @@ typedef struct {
     uint32_t        base_s_count;
     uint32_t        ov_s_start;
     uint32_t        ov_s_count;
+    uint32_t        base_srgb_s_start;
+    uint32_t        base_srgb_s_count;
+    uint32_t        ov_srgb_s_start;
+    uint32_t        ov_srgb_s_count;
     uint32_t        base_ic_count;
     uint32_t        ov_ic_start;
     uint32_t        ov_ic_count;
@@ -319,6 +326,9 @@ typedef struct {
     uint32_t        ov_g_count;
     bool            has_mono_glyphs;
     bool            has_color_glyphs;
+    uint32_t        base_liq_n;
+    uint32_t        base_liq_quad[MAX_FROSTED];
+    LiquidGlassUniforms base_liq_u[MAX_FROSTED];
     uint32_t        frost_n;
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
@@ -432,6 +442,9 @@ struct UiMetal {
     id<MTLTexture>             blur_tex_b;
     id<MTLTexture>             sharp_copy_tex;
     id<MTLRenderPipelineState> liquid_glass_pso;
+    id<MTLRenderPipelineState> lg_blur_h_pso;
+    id<MTLRenderPipelineState> lg_blur_v_pso;
+    id<MTLRenderPipelineState> srgb_stroke_pso;
     uint32_t                   blur_w;
     uint32_t                   blur_h;
     uint32_t                   blur_idle_frames;
@@ -4882,7 +4895,7 @@ static void create_offscreen_texture(UiMetal *m) {
         uint32_t pw, ph;
         offscreen_target_dims(m, &pw, &ph);
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
         td.storageMode = cpu_tex_storage_mode(m->device);
         m->offscreen_tex = [m->device newTextureWithDescriptor:td];
     }
@@ -4960,6 +4973,11 @@ static LiquidGlassUniforms build_liquid_glass_uniforms(
     float r0 = (float)q->radii[0], r1 = (float)q->radii[1], r2 = (float)q->radii[2], r3 = (float)q->radii[3];
     float max_r = fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
     float band = 0.6f * fmaxf(max_r, 0.0f);
+    float border_w = (float)q->border[0];
+    float ba = (float)q->second_ink[3];
+    float br = (ba > 0.001f) ? lin_to_srgb_f((float)q->second_ink[0] / ba) : 0.0f;
+    float bg = (ba > 0.001f) ? lin_to_srgb_f((float)q->second_ink[1] / ba) : 0.0f;
+    float bb = (ba > 0.001f) ? lin_to_srgb_f((float)q->second_ink[2] / ba) : 0.0f;
     LiquidGlassUniforms u = {
         .rect = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] },
         .viewport_pt = { vw, vh },
@@ -4969,6 +4987,8 @@ static LiquidGlassUniforms build_liquid_glass_uniforms(
         .light = { g1 * lab, band, bead, 1.0f },
         .params = { scale, cap, (float)(q->flags & 1u), max_r },
         .radii = { r0, r1, r2, r3 },
+        .border_srgb = { br, bg, bb, ba },
+        .border_meta = { border_w, 0.0f, 0.0f, 0.0f },
     };
     return u;
 }
@@ -4985,10 +5005,13 @@ static const char kLiquidGlassMSL[] =
 "    float4 light;\n"
 "    float4 params;\n"
 "    float4 radii;\n"
+"    float4 border_srgb;\n"
+"    float4 border_meta;\n"
 "};\n"
 "struct LGClipRect { float4 rect; float4 radii; };\n"
 "struct LGQuadInst { float4 rect; float4 clip; uint kind; uint flags; half4 radii; half4 border; half4 fill; half4 second_ink; half4 shadow; };\n"
 "struct LGVOut { float4 pos [[position]]; float2 pt; };\n"
+"struct LGBlurVOut { float4 pos [[position]]; float2 uv; };\n"
 "static inline float3 lg_lin_to_srgb(float3 c) {\n"
 "    float3 lo = 12.92f * c;\n"
 "    float3 hi = 1.055f * pow(max(c, float3(0.0f)), float3(1.0f / 2.4f)) - 0.055f;\n"
@@ -4998,6 +5021,34 @@ static const char kLiquidGlassMSL[] =
 "    float3 lo = c / 12.92f;\n"
 "    float3 hi = pow(max((c + 0.055f) / 1.055f, float3(0.0f)), float3(2.4f));\n"
 "    return select(hi, lo, c <= float3(0.04045f));\n"
+"}\n"
+"vertex LGBlurVOut lg_blur_vs(uint vid [[vertex_id]]) {\n"
+"    float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };\n"
+"    float2 uv[3]  = { float2(0.0f, 1.0f),   float2(2.0f, 1.0f),  float2(0.0f, -1.0f) };\n"
+"    LGBlurVOut o; o.pos = float4(pos[vid], 0.0f, 1.0f); o.uv = uv[vid]; return o;\n"
+"}\n"
+"static inline float4 lg_srgb_gauss_1d(texture2d<float> tex, float2 uv, float2 step_uv) {\n"
+"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+"    const float inv2s2 = 1.0f / (2.0f * 7.75f * 7.75f);\n"
+"    float4 acc = float4(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    for (int i = -20; i <= 20; i++) {\n"
+"        float fi = float(i);\n"
+"        float w = exp(-fi * fi * inv2s2);\n"
+"        float4 c = tex.sample(s, uv + step_uv * fi);\n"
+"        float3 sr = (c.a > 1e-5f) ? (lg_lin_to_srgb(c.rgb / c.a) * c.a) : float3(0.0f);\n"
+"        acc += float4(sr, c.a) * w;\n"
+"        wsum += w;\n"
+"    }\n"
+"    float4 avg = acc / max(wsum, 1e-5f);\n"
+"    float3 st = (avg.a > 1e-5f) ? (avg.rgb / avg.a) : float3(0.0f);\n"
+"    return float4(lg_srgb_to_lin(clamp(st, 0.0f, 1.0f)) * avg.a, avg.a);\n"
+"}\n"
+"fragment float4 lg_blur_h_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant float2 &step_uv [[buffer(0)]]) {\n"
+"    return lg_srgb_gauss_1d(src, in.uv, float2(step_uv.x, 0.0f));\n"
+"}\n"
+"fragment float4 lg_blur_v_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant float2 &step_uv [[buffer(0)]]) {\n"
+"    return lg_srgb_gauss_1d(src, in.uv, float2(0.0f, step_uv.y));\n"
 "}\n"
 "static inline float lg_corner_r(float2 p, float4 rad) {\n"
 "    return (p.y < 0.0f) ? ((p.x < 0.0f) ? rad.x : rad.y) : ((p.x >= 0.0f) ? rad.z : rad.w);\n"
@@ -5104,30 +5155,176 @@ static const char kLiquidGlassMSL[] =
 "        out_s = min(out_s + float4(bead), float4(1.0f));\n"
 "    }\n"
 "    out_s.rgb = clamp(out_s.rgb, float3(0.0f), float3(out_s.a));\n"
+"    float bw = u.border_meta.x;\n"
+"    if (bw > 0.001f && u.border_srgb.a > 0.001f) {\n"
+"        float b_cov = clamp((bw - depth) / (2.0f * aa) + 0.5f, 0.0f, 1.0f);\n"
+"        float ba = u.border_srgb.a * b_cov;\n"
+"        out_s.rgb = u.border_srgb.rgb * ba + out_s.rgb * (1.0f - ba);\n"
+"        out_s.a = ba + out_s.a * (1.0f - ba);\n"
+"    }\n"
 "    float3 straight = out_s.a > 1e-5f ? (out_s.rgb / out_s.a) : float3(0.0f);\n"
 "    float3 out_lin = lg_srgb_to_lin(straight) * out_s.a;\n"
 "    return float4(out_lin * k_cov, out_s.a * k_cov);\n"
 "}\n";
 
+static const char kSrgbStrokeMSL[] =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct SSFrameUniforms { float2 viewport_pt; float scale; uint frame_ix; };\n"
+"struct SSClipRect { float4 rect; float4 radii; };\n"
+"struct SSStrokeInst { float4 ctrl; float4 end_w; half4 arc; half4 ink; uint4 meta; };\n"
+"struct SSVOut { float4 pos [[position]]; float2 pt; uint iid [[flat]]; };\n"
+"static inline float3 ss_lin_to_srgb(float3 c) {\n"
+"    float3 lo = 12.92f * c;\n"
+"    float3 hi = 1.055f * pow(max(c, float3(0.0f)), float3(1.0f / 2.4f)) - 0.055f;\n"
+"    return select(hi, lo, c <= float3(0.0031308f));\n"
+"}\n"
+"static inline float2 ss_frag_pt(float4 pos, float2 vp, float2 px, float sc) {\n"
+"    float s = max(sc, 1e-4f);\n"
+"    float2 v = max(vp, float2(1.0f));\n"
+"    float2 p = max(px, float2(1.0f));\n"
+"    return select((pos.xy * v) / p, pos.xy / s, p == v * s);\n"
+"}\n"
+"static inline float ss_clip_cov(SSClipRect cr, float2 pt, float aa) {\n"
+"    float4 c = cr.rect;\n"
+"    if (!any(c != 0.0f)) return 1.0f;\n"
+"    float x0 = c.x, y0 = c.y, x1 = c.x + c.z, y1 = c.y + c.w;\n"
+"    if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f) ||\n"
+"        !(pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1)) return 0.0f;\n"
+"    float tl = (cr.radii.x > 0.01f && cr.radii.x < 1e9f) ? cr.radii.x : 0.0f;\n"
+"    float tr = (cr.radii.y > 0.01f && cr.radii.y < 1e9f) ? cr.radii.y : 0.0f;\n"
+"    float br = (cr.radii.z > 0.01f && cr.radii.z < 1e9f) ? cr.radii.z : 0.0f;\n"
+"    float bl = (cr.radii.w > 0.01f && cr.radii.w < 1e9f) ? cr.radii.w : 0.0f;\n"
+"    if (max(max(tl, tr), max(br, bl)) <= 0.01f) return (pt.x < x1 && pt.y < y1) ? 1.0f : 0.0f;\n"
+"    float2 qb = float2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));\n"
+"    float d = length(max(qb, float2(0.0f))) + min(max(qb.x, qb.y), 0.0f);\n"
+"    if (tl > 0.0f && pt.x < x0 + tl && pt.y < y0 + tl) d = max(d, length(pt - float2(x0 + tl, y0 + tl)) - tl);\n"
+"    if (tr > 0.0f && pt.x > x1 - tr && pt.y < y0 + tr) d = max(d, length(pt - float2(x1 - tr, y0 + tr)) - tr);\n"
+"    if (br > 0.0f && pt.x > x1 - br && pt.y > y1 - br) d = max(d, length(pt - float2(x1 - br, y1 - br)) - br);\n"
+"    if (bl > 0.0f && pt.x < x0 + bl && pt.y > y1 - bl) d = max(d, length(pt - float2(x0 + bl, y1 - bl)) - bl);\n"
+"    return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);\n"
+"}\n"
+"static inline float2 ss_bez_at(float2 p0, float2 p1, float2 p2, float t) {\n"
+"    float m = 1.0f - t;\n"
+"    return m * m * p0 + 2.0f * m * t * p1 + t * t * p2;\n"
+"}\n"
+"static inline float ss_bez_t(float2 p, float2 p0, float2 p1, float2 p2) {\n"
+"    float2 a = p1 - p0;\n"
+"    float2 b = p0 - 2.0f * p1 + p2;\n"
+"    if (dot(b, b) < 1e-6f) {\n"
+"        float2 e = p2 - p0;\n"
+"        float d2 = dot(e, e);\n"
+"        return (d2 > 1e-8f) ? clamp(dot(p - p0, e) / d2, 0.0f, 1.0f) : 0.0f;\n"
+"    }\n"
+"    float t = 0.5f;\n"
+"    for (int i = 0; i < 5; i++) {\n"
+"        float2 q = ss_bez_at(p0, p1, p2, t) - p;\n"
+"        float2 dp = 2.0f * (a + t * b);\n"
+"        float2 ddp = 2.0f * b;\n"
+"        float num = dot(q, dp);\n"
+"        float den = dot(dp, dp) + dot(q, ddp);\n"
+"        if (abs(den) > 1e-6f) t = clamp(t - num / den, 0.0f, 1.0f);\n"
+"    }\n"
+"    return t;\n"
+"}\n"
+"vertex SSVOut ss_vs(uint vid [[vertex_id]], uint iid [[instance_id]], device const SSStrokeInst *strokes [[buffer(0)]], constant SSFrameUniforms &u [[buffer(1)]]) {\n"
+"    device const SSStrokeInst &s = strokes[iid];\n"
+"    float pad = float(s.end_w.z) + 2.0f;\n"
+"    float2 lo, hi;\n"
+"    if (s.meta.w == 2u) { float2 c = s.ctrl.xy; float r = float(s.end_w.x) + pad; lo = c - r; hi = c + r; }\n"
+"    else { float2 p0 = s.ctrl.xy, p1 = s.ctrl.zw, p2 = s.end_w.xy; lo = min(p0, min(p1, p2)) - pad; hi = max(p0, max(p1, p2)) + pad; }\n"
+"    float2 cs[6] = { float2(lo.x,lo.y), float2(hi.x,lo.y), float2(lo.x,hi.y), float2(hi.x,lo.y), float2(hi.x,hi.y), float2(lo.x,hi.y) };\n"
+"    float2 pt = cs[vid];\n"
+"    float2 vp = max(u.viewport_pt, float2(1.0f));\n"
+"    SSVOut o; o.pos = float4((pt.x / vp.x) * 2.0f - 1.0f, 1.0f - (pt.y / vp.y) * 2.0f, 0.0f, 1.0f); o.pt = pt; o.iid = iid; return o;\n"
+"}\n"
+"fragment float4 ss_fs(SSVOut in [[stage_in]], device const SSStrokeInst *strokes [[buffer(0)]], constant SSFrameUniforms &u [[buffer(1)]], device const SSClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]) {\n"
+"    device const SSStrokeInst &s = strokes[in.iid];\n"
+"    float aa = 1.0f / max(u.scale, 1.0f);\n"
+"    float2 p = ss_frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
+"    float clip_cov = 1.0f;\n"
+"    uint cix = s.meta.x;\n"
+"    if (cix != 0xFFFFFFFFu && cix < 16384u) {\n"
+"        clip_cov = ss_clip_cov(clips[cix], p, 0.5f / max(u.scale, 1.0f));\n"
+"        if (clip_cov <= 0.0005f) discard_fragment();\n"
+"    }\n"
+"    float hw = float(s.end_w.z);\n"
+"    float s0 = float(s.arc.x), s1 = float(s.arc.y);\n"
+"    bool is_arc = (s.meta.w == 2u);\n"
+"    float d, t;\n"
+"    if (is_arc) {\n"
+"        float2 c = s.ctrl.xy, v = p - c;\n"
+"        d = abs(length(v) - float(s.end_w.x));\n"
+"        float a0 = s.ctrl.z, sweep = s.ctrl.w - a0;\n"
+"        float ang = (dot(v, v) < 1e-12f) ? a0 : atan2(v.y, v.x);\n"
+"        float rel = fmod(ang - a0, 6.2831853f);\n"
+"        if (sweep >= 0.0f) { if (rel < 0.0f) rel += 6.2831853f; } else if (rel > 0.0f) { rel -= 6.2831853f; }\n"
+"        t = (sweep == 0.0f) ? 0.0f : rel / sweep;\n"
+"    } else {\n"
+"        float2 p0 = s.ctrl.xy, p1 = s.ctrl.zw, p2 = s.end_w.xy;\n"
+"        t = ss_bez_t(p, p0, p1, p2);\n"
+"        d = length(p - ss_bez_at(p0, p1, p2, t));\n"
+"    }\n"
+"    if ((s.meta.z & 1u) != 0u) {\n"
+"        float2 e0, e1;\n"
+"        if (is_arc) {\n"
+"            float2 c = s.ctrl.xy; float r = float(s.end_w.x); float a0 = s.ctrl.z, sweep = s.ctrl.w - a0;\n"
+"            e0 = c + r * float2(cos(a0 + sweep * s0), sin(a0 + sweep * s0));\n"
+"            e1 = c + r * float2(cos(a0 + sweep * s1), sin(a0 + sweep * s1));\n"
+"        } else {\n"
+"            float2 p0 = s.ctrl.xy, p1 = s.ctrl.zw, p2 = s.end_w.xy;\n"
+"            e0 = ss_bez_at(p0, p1, p2, s0); e1 = ss_bez_at(p0, p1, p2, s1);\n"
+"        }\n"
+"        float d0 = length(p - e0), d1 = length(p - e1);\n"
+"        float cap_d = min(d0, d1);\n"
+"        if (t < s0 || t > s1) { if (cap_d > hw + aa) discard_fragment(); d = cap_d; }\n"
+"        else { d = min(d, cap_d); }\n"
+"    } else if (t < s0 || t > s1) { discard_fragment(); }\n"
+"    float cov = clamp((hw + 0.5f * aa - d) / max(aa, 1e-4f), 0.0f, 1.0f) * clip_cov;\n"
+"    if (cov <= 0.002f) discard_fragment();\n"
+"    float a = float(s.ink.a);\n"
+"    if (a <= 1e-5f) discard_fragment();\n"
+"    float3 rgb_srgb = ss_lin_to_srgb(clamp(float3(s.ink.rgb) / a, 0.0f, 1.0f));\n"
+"    return float4(rgb_srgb, a * cov);\n"
+"}\n";
+
 static bool ensure_liquid_glass_pipeline(UiMetal *m, id<MTLTexture> target_tex) {
-    if (!m->liquid_glass_pso) {
+    if (!m->liquid_glass_pso || !m->lg_blur_h_pso || !m->lg_blur_v_pso) {
         NSString *src = [NSString stringWithUTF8String:kLiquidGlassMSL];
         NSError *err = nil;
         id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
         if (!lib) return false;
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"lg_vs"];
-        pd.fragmentFunction = [lib newFunctionWithName:@"lg_fs"];
-        if (!pd.vertexFunction || !pd.fragmentFunction) return false;
-        MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
-        c.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
-        c.blendingEnabled = YES;
-        c.sourceRGBBlendFactor = MTLBlendFactorOne;
-        c.sourceAlphaBlendFactor = MTLBlendFactorOne;
-        c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        m->liquid_glass_pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!m->liquid_glass_pso) return false;
+        if (!m->liquid_glass_pso) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"lg_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"lg_fs"];
+            if (!pd.vertexFunction || !pd.fragmentFunction) return false;
+            MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
+            c.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+            c.blendingEnabled = YES;
+            c.sourceRGBBlendFactor = MTLBlendFactorOne;
+            c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            m->liquid_glass_pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
+            if (!m->liquid_glass_pso) return false;
+        }
+        if (!m->lg_blur_h_pso) {
+            MTLRenderPipelineDescriptor *bd = [MTLRenderPipelineDescriptor new];
+            bd.vertexFunction = [lib newFunctionWithName:@"lg_blur_vs"];
+            bd.fragmentFunction = [lib newFunctionWithName:@"lg_blur_h_fs"];
+            bd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+            m->lg_blur_h_pso = [m->device newRenderPipelineStateWithDescriptor:bd error:&err];
+            if (!m->lg_blur_h_pso) return false;
+        }
+        if (!m->lg_blur_v_pso) {
+            MTLRenderPipelineDescriptor *bd = [MTLRenderPipelineDescriptor new];
+            bd.vertexFunction = [lib newFunctionWithName:@"lg_blur_vs"];
+            bd.fragmentFunction = [lib newFunctionWithName:@"lg_blur_v_fs"];
+            bd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+            m->lg_blur_v_pso = [m->device newRenderPipelineStateWithDescriptor:bd error:&err];
+            if (!m->lg_blur_v_pso) return false;
+        }
     }
     if (!m->sharp_copy_tex || m->sharp_copy_tex.width != target_tex.width || m->sharp_copy_tex.height != target_tex.height) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
@@ -5137,6 +5334,66 @@ static bool ensure_liquid_glass_pipeline(UiMetal *m, id<MTLTexture> target_tex) 
         m->sharp_copy_tex = [m->device newTextureWithDescriptor:td];
     }
     return m->sharp_copy_tex != nil;
+}
+
+static bool ensure_srgb_stroke_pipeline(UiMetal *m) {
+    if (m->srgb_stroke_pso) return true;
+    NSString *src = [NSString stringWithUTF8String:kSrgbStrokeMSL];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [m->device newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return false;
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"ss_vs"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"ss_fs"];
+    if (!pd.vertexFunction || !pd.fragmentFunction) return false;
+    MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
+    c.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    c.blendingEnabled = YES;
+    c.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    m->srgb_stroke_pso = [m->device newRenderPipelineStateWithDescriptor:pd error:&err];
+    return m->srgb_stroke_pso != nil;
+}
+
+static bool ensure_blur_textures(UiMetal *m);
+
+static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> target_tex) {
+    if (!ensure_blur_textures(m) || !ensure_liquid_glass_pipeline(m, target_tex)) return false;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
+    [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0
+        sourceOrigin:MTLOriginMake(0, 0, 0)
+        sourceSize:MTLSizeMake(target_tex.width, target_tex.height, 1)
+        toTexture:m->sharp_copy_tex destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    float step_uv[2] = { 1.0f / (float)m->blur_w, 1.0f / (float)m->blur_h };
+    MTLRenderPassDescriptor *hp = [MTLRenderPassDescriptor renderPassDescriptor];
+    hp.colorAttachments[0].texture = m->blur_tex_a;
+    hp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    hp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> he = [cb renderCommandEncoderWithDescriptor:hp];
+    if (!he) return false;
+    [he setRenderPipelineState:m->lg_blur_h_pso];
+    [he setFragmentTexture:m->sharp_copy_tex atIndex:0];
+    [he setFragmentBytes:step_uv length:sizeof(step_uv) atIndex:0];
+    [he drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [he endEncoding];
+
+    MTLRenderPassDescriptor *vp = [MTLRenderPassDescriptor renderPassDescriptor];
+    vp.colorAttachments[0].texture = m->blur_tex_b;
+    vp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    vp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> ve = [cb renderCommandEncoderWithDescriptor:vp];
+    if (!ve) return false;
+    [ve setRenderPipelineState:m->lg_blur_v_pso];
+    [ve setFragmentTexture:m->blur_tex_a atIndex:0];
+    [ve setFragmentBytes:step_uv length:sizeof(step_uv) atIndex:0];
+    [ve drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [ve endEncoding];
+    return true;
 }
 
 // The blur ping-pong targets at half-point resolution (a quarter of a Retina display's pixels).
@@ -5293,7 +5550,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_GLYPH] = f->has_mono_glyphs,
         [PIPE_GLYPH_COLOR] = f->has_color_glyphs,
         [PIPE_ICON] = f->base_ic_count || f->ov_ic_count,
-        [PIPE_STROKE] = f->base_s_count || f->ov_s_count,
+        [PIPE_STROKE] = f->base_s_count || f->ov_s_count || f->base_srgb_s_count || f->ov_srgb_s_count,
         [PIPE_IMAGE] = f->base_i_count || f->ov_i_count,
         [PIPE_BLUR] = frost,
         [PIPE_FROST] = frost,
@@ -6125,46 +6382,109 @@ static bool encode_frame_passes(
     if (!enc) return false;
     bind_target_px(enc, target_tex);
 
-    draw_layer(
-        m, enc, ri, &u, &psos, &mats,
-        0u, f->base_q_end,
-        0u, f->base_t_count,
-        0u, f->base_i_count,
-        0u, f->base_s_count,
-        0u, f->base_ic_count,
-        0u, f->base_g_count,
-        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands
-    );
+    if (f->base_liq_n > 0u && f->base_max_band == 0u && !target_tex.framebufferOnly && m->slots[ri].quads.buffer && m->slots[ri].clips.buffer) {
+        const InstanceSlot *slot = &m->slots[ri];
+        uint32_t q_cur = 0u;
+        for (uint32_t li = 0u; li < f->base_liq_n; li++) {
+            uint32_t lq = f->base_liq_quad[li];
+            if (lq > q_cur) {
+                draw_quads_range(enc, slot->quads.items, slot->quads.buffer, slot->clips.buffer, &u, psos.state[PIPE_QUAD], &mats, q_cur, lq - q_cur);
+            }
+            [enc endEncoding];
+            enc = nil;
+            bool ok_blur = encode_srgb_gauss_blur(m, cb, target_tex);
+            MTLRenderPassDescriptor *lp = [MTLRenderPassDescriptor renderPassDescriptor];
+            lp.colorAttachments[0].texture = target_tex;
+            lp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            lp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            enc = [cb renderCommandEncoderWithDescriptor:lp];
+            if (!enc) return false;
+            bind_target_px(enc, target_tex);
+            if (ok_blur) {
+                [enc setFragmentBuffer:slot->quads.buffer offset:0 atIndex:1];
+                [enc setFragmentBuffer:slot->clips.buffer offset:0 atIndex:2];
+                [enc setRenderPipelineState:m->liquid_glass_pso];
+                [enc setFragmentTexture:m->sharp_copy_tex atIndex:0];
+                [enc setFragmentTexture:m->blur_tex_b atIndex:1];
+                [enc setVertexBytes:&f->base_liq_u[li] length:sizeof(f->base_liq_u[li]) atIndex:0];
+                [enc setFragmentBytes:&f->base_liq_u[li] length:sizeof(f->base_liq_u[li]) atIndex:0];
+                [enc setFragmentBytes:&lq length:sizeof(lq) atIndex:3];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            q_cur = lq;
+        }
+        draw_layer(
+            m, enc, ri, &u, &psos, &mats,
+            q_cur, f->base_q_end - q_cur,
+            0u, f->base_t_count,
+            0u, f->base_i_count,
+            0u, f->base_s_count,
+            0u, f->base_ic_count,
+            0u, f->base_g_count,
+            f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands
+        );
+    } else {
+        draw_layer(
+            m, enc, ri, &u, &psos, &mats,
+            0u, f->base_q_end,
+            0u, f->base_t_count,
+            0u, f->base_i_count,
+            0u, f->base_s_count,
+            0u, f->base_ic_count,
+            0u, f->base_g_count,
+            f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands
+        );
+    }
+    if (f->base_srgb_s_count > 0u) {
+        if ((target_tex.usage & MTLTextureUsagePixelFormatView) != 0 && ensure_srgb_stroke_pipeline(m)) {
+            [enc endEncoding];
+            enc = nil;
+            id<MTLTexture> srgb_view = [target_tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            if (srgb_view) {
+                MTLRenderPassDescriptor *sp = [MTLRenderPassDescriptor renderPassDescriptor];
+                sp.colorAttachments[0].texture = srgb_view;
+                sp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                sp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:sp];
+                if (!senc) return false;
+                bind_target_px(senc, srgb_view);
+                draw_strokes(m, m->srgb_stroke_pso, senc, ri, f->base_srgb_s_start, f->base_srgb_s_count, &u);
+                [senc endEncoding];
+            }
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = target_tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!enc) return false;
+            bind_target_px(enc, target_tex);
+        } else {
+            draw_strokes(m, psos.state[PIPE_STROKE], enc, ri, f->base_srgb_s_start, f->base_srgb_s_count, &u);
+        }
+    }
     if (frost && ensure_blur_textures(m)) {
         // Close the base pass, blur it at half-point resolution (three spacings, both directions),
         // then reopen the target and lay the blur inside each frosted quad before the overlay draws.
         [enc endEncoding];
         enc = nil;
         bool has_liquid = false;
+        bool has_non_liquid = false;
         for (uint32_t i = 0; i < f->frost_n; i++) {
-            if (f->frost_liquid[i]) { has_liquid = true; break; }
+            if (f->frost_liquid[i]) has_liquid = true;
+            else has_non_liquid = true;
         }
-        bool liquid_ready = false;
-        if (has_liquid && ensure_liquid_glass_pipeline(m, target_tex)) {
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            if (blit) {
-                [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0
-                    sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(target_tex.width, target_tex.height, 1)
-                    toTexture:m->sharp_copy_tex destinationSlice:0 destinationLevel:0
-                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding];
-                liquid_ready = true;
-            }
+        bool liquid_ready = has_liquid && encode_srgb_gauss_blur(m, cb, target_tex);
+        bool blurred = liquid_ready;
+        if (has_non_liquid) {
+            float sx = 1.0f / (float)m->blur_w;
+            float sy = 1.0f / (float)m->blur_h;
+            blurred = encode_blur_pass(psos.state[PIPE_BLUR], cb, target_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
+                && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 1.5f * sy)
+                && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 3.2f * sx, 0.0f)
+                && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 3.2f * sy)
+                && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 6.0f * sx, 0.0f)
+                && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 6.0f * sy);
         }
-        float sx = 1.0f / (float)m->blur_w;
-        float sy = 1.0f / (float)m->blur_h;
-        bool blurred = encode_blur_pass(psos.state[PIPE_BLUR], cb, target_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 1.5f * sy)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 3.2f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 3.2f * sy)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 6.0f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 6.0f * sy);
         MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
         op.colorAttachments[0].texture = target_tex;
         op.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -6219,8 +6539,29 @@ static bool encode_frame_passes(
             f->ov_g_start, f->ov_g_count,
             f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands
         );
+        if (f->ov_srgb_s_count > 0u) {
+            id<MTLTexture> ov_dst = split_overlay ? overlay_tex : target_tex;
+            if ((ov_dst.usage & MTLTextureUsagePixelFormatView) != 0 && ensure_srgb_stroke_pipeline(m)) {
+                [enc endEncoding];
+                enc = nil;
+                id<MTLTexture> srgb_view = [ov_dst newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+                if (srgb_view) {
+                    MTLRenderPassDescriptor *sp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    sp.colorAttachments[0].texture = srgb_view;
+                    sp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                    sp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> senc = [cb renderCommandEncoderWithDescriptor:sp];
+                    if (!senc) return false;
+                    bind_target_px(senc, srgb_view);
+                    draw_strokes(m, m->srgb_stroke_pso, senc, ri, f->ov_srgb_s_start, f->ov_srgb_s_count, &u);
+                    [senc endEncoding];
+                }
+            } else {
+                draw_strokes(m, psos.state[PIPE_STROKE], enc, ri, f->ov_srgb_s_start, f->ov_srgb_s_count, &u);
+            }
+        }
     }
-    [enc endEncoding];
+    if (enc) [enc endEncoding];
 
     pthread_mutex_lock(&m->post_pass_mu);
     if (post_pass_on && m->post_pass_fn && target_tex) {
@@ -6678,6 +7019,32 @@ uint64_t ui_metal_render_frame(
         uint32_t ov_q_start = base_q_end;
         qn = ov_q_start + ov_q_count;
 
+        // Base-layer quads flagged QUAD_LIQUID_GLASS + QUAD_FROST frost everything painted earlier in the base pass.
+        uint32_t base_liq_quad[MAX_FROSTED];
+        LiquidGlassUniforms base_liq_u[MAX_FROSTED];
+        uint32_t base_liq_n = 0u;
+        for (uint32_t i = 0u; i < base_q_end && base_liq_n < MAX_FROSTED; i++) {
+            QuadInst *q = &qdst[i];
+            if ((q->flags & QUAD_LIQUID_GLASS) == 0u || (q->flags & QUAD_FROST) == 0u || q->kind == 1u) continue;
+            float fa = (float)q->border[3];
+            if (!(fa > 0.004f) || !(q->rect[2] >= 1.0f) || !(q->rect[3] >= 1.0f)) continue;
+            float ta = (float)q->fill[3];
+            bool has_tint = ta > 0.001f;
+            float tr = has_tint ? lin_to_srgb_f((float)q->fill[0] / ta) : 0.0f;
+            float tg = has_tint ? lin_to_srgb_f((float)q->fill[1] / ta) : 0.0f;
+            float tb = has_tint ? lin_to_srgb_f((float)q->fill[2] / ta) : 0.0f;
+            bool dark = (q->flags & QUAD_LIQUID_DARK) != 0u;
+            base_liq_quad[base_liq_n] = i;
+            base_liq_u[base_liq_n] = build_liquid_glass_uniforms(
+                q, (float)m->width_pt, (float)m->height_pt, m->scale,
+                fa, dark, tr, tg, tb, ta, has_tint
+            );
+            q->fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f };
+            q->second_ink = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f };
+            q->border[0] = (_Float16)0.0f;
+            base_liq_n++;
+        }
+
         // Overlay quads flagged QUAD_FROST frost what the base layer drew under them (border.w the opacity).
         FrostUniforms frost[MAX_FROSTED];
         uint32_t frost_quad[MAX_FROSTED];
@@ -6702,8 +7069,10 @@ uint64_t ui_metal_render_frame(
                     q, (float)m->width_pt, (float)m->height_pt, m->scale,
                     fa, dark, tr, tg, tb, ta, has_tint
                 );
-                // Clear quad fill so the overlay quad_fs pass draws only border & shadow over the liquid glass.
+                // Clear quad fill & border so the overlay quad_fs pass draws only drop shadow over liquid glass.
                 q->fill = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f };
+                q->second_ink = (blood_f16x4){ (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f };
+                q->border[0] = (_Float16)0.0f;
             }
             frost[frost_n++] = (FrostUniforms){
                 .rect = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] },
@@ -6720,7 +7089,7 @@ uint64_t ui_metal_render_frame(
         pthread_mutex_lock(&m->post_pass_mu);
         bool post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
-        if (((frost_n > 0 && !m->overlay_layer) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
+        if ((((frost_n > 0 && !m->overlay_layer) || base_liq_n > 0) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
 
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
         // clips shaped below for IconRuns and TextRuns follow them, so neither overwrites the other.
@@ -6744,25 +7113,71 @@ uint64_t ui_metal_render_frame(
 
         // paint_live emits base strokes before overlay strokes, each naming one of the frame's
         // clips; when all strokes sit in band 0, copy in one memcpy, otherwise partition by band.
+        // Opt-in STROKE_SRGB_BIT strokes split into dedicated trailing ranges for BGRA8Unorm blending.
         uint32_t base_s_count = 0u, base_s_max_band = 0u, ov_s_start = 0u, ov_s_count = 0u, ov_s_max_band = 0u;
+        uint32_t base_srgb_s_start = 0u, base_srgb_s_count = 0u, ov_srgb_s_start = 0u, ov_srgb_s_count = 0u;
         uint32_t base_s_mask[UI_BAND_MASK_WORDS] = { 0 };
         uint32_t ov_s_mask[UI_BAND_MASK_WORDS] = { 0 };
         if (sn > 0u) {
+            bool has_srgb_s = false;
             bool unbanded = true;
             for (uint32_t i = 0u; i < sn; i++) {
-                if ((strokes[i].meta[2] & UI_STROKE_BAND_MASK) != 0u) { unbanded = false; break; }
+                if ((strokes[i].meta[2] & STROKE_SRGB_BIT) != 0u) has_srgb_s = true;
+                if ((strokes[i].meta[2] & UI_STROKE_BAND_MASK) != 0u) unbanded = false;
             }
-            if (unbanded && strokes_direct(strokes, sn, stroke_count, slot->strokes.capacity, fb_cn, &base_s_count)) {
-                memcpy(sdst, strokes, (size_t)sn * sizeof(StrokeInst));
-                ov_s_start = base_s_count;
-                ov_s_count = sn - base_s_count;
+            if (!has_srgb_s) {
+                if (unbanded && strokes_direct(strokes, sn, stroke_count, slot->strokes.capacity, fb_cn, &base_s_count)) {
+                    memcpy(sdst, strokes, (size_t)sn * sizeof(StrokeInst));
+                    ov_s_start = base_s_count;
+                    ov_s_count = sn - base_s_count;
+                    if (base_s_count > 0u) ui_band_mask_set(base_s_mask, 0u);
+                    if (ov_s_count > 0u) ui_band_mask_set(ov_s_mask, 0u);
+                } else {
+                    ui_partition_strokes_banded(strokes, sn, fb_cn, sdst, slot->strokes.capacity,
+                                                &base_s_count, &base_s_max_band, base_s_mask,
+                                                &ov_s_count, &ov_s_max_band, ov_s_mask);
+                    ov_s_start = base_s_count;
+                }
+            } else {
+                uint32_t w_ix = 0u;
+                uint32_t cap = slot->strokes.capacity;
+                for (uint32_t i = 0u; i < sn && w_ix < cap; i++) {
+                    if ((strokes[i].meta[2] & (STROKE_SRGB_BIT | 4u)) == 0u) {
+                        StrokeInst st_c = strokes[i];
+                        if (st_c.meta[0] != 0xFFFFFFFFu && st_c.meta[0] >= fb_cn) st_c.meta[0] = 0xFFFFFFFFu;
+                        sdst[w_ix++] = st_c;
+                    }
+                }
+                base_s_count = w_ix;
+                ov_s_start = w_ix;
+                for (uint32_t i = 0u; i < sn && w_ix < cap; i++) {
+                    if ((strokes[i].meta[2] & STROKE_SRGB_BIT) == 0u && (strokes[i].meta[2] & 4u) != 0u) {
+                        StrokeInst st_c = strokes[i];
+                        if (st_c.meta[0] != 0xFFFFFFFFu && st_c.meta[0] >= fb_cn) st_c.meta[0] = 0xFFFFFFFFu;
+                        sdst[w_ix++] = st_c;
+                    }
+                }
+                ov_s_count = w_ix - ov_s_start;
+                base_srgb_s_start = w_ix;
+                for (uint32_t i = 0u; i < sn && w_ix < cap; i++) {
+                    if ((strokes[i].meta[2] & STROKE_SRGB_BIT) != 0u && (strokes[i].meta[2] & 4u) == 0u) {
+                        StrokeInst st_c = strokes[i];
+                        if (st_c.meta[0] != 0xFFFFFFFFu && st_c.meta[0] >= fb_cn) st_c.meta[0] = 0xFFFFFFFFu;
+                        sdst[w_ix++] = st_c;
+                    }
+                }
+                base_srgb_s_count = w_ix - base_srgb_s_start;
+                ov_srgb_s_start = w_ix;
+                for (uint32_t i = 0u; i < sn && w_ix < cap; i++) {
+                    if ((strokes[i].meta[2] & STROKE_SRGB_BIT) != 0u && (strokes[i].meta[2] & 4u) != 0u) {
+                        StrokeInst st_c = strokes[i];
+                        if (st_c.meta[0] != 0xFFFFFFFFu && st_c.meta[0] >= fb_cn) st_c.meta[0] = 0xFFFFFFFFu;
+                        sdst[w_ix++] = st_c;
+                    }
+                }
+                ov_srgb_s_count = w_ix - ov_srgb_s_start;
                 if (base_s_count > 0u) ui_band_mask_set(base_s_mask, 0u);
                 if (ov_s_count > 0u) ui_band_mask_set(ov_s_mask, 0u);
-            } else {
-                ui_partition_strokes_banded(strokes, sn, fb_cn, sdst, slot->strokes.capacity,
-                                            &base_s_count, &base_s_max_band, base_s_mask,
-                                            &ov_s_count, &ov_s_max_band, ov_s_mask);
-                ov_s_start = base_s_count;
             }
         }
 
@@ -7106,6 +7521,10 @@ uint64_t ui_metal_render_frame(
             .base_s_count = base_s_count,
             .ov_s_start = ov_s_start,
             .ov_s_count = ov_s_count,
+            .base_srgb_s_start = base_srgb_s_start,
+            .base_srgb_s_count = base_srgb_s_count,
+            .ov_srgb_s_start = ov_srgb_s_start,
+            .ov_srgb_s_count = ov_srgb_s_count,
             .base_ic_count = base_ic_count,
             .ov_ic_start = ov_ic_start,
             .ov_ic_count = ov_ic_count,
@@ -7114,11 +7533,16 @@ uint64_t ui_metal_render_frame(
             .ov_g_count = ov_g_count,
             .has_mono_glyphs = has_mono_glyphs,
             .has_color_glyphs = has_color_glyphs,
+            .base_liq_n = base_liq_n,
             .frost_n = frost_n,
             .uniforms = u,
         };
         if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
         if (ov_max_band > 0u) memcpy(lf.ov_band_mask, ov_band_mask, sizeof(lf.ov_band_mask));
+        if (base_liq_n > 0u) {
+            memcpy(lf.base_liq_quad, base_liq_quad, (size_t)base_liq_n * sizeof(uint32_t));
+            memcpy(lf.base_liq_u, base_liq_u, (size_t)base_liq_n * sizeof(LiquidGlassUniforms));
+        }
         if (frost_n > 0) {
             memcpy(lf.frost, frost, (size_t)frost_n * sizeof(FrostUniforms));
             memcpy(lf.frost_quad, frost_quad, (size_t)frost_n * sizeof(uint32_t));
@@ -7587,6 +8011,9 @@ void ui_metal_destroy(UiMetal *m) {
     m->blur_tex_b = nil;
     m->sharp_copy_tex = nil;
     m->liquid_glass_pso = nil;
+    m->lg_blur_h_pso = nil;
+    m->lg_blur_v_pso = nil;
+    m->srgb_stroke_pso = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
     m->overlay_layer = nil;
     m->overlay_dirty = false;

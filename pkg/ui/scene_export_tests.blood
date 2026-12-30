@@ -170,3 +170,62 @@ test "present_offscreen_masked and export_scene_json_with_host enforce real Core
         assert w_before > 215.0 && w_after < 210.0 && w_after > 206.0
     }
 }
+
+priv fn draw_base_liquid_and_srgb(_s: u64, mut v: ui.View<SeMsg>) {
+    v.stack("root", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1D2638u32, 1.0)) }),
+    }) { mut v =>
+        v.rect("stripe", ui.Box {
+            w: .Fixed { pt: 64.0 },
+            h: .Fill,
+            style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x314366u32, 1.0)) }),
+        })
+        v.rect("base_glass", ui.Box {
+            w: .Fixed { pt: 120.0 },
+            h: .Fixed { pt: 48.0 },
+            style: v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x181A1Fu32, 0.70)),
+                border: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.14)),
+                border_w: 1.0,
+                corners: .Rounded,
+                radius: 8.0,
+                frost: 0.5,
+                glass: .LiquidDark,
+            }),
+        })
+        v.identify("base_glass")
+        v.canvas_static("srgb_ic", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle {
+                width: 1.26875,
+                ink: ui.Color.from_rgb(0xD8DEE9u32, 1.0),
+                caps: ui.CAP_ROUND | ui.canvas.STROKE_SRGB,
+            }
+            c.line(ui.canvas.Pt.new(2.9164, 7.0), ui.canvas.Pt.new(11.0828, 7.0), st)
+            c.line(ui.canvas.Pt.new(7.0, 2.9164), ui.canvas.Pt.new(7.0, 11.0828), st)
+        }
+        v.icon_mark("plus")
+    }
+}
+
+test "base-pass Glass.LiquidDark and STROKE_SRGB render cleanly with non-overlay paint order" {
+    provide { ui.WindowHost } {
+        assert !ui.host_capabilities().is_empty()
+        let sh = ui.Window.open(160.0, 80.0, "liq-srgb", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        assert sh.is_open()
+        defer sh.close()
+        let w = ui.Scene.open<SeMsg>(256u64, 160.0, 80.0)
+        w.prefer(.Instant)
+        let s: u64 = 0u64
+        let kind = w.step_host_with(s, mut sh, draw_base_liquid_and_srgb)
+        let _ = sh.present_offscreen_masked(mut w, kind, false, ui.PassMask.Full)
+        let js = match ui.export_scene_json_with_host(w, sh, 2.0, 0.0, true, []) {
+            .Ok(v) => v
+            .Err(e) => { assert false; e }
+        }
+        assert js.contains("\"key\":\"base_glass\"")
+        assert js.contains("\"hasBackdropFilter\":true")
+        assert !js.contains("\"z\":1000")
+    }
+}

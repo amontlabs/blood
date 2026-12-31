@@ -126,6 +126,21 @@ _Static_assert(offsetof(TextContext, sel_end) == 36, "TextContext.sel_end: offse
 _Static_assert(offsetof(TextContext, face) == 40, "TextContext.face: offset");
 _Static_assert(offsetof(TextContext, flags) == 44, "TextContext.flags: offset");
 
+typedef struct WrappedSpan {
+    uint32_t byte_lo;
+    uint32_t trim_hi;
+    uint32_t byte_hi;
+    float width;
+    uint32_t dir;
+} WrappedSpan;
+_Static_assert(sizeof(WrappedSpan) == 20, "WrappedSpan: size");
+_Static_assert(_Alignof(WrappedSpan) == 4, "WrappedSpan: align");
+_Static_assert(offsetof(WrappedSpan, byte_lo) == 0, "WrappedSpan.byte_lo: offset");
+_Static_assert(offsetof(WrappedSpan, trim_hi) == 4, "WrappedSpan.trim_hi: offset");
+_Static_assert(offsetof(WrappedSpan, byte_hi) == 8, "WrappedSpan.byte_hi: offset");
+_Static_assert(offsetof(WrappedSpan, width) == 12, "WrappedSpan.width: offset");
+_Static_assert(offsetof(WrappedSpan, dir) == 16, "WrappedSpan.dir: offset");
+
 typedef DisplayMetrics UiDisplayMetrics;
 typedef A11yNode UiA11yNode;
 typedef ImeCursor UiImeCursor;
@@ -163,6 +178,7 @@ extern uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text_ptr, u
 extern uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text_ptr, uint64_t text_len);
 extern float blood_ui_measure_text(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, float size_pt, uint64_t weight, const uint8_t *family_ptr, uint64_t family_len);
+extern uint64_t blood_ui_wrap_text(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, float size_pt, uint64_t face, float width, uint64_t limit, WrappedSpan *lines_ptr, uint64_t lines_len, float *widest_ptr, uint64_t widest_len);
 extern uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, float *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_image(uint64_t host, uint64_t id, const uint8_t *rgba_ptr, uint64_t rgba_len, uint64_t w, uint64_t h);
 extern uint64_t blood_ui_image_release(uint64_t host, uint64_t id);

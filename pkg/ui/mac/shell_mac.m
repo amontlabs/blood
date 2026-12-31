@@ -6512,6 +6512,23 @@ float blood_ui_measure_text(
     return w;
 }
 
+uint64_t blood_ui_wrap_text(
+    uint64_t host,
+    const uint8_t *text, uint64_t text_len,
+    float size_pt,
+    uint64_t face,
+    float width,
+    uint64_t limit,
+    WrappedSpan *lines, uint64_t cap,
+    float *widest, uint64_t widest_cap
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal) return 0;
+    @autoreleasepool {
+        return ui_metal_wrap_text(s->metal, text, text_len, size_pt, face, width, limit, lines, cap, widest, widest_cap);
+    }
+}
+
 uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal || !out || out_cap < 4u || face > UINT32_MAX) return 0;

@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 61
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 66
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiTextContext, UiLiveEventFn, and all 65 blood_ui_*
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiTextContext, UiLiveEventFn, and all 66 blood_ui_*
 // prototypes come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -288,7 +288,7 @@
 #define UI_CAP_IME               (1uLL << 14)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (65 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (66 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -303,6 +303,9 @@
 //   or invalid host with 0; returns 1 when applied or headless, 0 when unsupported, e.g. Linux X11/Wayland).
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
+// - blood_ui_wrap_text: the lines the host draws text on in a box width points wide. Returns how many
+//   there are, at most limit when that is not 0, fills lines with as many as fit, and widest[0] with
+//   the width they need. 0 = Blood breaks the text itself (Linux/Windows/Android, empty text, no width).
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
 //   returns slots written, 0 if none.
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.

@@ -3703,6 +3703,15 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
     return 0uLL;
 }
 
+// text_win.c wraps at spaces, by the rule of HostText.wrap: 0 leaves the breaking to that.
+uint64_t blood_ui_wrap_text(uint64_t host, const uint8_t *text, uint64_t len, float size_pt, uint64_t face,
+                            float width, uint64_t limit, WrappedSpan *lines, uint64_t cap,
+                            float *widest, uint64_t widest_cap) {
+    (void)host; (void)text; (void)len; (void)size_pt; (void)face; (void)width; (void)limit;
+    (void)lines; (void)cap; (void)widest; (void)widest_cap;
+    return 0uLL;
+}
+
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     return ui_win_clipboard_get_utf8(host, out, cap);
 }

@@ -5,9 +5,8 @@
 /// corner radii as the shaders cut them to its box, and `hasBackdropFilter` only where something
 /// under it is blurred. What a style declares but never shows is not reported: the fill, border and
 /// corners of a text, canvas, icon or native view leaf, and the fill under a gradient. Text reports
-/// the lines the layout wraps it to, or the width it is cut to; those lines break at spaces, while
-/// CoreText may also break a drawn one after a hyphen or a slash, and so need fewer. Nodes that left
-/// the tree and still fade out are not part of the scene.
+/// the lines it is drawn on or the width it is cut to, and as `truncated` whether its box leaves some
+/// of it out. Nodes that left the tree and still fade out are not part of the scene.
 ///
 /// Mirrors the kept-node normalization rule, single-icon ownership, multiplicative paintedOpacity,
 /// ancestor clip intersection (`ui.engine.clip_to`), real hit-testing (`Scene.pick`), real host
@@ -421,7 +420,7 @@ priv service SeTextMetrics {
     fn metrics(font: ui.Font) -> Option<ui.FontMetrics>
     /// Distance from the start of `run` to each of the byte offsets `stops`, as shaped together.
     fn offsets(font: ui.Font, run: [u8], stops: [u64], mut xs: [f32]) -> bool
-    /// Collects the lines `run` wraps to at `width`, and returns their height.
+    /// Collects the lines `run` wraps to at `width`, as wide as they are drawn, and returns their height.
     fn wrap(font: ui.Font, run: Vec<u8>, width: f32, mut lines: Vec<ui.engine.WrappedSpan>) -> f32
 }
 
@@ -434,7 +433,12 @@ priv layer SeTextMetrics.Offline: SeTextMetrics {
     fn wrap(font: ui.Font, run: Vec<u8>, width: f32, mut lines: Vec<ui.engine.WrappedSpan>) -> f32 {
         let space: Vec<u8> = [32u8]
         provide { ui.engine.NoHostText } {
-            ui.engine.wrap_lines_text_system(ui.OutlineText {}, font, run, space, 0u32, run.len().to_u32(), width, 0u64, mut lines)
+            let room = (width.to_f64() + SE_BOX_SLACK).to_f32()
+            ui.engine.wrap_lines_text_system(ui.OutlineText {}, font, run, space, 0u32, run.len().to_u32(), room, 0u64, mut lines)
+        }
+        for line in mut lines {
+            let shown = run.view_of()[line.byte_lo.to_u64()..line.trim_hi.to_u64()]
+            line.width = ui.engine.host_fallback_width(ui.OutlineText {}.advance, font.effective_scale(), shown)
         }
         ui.OutlineText {}.line * font.effective_scale()
     }
@@ -476,16 +480,17 @@ priv struct SeTextLayout {
     baseline: f32
     /// Width of the widest line, without the white space around it.
     advance: f32
-    /// Where each line after the first starts, in bytes of the trimmed text.
+    /// How many lines show, from the first one with text on it.
+    lines: u64
+    /// Where each of them after the first starts, in bytes of the trimmed text.
     breaks: Vec<u64>
+    /// Some of the text does not show: lines the box has no room for, or what an ellipsis stands for.
+    truncated: bool
 }
 
-/// How far a line may run past its box, in points, before CoreText wraps it: enough for the
-/// rounding of a box that was sized to its text.
+/// How far a line may run past its box, in points, before a headless layout wraps it: enough for
+/// the rounding of a box that was sized to its text.
 priv const SE_BOX_SLACK: f64 = 0.00015
-
-/// How far a line may stick out of the bottom of its box, in points, and still show.
-priv const SE_LINE_OVERHANG: f64 = 0.5
 
 /// Width of `run` on one line, refusing the zero a host answers when it cannot measure text.
 priv fn se_measure(font: ui.Font, run: str, node: u64) -> Result<f32, str> needs { SeTextMetrics } {
@@ -551,26 +556,31 @@ priv fn se_lay_out_text<Msg>(w: ui.Scene<Msg>, i: u64, text: str, font: ui.Font)
     if !one_line && ui.engine.text_run_is_wrapped(0u8, drawn_pt, tr.h) {
         let run: Vec<u8> = []
         std.buf.push_str(mut run.items, text)
-        let lines: Vec<ui.engine.WrappedSpan> = []
-        let line_h = SeTextMetrics.wrap(font, run, (width.to_f64() + SE_BOX_SLACK).to_f32(), mut lines)
-        let room = if line_h > 0.0 { ((tr.h.to_f64() + SE_LINE_OVERHANG) / line_h.to_f64()).to_u64() } else { 1u64 }
+        let spans: Vec<ui.engine.WrappedSpan> = []
+        let line_h = SeTextMetrics.wrap(font, run, width, mut spans)
+        let room = ui.engine.lines_shown(tr.h, line_h)
         let start = text.len() - text.trim_start().len()
         let end = text.trim_end().len()
         let advance: f32 = 0.0
-        let shown = false
-        for k in 0u64..lines.len() {
-            let lo = lines[k].byte_lo.to_u64()
-            // Only the lines that fit the box show, and blank ones around the text are not part of it.
-            if lo >= end || (shown && k >= room) { break }
-            if lines[k].byte_hi.to_u64() <= start { continue }
-            if shown { breaks.push(lo - start) }
-            shown = true
-            let hi = std.num.min<u64>(lines[k].trim_hi.to_u64(), end)
-            if hi > lo { advance = std.num.max<f32>(advance, se_measure(font, text[lo..hi].trim(), i)?) }
+        let lines: u64 = 0u64
+        let truncated = false
+        for k in 0u64..spans.len() {
+            let lo = spans[k].byte_lo.to_u64()
+            // Blank lines around the text take up room, but are not part of it.
+            if lo >= end { break }
+            if k >= room { truncated = true; break }
+            if spans[k].byte_hi.to_u64() <= start { continue }
+            if lines > 0u64 { breaks.push(lo - start) }
+            lines += 1u64
+            let hi = spans[k].trim_hi.to_u64()
+            let line = text[lo..std.num.max<u64>(lo, std.num.min<u64>(hi, end))].trim()
+            let own = if line.len() == hi - lo { spans[k].width } else { se_measure(font, line, i)? }
+            advance = std.num.max<f32>(advance, own)
         }
-        return .Ok(SeTextLayout { baseline, advance, breaks })
+        return .Ok(SeTextLayout { baseline, advance, lines, breaks, truncated })
     }
     let line = text
+    let truncated = false
     if !field {
         for c in s.text_cuts {
             let (head_len, tail_len) = (c.span.prefix_len.to_u64(), c.span.suffix_len.to_u64())
@@ -578,15 +588,19 @@ priv fn se_lay_out_text<Msg>(w: ui.Scene<Msg>, i: u64, text: str, font: ui.Font)
             let head = text[0u64..head_len]
             let tail = text[text.len() - tail_len..text.len()]
             line = if c.span.ellipsis { "${head}…${tail}" } else { "${head}${tail}" }
+            // Layout also leaves out white space that has no room, which hides none of the text.
+            let hidden: [u8] = text[head_len..text.len() - tail_len]
+            truncated = ui.engine.trimmed_len(hidden) > 0u64
         }
     }
     // The host cuts a line more than a point too long, in any box with room for more than the dots.
     let advance = if !field && width > 20.0 && se_measure(font, line, i)? > width + 1.0 {
+        truncated = true
         se_cut_width(font, line, width, i)?
     } else {
         se_measure(font, line.trim(), i)?
     }
-    .Ok(SeTextLayout { baseline, advance, breaks })
+    .Ok(SeTextLayout { baseline, advance, lines: 1u64, breaks, truncated })
 }
 
 priv fn se_export_impl<Msg>(
@@ -902,7 +916,7 @@ priv fn se_export_impl<Msg>(
             out.push_str(",\"advance\":")
             se_push_f2(mut out, laid.advance)
             out.push_str(",\"lines\":")
-            out.push_u64(laid.breaks.len() + 1u64)
+            out.push_u64(laid.lines)
             out.push_str(",\"lineBreaks\":[")
             let bi: u64 = 0u64
             while bi < laid.breaks.len() {
@@ -910,9 +924,11 @@ priv fn se_export_impl<Msg>(
                 out.push_u64(laid.breaks[bi])
                 bi += 1u64
             }
-            out.push_str("]}")
+            out.push_str("],\"truncated\":")
+            out.push_str(if laid.truncated { "true" } else { "false" })
+            out.push_byte('}')
         } else {
-            out.push_str("],\"font\":\"\",\"size\":0.00,\"weight\":0,\"baseline\":0.00,\"advance\":0.00,\"lines\":0,\"lineBreaks\":[]}")
+            out.push_str("],\"font\":\"\",\"size\":0.00,\"weight\":0,\"baseline\":0.00,\"advance\":0.00,\"lines\":0,\"lineBreaks\":[],\"truncated\":false}")
         }
 
         out.push_str(",\"icon\":")

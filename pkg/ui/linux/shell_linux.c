@@ -2778,3 +2778,12 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
     (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
     return 0uLL;
 }
+
+// text_linux.c wraps at spaces, by the rule of HostText.wrap: 0 leaves the breaking to that.
+uint64_t blood_ui_wrap_text(uint64_t host, const uint8_t *text, uint64_t len, float size_pt, uint64_t face,
+                            float width, uint64_t limit, WrappedSpan *lines, uint64_t cap,
+                            float *widest, uint64_t widest_cap) {
+    (void)host; (void)text; (void)len; (void)size_pt; (void)face; (void)width; (void)limit;
+    (void)lines; (void)cap; (void)widest; (void)widest_cap;
+    return 0uLL;
+}

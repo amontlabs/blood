@@ -263,6 +263,17 @@ pub const RUN_WRAP_HEIGHT_RATIO: f32 = 2.2
 pub fn text_run_is_wrapped(align: u8, size_pt: f32, rect_h: f32) -> bool {
     (align & RUN_TRIM_CAP) == 0u8 && std.f32.is_finite(rect_h) && rect_h > size_pt * RUN_WRAP_HEIGHT_RATIO
 }
+
+/// How many wrapped lines `line_h` points high show in a box `h` points high: those that stick out
+/// of it by half a point at most, and the first one always. Hosts draw no others.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn lines_shown(h: f32, line_h: f32) -> u64 {
+    let fit = (h.to_f64() + 0.5) / line_h.to_f64()
+    // A text has at most `u32.MAX` bytes, and no more lines than that.
+    if fit > 1.0 { std.num.min<f64>(fit, std.u32.MAX.to_f64()).to_u64() } else { 1u64 }
+}
+
 /// Bit 3 in `TextRun.align`: when set (always paired with `RUN_CLIP_INDEX`), `clip` lane 0 holds
 /// the bit-cast `u32` clip slot (`0..fb_cn`, or `NO_CLIP` when unclipped) and lane 1 holds the
 /// bit-cast `u32` draw band (`0..=255`). Matches `UI_RUN_BANDED` in `ui_clips.h`.

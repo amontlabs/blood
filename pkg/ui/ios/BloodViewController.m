@@ -98,6 +98,11 @@ float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, 
     return ui_metal_measure_text(surface(h).renderer, p, n, pt, (uint32_t)weight, family, len);
 }
 
+uint64_t blood_ui_wrap_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, uint64_t face, float width,
+                            uint64_t limit, WrappedSpan *lines, uint64_t cap, float *widest, uint64_t widest_cap) {
+    return ui_metal_wrap_text(surface(h).renderer, p, n, pt, face, width, limit, lines, cap, widest, widest_cap);
+}
+
 uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
     BloodSurface *s = surface(h);
     if (!s || !s.renderer || !out || out_cap < 4u || face > UINT32_MAX) return 0;

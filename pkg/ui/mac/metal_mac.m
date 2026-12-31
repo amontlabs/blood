@@ -90,7 +90,20 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define FONT_CACHE_SIZE        256
 #define WIDTH_CACHE_SIZE  4096
 #define WIDTH_MAX_BYTES   96
-#define CTFRAME_CACHE_SIZE 128
+// Wrapped paragraphs are kept for reuse until they take about WRAP_KEEP_BYTES, and those of the
+// last two frames for longer. Laying text out draws no frame: each WRAP_FRESH_BYTES of it count as
+// one, enough for a layout of thousands of paragraphs to find them all again in the next.
+#define WRAP_BUCKETS      1024u
+#define WRAP_KEEP_BYTES   (8uLL << 20)
+#define WRAP_FRESH_BYTES  (64uLL << 20)
+// What Core Text takes for Latin text: a typesetter for each byte of it, and a line. Chinese and
+// Arabic take up to four times that.
+#define WRAP_TEXT_COST    38uLL
+#define WRAP_LINE_COST    1536uLL
+#define WRAP_ENTRY_COST   1024uLL
+// How far past its box a line may run before it breaks, in points. A box that hugs its text gets
+// its width through a chain of float sums, which lose more than the 0.0002 pt Core Text allows.
+#define WRAP_FIT_SLACK    0.005
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES       256
 // TextRun.face slots 0..6 are the system faces; from FACE_USER on an app registers its own.
@@ -140,20 +153,42 @@ typedef struct {
     uint8_t  bytes[WIDTH_MAX_BYTES];
 } WidthCacheEntry;
 
-// Multiline CoreText frames, keyed by text bytes and layout box. Retained frames keep their
-// lines; a hit skips attributed-string, paragraph-style and framesetter construction entirely.
 typedef struct {
-    uint64_t hash;
-    uint64_t width_milli;
-    uint64_t height_milli;
-    uint64_t last_use;
+    WrappedSpan span;
+    float full;           // The narrowest box that breaks the text here, `width` at most.
+    double ascent;        // Of the tallest font on the line.
+    double descent;
+} WrapLine;
+
+// A text at one size and face, broken into the lines it has in a box of one width. Layout,
+// selection and the scene exporter read these lines and the painter draws them, so a box is never
+// sized for other lines than the ones it shows. The typesetter is most of the cost: entries that
+// differ only in width share it.
+typedef struct WrapEntry {
+    struct WrapEntry *next; // In the same bucket.
+    uint64_t hash;        // text_hash, which leaves out the width.
+    uint64_t epoch;       // Value of wrap_epoch at the last use.
+    uint64_t cost;        // Rough bytes held.
+    uint8_t *text;        // Owned copy of `len` bytes.
     uint32_t len;
     uint16_t size_milli;
     uint8_t  face;
-    bool     used;
-    uint8_t *text;
-    CTFrameRef frame;
-} CTFrameCacheEntry;
+    bool     has_rtl;     // Some character reads right to left.
+    bool     bidi;        // Some character of the paragraph of the line at `at` does.
+    bool     rtl;         // That paragraph starts at the right.
+    bool     whole;       // `rows` has every line, not only as many as were asked for.
+    float    trak;        // Points of tracking after each letter.
+    float    width;
+    uint32_t at;          // Where the next line starts, in bytes and in UTF-16 units.
+    CFIndex  unit;
+    uint32_t para_end;    // Byte past the paragraph of the line at `at`.
+    CFAttributedStringRef str;
+    CTTypesetterRef setter; // Of `str`.
+    CFDataRef breaks;     // A bit for each UTF-16 unit that Unicode lets a line start with.
+    CFMutableArrayRef lines; // A CTLine for each row, but for the blank one after a last hard break.
+    WrapLine *rows;
+    uint32_t count, cap;
+} WrapEntry;
 
 // Render-thread only. A shaped CTLine can move, recolor, realign and clip every frame without
 // asking Core Text to lay the same label out again. 1024 sets x 4 ways (4096 lines), keyed by
@@ -399,7 +434,7 @@ enum {
 
 typedef struct {
     uint32_t base_cand, ov_cand, base_runs, ov_runs;
-    uint32_t line_builds, frame_builds;
+    uint32_t line_builds, wrap_builds;
 } UiMetalTraceFrameCur;
 
 typedef struct {
@@ -412,7 +447,7 @@ typedef struct {
     uint32_t drops;
     uint32_t ph[TRACE_PH_COUNT][UI_METAL_TRACE_CAP];
     uint64_t base_cand, ov_cand, base_runs, ov_runs;
-    uint64_t emitted_glyphs, line_builds, frame_builds;
+    uint64_t emitted_glyphs, line_builds, wrap_builds;
     uint64_t sync_tx, sync_flush;
     uint32_t sync_flush_n;
     uint32_t sync_us[UI_METAL_TRACE_CAP];
@@ -473,7 +508,6 @@ struct UiMetal {
     bool                       used_metallib;
     uint64_t                   instance_grows;
     uint64_t                   glyph_uploads;
-    uint64_t                   txb_frame_builds;
     uint64_t                   txb_raster_grows;
     uint64_t                   label_builds;
     uint64_t                   label_trunc_builds;
@@ -559,9 +593,16 @@ struct UiMetal {
     // different threads. calloc leaves both locks at OS_UNFAIR_LOCK_INIT.
     os_unfair_lock             font_mu;
     uint64_t                   width_gen;
-    CTFrameCacheEntry          txb_frames[CTFRAME_CACHE_SIZE];
-    uint64_t                   txb_frame_clock;
-    os_unfair_lock             txb_frame_mu;
+    // Guards the wraps. Held while their lines are broken and while they are drawn, as Core Text's
+    // objects belong to one thread at a time. Taken before font_mu, never after it.
+    os_unfair_lock             wrap_mu;
+    WrapEntry                 *wraps[WRAP_BUCKETS];
+    uint64_t                   wrap_bytes;  // Rough bytes all entries hold,
+    uint64_t                   wrap_fresh;  // and those added since the last epoch.
+    uint64_t                   wrap_epoch;  // Goes up with every frame that draws text.
+    uint64_t                   wrap_swept;  // Epoch of the last sweep.
+    uint64_t                   wrap_builds; // How often a paragraph had to be broken into lines.
+    CFStringTokenizerRef       wrap_words;  // Kept: opening one takes longer than a short text does.
     uint32_t                   font_count;
     uint64_t                   font_clock;
     FontIdEntry                font_ids[FONT_ID_CAP];
@@ -762,7 +803,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
         "ov_drawable_us=%u/%u/%u/%u encode_commit_us=%u/%u/%u/%u sched_us=%u/%u/%u/%u "
         "offscreen_us=%u/%u/%u/%u base_cand=%llu overlay_cand=%llu "
         "base_runs=%llu overlay_runs=%llu emitted_glyphs=%llu "
-        "line_builds=%llu frame_builds=%llu "
+        "line_builds=%llu wrap_builds=%llu "
         "sync_tx=%llu sync_flush=%llu sync_reasons=%llu/%llu/%llu/%llu/%llu "
         "sync_tx_us=%u/%u/%u/%u%s\n",
         (unsigned long long)t->win_id, (unsigned long long)t->seq, bi, b->n, b->drops,
@@ -779,7 +820,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
         (unsigned long long)b->base_cand, (unsigned long long)b->ov_cand,
         (unsigned long long)b->base_runs, (unsigned long long)b->ov_runs,
         (unsigned long long)b->emitted_glyphs,
-        (unsigned long long)b->line_builds, (unsigned long long)b->frame_builds,
+        (unsigned long long)b->line_builds, (unsigned long long)b->wrap_builds,
         (unsigned long long)b->sync_tx, (unsigned long long)b->sync_flush,
         (unsigned long long)b->sync_reasons[0], (unsigned long long)b->sync_reasons[1],
         (unsigned long long)b->sync_reasons[2], (unsigned long long)b->sync_reasons[3],
@@ -795,7 +836,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
     b->n = 0u;
     b->drops = 0u;
     b->base_cand = b->ov_cand = b->base_runs = b->ov_runs = 0uLL;
-    b->emitted_glyphs = b->line_builds = b->frame_builds = 0uLL;
+    b->emitted_glyphs = b->line_builds = b->wrap_builds = 0uLL;
     b->sync_tx = b->sync_flush = 0uLL;
     b->sync_flush_n = 0u;
     memset(b->sync_reasons, 0, sizeof(b->sync_reasons));
@@ -820,7 +861,7 @@ static void trace_record_frame(UiMetal *m, bool use_offscreen, bool dropped, boo
     b->ov_runs += t->cur.ov_runs;
     b->emitted_glyphs += f->emitted_glyphs;
     b->line_builds += t->cur.line_builds;
-    b->frame_builds += t->cur.frame_builds;
+    b->wrap_builds += t->cur.wrap_builds;
     // Defer interval flush on sync_tx (even at interval == UI_METAL_TRACE_CAP) when the bucket
     // matches ui_metal_trace_sync_tx so its finalizer records the tx in the same batch and flushes.
     const bool defer_sync = sync_tx && bi == (m->headless ? 1u : 0u);
@@ -1178,16 +1219,31 @@ static CTFontRef copy_font(UiMetal *m, uint16_t size_milli, uint8_t face) {
     return copy_font_with_meta(m, size_milli, face, NULL, NULL);
 }
 
-// Releases every cached multiline frame and drops its text copies.
-static void txb_frame_cache_clear(UiMetal *m) {
+static void wrap_entry_free(WrapEntry *e) {
+    if (e->lines) CFRelease(e->lines);
+    if (e->str) CFRelease(e->str);
+    if (e->setter) CFRelease(e->setter);
+    if (e->breaks) CFRelease(e->breaks);
+    free(e->rows);
+    free(e->text);
+    free(e);
+}
+
+// Forgets every wrapped paragraph.
+static void wrap_cache_clear(UiMetal *m) {
     if (!m) return;
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    for (uint32_t i = 0; i < CTFRAME_CACHE_SIZE; i++) {
-        if (m->txb_frames[i].frame) CFRelease(m->txb_frames[i].frame);
-        if (m->txb_frames[i].text) free(m->txb_frames[i].text);
-        m->txb_frames[i] = (CTFrameCacheEntry){ 0 };
+    os_unfair_lock_lock(&m->wrap_mu);
+    for (uint32_t i = 0; i < WRAP_BUCKETS; i++) {
+        WrapEntry *e = m->wraps[i];
+        m->wraps[i] = NULL;
+        while (e) {
+            WrapEntry *next = e->next;
+            wrap_entry_free(e);
+            e = next;
+        }
     }
-    os_unfair_lock_unlock(&m->txb_frame_mu);
+    m->wrap_bytes = m->wrap_fresh = 0uLL;
+    os_unfair_lock_unlock(&m->wrap_mu);
 }
 
 // Caller holds font_mu. Drops every cached CTFontRef built from slot `face`.
@@ -1204,10 +1260,10 @@ static void evict_cached_fonts_locked(UiMetal *m, uint8_t face) {
     m->font_count = kept;
 }
 
-// Clears shaped frame/width caches and schedules a glyph-atlas/label/cp_glyph reset next frame.
+// Clears the wrapped paragraphs and measured widths and schedules a glyph-atlas/label/cp_glyph reset next frame.
 // Caller must not hold font_mu.
 static void invalidate_face_caches(UiMetal *m) {
-    txb_frame_cache_clear(m);
+    wrap_cache_clear(m);
     os_unfair_lock_lock(&m->width_mu);
     memset(m->width_cache, 0, sizeof(m->width_cache));
     m->width_gen++;
@@ -1216,7 +1272,7 @@ static void invalidate_face_caches(UiMetal *m) {
 }
 
 // Atomically swaps slot `face`'s descriptor and drops every cached face made from `face` inside
-// `font_mu`, then clears cached frames/widths and marks the glyph atlas for reset next frame.
+// `font_mu`, then clears wrapped paragraphs and widths and marks the glyph atlas for reset next frame.
 // Preserves the slot's features, tracking and metric snapping when `desc != NULL`; clears them
 // when `desc == NULL` (failed rebind resetting the slot to the fallback system face).
 static void replace_face(UiMetal *m, uint8_t face, CTFontDescriptorRef desc) {
@@ -1441,75 +1497,6 @@ static inline uint64_t fnv1a_bytes(const uint8_t *bytes, uint32_t len) {
         h = (h ^ bytes[i]) * 1099511628211uLL;
     }
     return h == 0 ? 1uLL : h;
-}
-
-static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_milli,
-                               uint8_t face, uint64_t width_milli, uint64_t height_milli) {
-    uint64_t h = fnv1a_bytes(text, len);
-    h = (h ^ (uint64_t)len) * 1099511628211uLL;
-    h = (h ^ size_milli) * 1099511628211uLL;
-    h = (h ^ face) * 1099511628211uLL;
-    h = (h ^ width_milli) * 1099511628211uLL;
-    h = (h ^ height_milli) * 1099511628211uLL;
-    return h;
-}
-
-// Returns a retained cached frame for the exact key, or NULL. Four-slot linear probing keeps
-// lookups bounded while avoiding direct-map thrash between two nearby labels.
-static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                         uint16_t size_milli, uint8_t face,
-                                         uint64_t width_milli, uint64_t height_milli) {
-    if (!m || !text || len == 0) return NULL;
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
-    uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
-    CTFrameRef found = NULL;
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    for (uint32_t i = 0; i < 4; i++) {
-        CTFrameCacheEntry *e = &m->txb_frames[(base + i) & (CTFRAME_CACHE_SIZE - 1)];
-        if (!e->used) break;
-        if (e->hash == h && e->len == len && e->size_milli == size_milli && e->face == face &&
-            e->width_milli == width_milli && e->height_milli == height_milli &&
-            e->frame && e->text && memcmp(e->text, text, len) == 0) {
-            e->last_use = ++m->txb_frame_clock;
-            found = (CTFrameRef)CFRetain(e->frame);
-            break;
-        }
-    }
-    os_unfair_lock_unlock(&m->txb_frame_mu);
-    return found;
-}
-
-// Stores a retained frame and a full copy of its text, evicting the coldest probed entry when
-// the four-slot window is full. Copy failure simply skips caching; rendering still proceeds.
-static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
-                                  uint16_t size_milli, uint8_t face,
-                                  uint64_t width_milli, uint64_t height_milli,
-                                  CTFrameRef frame) {
-    if (!m || !text || len == 0 || !frame) return;
-    uint8_t *copy = malloc(len);
-    if (!copy) return;
-    memcpy(copy, text, len);
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
-    uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    uint32_t slot = base;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0; i < 4; i++) {
-        uint32_t at = (base + i) & (CTFRAME_CACHE_SIZE - 1);
-        CTFrameCacheEntry *e = &m->txb_frames[at];
-        if (!e->used) { slot = at; break; }
-        if (e->last_use < oldest) { oldest = e->last_use; slot = at; }
-    }
-    CTFrameCacheEntry *dst = &m->txb_frames[slot];
-    if (dst->frame) CFRelease(dst->frame);
-    if (dst->text) free(dst->text);
-    CFRetain(frame);
-    *dst = (CTFrameCacheEntry){
-        .hash = h, .width_milli = width_milli, .height_milli = height_milli,
-        .last_use = ++m->txb_frame_clock, .len = len, .size_milli = size_milli,
-        .face = face, .used = true, .text = copy, .frame = frame,
-    };
-    os_unfair_lock_unlock(&m->txb_frame_mu);
 }
 
 typedef struct {
@@ -1993,6 +1980,352 @@ float ui_metal_measure_text(
     return out_pt;
 }
 
+// The scalar at s[*i], and moves *i past it. `s` is UTF-8 that Core Foundation accepted.
+static uint32_t utf8_next(const uint8_t *s, uint32_t len, uint32_t *i) {
+    uint8_t lead = s[(*i)++];
+    if (lead < 0x80u) return lead;
+    uint32_t more = lead < 0xE0u ? 1u : lead < 0xF0u ? 2u : 3u;
+    uint32_t cp = lead & (0x3Fu >> more);
+    for (; more > 0u && *i < len; more--) cp = (cp << 6) | (s[(*i)++] & 0x3Fu);
+    return cp;
+}
+
+// White space that hangs out of the end of a line. No-break spaces stay with their words.
+static bool is_white(uint32_t cp) {
+    if (cp < 0x80u) return cp == ' ' || (cp >= '\t' && cp <= '\r');
+    if (cp == 0xA0u || cp == 0x2007u || cp == 0x202Fu) return false;
+    return CFCharacterSetIsLongCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline), cp);
+}
+
+// A new paragraph starts after these: its own first letters choose its direction.
+static bool ends_paragraph(uint32_t cp) {
+    return cp == '\n' || cp == '\r' || cp == 0x85u || cp == 0x2029u;
+}
+
+// A new line starts after these at any width: vertical tabs, form feeds and U+2028 break a line
+// without ending its paragraph.
+static bool is_hard_break(uint32_t cp) {
+    return ends_paragraph(cp) || cp == '\v' || cp == '\f' || cp == 0x2028u;
+}
+
+// Letters of the right-to-left blocks, the mark that stands for one, and the controls that make
+// other letters read that way.
+static bool is_rtl(uint32_t cp) {
+    return (cp >= 0x590u && cp <= 0x8FFu) || cp == 0x200Fu || cp == 0x202Bu || cp == 0x202Eu || cp == 0x2067u ||
+        (cp >= 0xFB1Du && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFFu) ||
+        (cp >= 0x10800u && cp <= 0x10FFFu) || (cp >= 0x1E800u && cp <= 0x1EFFFu);
+}
+
+// Finds where the paragraph that starts at e->at ends, and which way it reads.
+static void wrap_paragraph(UiMetal *m, WrapEntry *e) {
+    e->para_end = e->len;
+    e->bidi = e->rtl = false;
+    if (!e->has_rtl) return;
+    for (uint32_t i = e->at; i < e->len; ) {
+        uint32_t cp = utf8_next(e->text, e->len, &i);
+        e->bidi = e->bidi || is_rtl(cp);
+        if (ends_paragraph(cp)) { e->para_end = i; break; }
+    }
+    if (!e->bidi) return;
+    uint32_t len = e->para_end - e->at;
+    CTFontRef font = copy_font(m, e->size_milli, e->face);
+    NSString *string = [[NSString alloc] initWithBytes:e->text + e->at length:len encoding:NSUTF8StringEncoding];
+    if (font && string) (void)ui_ct_line_base_rtl(e->text + e->at, len, string, font, &e->rtl);
+    if (font) CFRelease(font);
+}
+
+// Where a line ends, counted from its start: in UTF-16 units for Core Text, and as a byte of the text.
+typedef struct {
+    CFIndex  units, shown;    // The line, and the part of it up to the white space it ends in.
+    uint32_t at, shown_at;
+    bool     hard;            // A hard break ends it.
+    bool     blank;           // It ends in more white space than that.
+} LineEnd;
+
+// Where the next line of `e` ends when it may be `ask` points wide: at the last place Unicode lets
+// the text break, or after the last space, and within a word that alone is wider. Unicode keeps a
+// "/", "." or "!" on the line of the space before it; browsers do not, and neither do the other hosts.
+static LineEnd wrap_end(const WrapEntry *e, double ask) {
+    CFIndex fit = CTTypesetterSuggestClusterBreak(e->setter, e->unit, ask);
+    const uint8_t *breaks = CFDataGetBytePtr(e->breaks);
+    LineEnd end = { 0 }, now = { .at = e->at, .shown_at = e->at }, cut = { 0 };
+    bool white = false;
+    while (now.at < e->len && !now.hard && now.shown <= fit) {
+        uint32_t at = now.at;
+        uint32_t cp = utf8_next(e->text, e->len, &at);
+        CFIndex unit = e->unit + now.units;
+        bool space = is_white(cp);
+        // White space never starts a line: it hangs out of the one before.
+        if (!space && now.units > 0 && (white || (breaks[unit >> 3] >> (unit & 7) & 1u))) end = now;
+        if (now.units == fit) cut = now;
+        white = space;
+        now.units += cp > 0xFFFFu ? 2 : 1;
+        now.at = at;
+        now.hard = is_hard_break(cp) && !(cp == '\r' && at < e->len && e->text[at] == '\n');
+        now.blank = space && (now.blank || !is_hard_break(cp));
+        if (!space) { now.shown = now.units; now.shown_at = at; }
+    }
+    if (now.shown <= fit) return now;
+    return end.units > 0 ? end : cut.units > 0 ? cut : now;
+}
+
+// Whether a break at byte `at` parts two characters without white space between them.
+static bool parts_run(const WrapEntry *e, uint32_t at) {
+    if (at == 0u || at >= e->len) return false;
+    uint32_t i = at;
+    do i--; while (i > 0u && (e->text[i] & 0xC0u) == 0x80u);
+    return !is_white(utf8_next(e->text, e->len, &i));
+}
+
+// Whether the last letter of `line` has another width than on its own, for the space after it.
+// `trak` is what tracking adds to it.
+static bool ends_kerned(CTLineRef line, double trak) {
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    CFIndex n = runs ? CFArrayGetCount(runs) : 0;
+    CTRunRef run = n > 0 ? (CTRunRef)CFArrayGetValueAtIndex(runs, n - 1) : NULL;
+    CFIndex glyphs = run ? CTRunGetGlyphCount(run) : 0;
+    CTFontRef font = glyphs > 0 ? CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName) : NULL;
+    if (!font) return true;
+    CGGlyph last = 0;
+    CGSize here = CGSizeZero, own = CGSizeZero;
+    CTRunGetGlyphs(run, CFRangeMake(glyphs - 1, 1), &last);
+    CTRunGetAdvances(run, CFRangeMake(glyphs - 1, 1), &here);
+    (void)CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &last, &own, 1);
+    return fabs(here.width - own.width - trak) > 1e-4;
+}
+
+// The CTLine of the next line of `e` without the white space it ends in, which hangs out of the
+// box: its width is what shows. A line of nothing else keeps it, and shows nothing.
+static CTLineRef wrap_ctline(const WrapEntry *e, LineEnd end, double *width) {
+    CFRange part = CFRangeMake(e->unit, end.shown > 0 ? end.shown : end.units);
+    bool own = !e->bidi && (parts_run(e, e->at) || parts_run(e, end.at));
+    CTLineRef line = part.length > 0 && !own ? CTTypesetterCreateLine(e->setter, part) : NULL;
+    if (part.length > 0 && !e->bidi && (own || (line && ends_kerned(line, (double)e->trak)))) {
+        // The typesetter kerns and shapes the letters at a break for the ones on the other side of
+        // it, and so may count the line as narrower than it is. On its own it is as wide as
+        // selection and the exporter measure it. That takes longer, and is no use where letters
+        // read in both directions: those take their order from the whole paragraph.
+        if (line) CFRelease(line);
+        CFAttributedStringRef str = CFAttributedStringCreateWithSubstring(NULL, e->str, part);
+        line = str ? CTLineCreateWithAttributedString(str) : NULL;
+        if (str) CFRelease(str);
+    }
+    *width = line && end.shown > 0 ? CTLineGetTypographicBounds(line, NULL, NULL, NULL) : 0.0;
+    return line;
+}
+
+// Sets the next line of `e`: as much of the text as its box takes, or one cluster when even that is
+// wider. Fills `row` but for the direction, and `end`. NULL when Core Text gives out.
+static CTLineRef wrap_line(const WrapEntry *e, WrapLine *row, LineEnd *end) {
+    // Core Text may count the tracking after the last letter, which it never draws.
+    double box = (double)e->width, room = box + WRAP_FIT_SLACK, more = fmaxf(e->trak, 0.0f), width = 0.0;
+    *end = wrap_end(e, room + more);
+    CTLineRef line = wrap_ctline(e, *end, &width);
+    CFIndex least = line && width > room ? CTTypesetterSuggestClusterBreak(e->setter, e->unit, 0.0) : 0;
+    if (line && width > room && end->shown > least) {
+        // The line itself has the last word. Core Text leaves out negative tracking, and misjudges
+        // tabs in text that reads right to left: look for the widest line that does fit.
+        double fits = 0.0, wide = room + more;
+        while (line && wide - fits > WRAP_FIT_SLACK) {
+            double ask = (fits + wide) * 0.5;
+            LineEnd other = wrap_end(e, ask);
+            if (other.units != end->units) {
+                CFRelease(line);
+                *end = other;
+                line = wrap_ctline(e, other, &width);
+            }
+            if (width > room && end->shown > least) wide = ask; else fits = ask;
+        }
+        if (line) CFRelease(line);
+        *end = wrap_end(e, fits);
+        line = wrap_ctline(e, *end, &width);
+    }
+    if (!line) return NULL;
+    (void)CTLineGetTypographicBounds(line, &row->ascent, &row->descent, NULL);
+    row->span = (WrappedSpan){ .byte_lo = e->at, .trim_hi = end->shown_at, .byte_hi = end->at, .width = (float)width };
+    // What a box that hugs its text must keep for the line to come out the same. The space a line
+    // broke at takes no room, but the spaces before a hard break or the end do. Where Core Text needs
+    // more than the line shows, the box keeps all it has: letters that join change shape at a break
+    // inside their word, and tabs have no fixed width in text that reads right to left.
+    double full = width;
+    if (e->rtl && memchr(e->text + e->at, '\t', end->at - e->at)) {
+        full = box;
+    } else if (end->blank && (end->hard || end->at == e->len)) {
+        double all = 0.0;
+        CTLineRef spaced = wrap_ctline(e, (LineEnd){ .units = end->units, .shown = end->units, .at = end->at }, &all);
+        if (spaced) CFRelease(spaced);
+        full = fmax(width, all);
+    } else if (wrap_end(e, width + WRAP_FIT_SLACK + more).units != end->units) {
+        full = box;
+    }
+    row->full = (float)fmin(full, box);
+    return line;
+}
+
+// Breaks `e` into `limit` lines, or all of them when `limit` is 0; false when Core Text or memory
+// gives out. Caller holds wrap_mu.
+static bool wrap_break(UiMetal *m, WrapEntry *e, uint64_t limit) {
+    uint32_t had = e->count;
+    bool ok = true;
+    while (ok && !e->whole && (limit == 0u || e->count < limit)) {
+        if (e->count == e->cap) {
+            uint32_t cap = e->cap ? e->cap * 2u : 4u;
+            WrapLine *grown = realloc(e->rows, cap * sizeof(*grown));
+            if (!grown) { ok = false; break; }
+            e->rows = grown;
+            e->cap = cap;
+        }
+        WrapLine row = { .span = { .byte_lo = e->at, .trim_hi = e->at, .byte_hi = e->at } };
+        LineEnd end = { 0 };
+        // A hard break at the very end opens one more line, with nothing on it to draw.
+        if (e->at < e->len) {
+            if (e->at >= e->para_end) wrap_paragraph(m, e);
+            CTLineRef line = wrap_line(e, &row, &end);
+            if (!line) { ok = false; break; }
+            CFArrayAppendValue(e->lines, line);
+            CFRelease(line);
+            row.span.dir = e->rtl ? 2u : e->bidi ? 1u : 0u;
+            e->at = end.at;
+            e->unit += end.units;
+        }
+        e->rows[e->count++] = row;
+        e->whole = e->at == e->len && !end.hard;
+    }
+    if (e->count > had) {
+        uint64_t cost = (uint64_t)(e->count - had) * WRAP_LINE_COST;
+        e->cost += cost;
+        m->wrap_bytes += cost;
+        m->wrap_fresh += cost;
+        m->wrap_builds++;
+    }
+    return ok;
+}
+
+// The places in `str` a line may start at, as a bit for each of its UTF-16 units. Caller holds wrap_mu.
+static CFDataRef copy_breaks(UiMetal *m, CFStringRef str) {
+    CFRange all = CFRangeMake(0, CFStringGetLength(str));
+    if (m->wrap_words) CFStringTokenizerSetString(m->wrap_words, str, all);
+    else m->wrap_words = CFStringTokenizerCreate(NULL, str, all, kCFStringTokenizerUnitLineBreak, NULL);
+    CFMutableDataRef bits = m->wrap_words ? CFDataCreateMutable(NULL, 0) : NULL;
+    if (!bits) return NULL;
+    CFDataSetLength(bits, (all.length >> 3) + 1);
+    uint8_t *set = CFDataGetMutableBytePtr(bits);
+    while (CFStringTokenizerAdvanceToNextToken(m->wrap_words) != kCFStringTokenizerTokenNone) {
+        CFIndex at = CFStringTokenizerGetCurrentTokenRange(m->wrap_words).location;
+        set[at >> 3] |= (uint8_t)(1u << (at & 7));
+    }
+    CFStringTokenizerSetString(m->wrap_words, CFSTR(""), CFRangeMake(0, 0)); // Lets go of `str`.
+    return bits;
+}
+
+// An entry for `text` without any line yet. It shares `like`, the typesetter of an entry of the
+// same text, size and face, or makes its own when that is NULL. Caller holds wrap_mu.
+static WrapEntry *wrap_entry_new(UiMetal *m, uint64_t hash, const uint8_t *text, uint32_t len,
+                                 uint16_t size_milli, uint8_t face, float width, const WrapEntry *like) {
+    WrapEntry *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    *e = (WrapEntry){ .hash = hash, .len = len, .size_milli = size_milli, .face = face, .width = width,
+                      .cost = WRAP_ENTRY_COST + len * (like ? 1uLL : WRAP_TEXT_COST) };
+    e->text = malloc(len);
+    e->lines = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (e->text) memcpy(e->text, text, len);
+    if (like) {
+        e->str = (CFAttributedStringRef)CFRetain(like->str);
+        e->setter = (CTTypesetterRef)CFRetain(like->setter);
+        e->breaks = (CFDataRef)CFRetain(like->breaks);
+        e->has_rtl = like->has_rtl;
+        e->trak = like->trak;
+    } else {
+        // Callers lend their text for one call: the string owns a copy.
+        CFStringRef str = CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false);
+        CTFontRef font = str ? copy_font(m, size_milli, face) : NULL;
+        bool tracked = face_optical_tracking(m, face);
+        CFDictionaryRef attrs = font ? create_ctfont_attrs(font, tracked) : NULL;
+        e->str = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
+        e->trak = tracked ? sf_trak_pt(font) : 0.0f;
+        e->setter = e->str ? CTTypesetterCreateWithAttributedString(e->str) : NULL;
+        e->breaks = e->str ? copy_breaks(m, str) : NULL;
+        if (attrs) CFRelease(attrs);
+        if (font) CFRelease(font);
+        if (str) CFRelease(str);
+        for (uint32_t i = 0; e->setter && i < len && !e->has_rtl; ) e->has_rtl = is_rtl(utf8_next(text, len, &i));
+    }
+    if (!e->text || !e->lines || !e->setter || !e->breaks) { wrap_entry_free(e); return NULL; }
+    return e;
+}
+
+// Lets go of the paragraphs that neither this epoch nor the one before used, once all of them
+// hold too much. What a window keeps drawing is never dropped, however long it is.
+static void wrap_sweep(UiMetal *m) {
+    if (m->wrap_fresh > WRAP_FRESH_BYTES) { m->wrap_epoch++; m->wrap_fresh = 0uLL; }
+    if (m->wrap_bytes <= WRAP_KEEP_BYTES || m->wrap_swept == m->wrap_epoch) return;
+    m->wrap_swept = m->wrap_epoch;
+    for (uint32_t i = 0; i < WRAP_BUCKETS; i++) {
+        WrapEntry **at = &m->wraps[i];
+        while (*at) {
+            WrapEntry *e = *at;
+            if (e->epoch + 1u >= m->wrap_epoch) { at = &e->next; continue; }
+            *at = e->next;
+            m->wrap_bytes -= e->cost;
+            wrap_entry_free(e);
+        }
+    }
+}
+
+// `text` broken into the lines it has in a box `width` points wide: all of them, or the first
+// `limit` at least. NULL when Core Text cannot set it. Caller holds wrap_mu, and is done with the
+// entry before it lets go of it.
+static WrapEntry *wrap_text(UiMetal *m, const uint8_t *text, uint32_t len, uint16_t size_milli,
+                            uint8_t face, float width, uint64_t limit) {
+    uint64_t hash = text_hash(text, len, size_milli, face);
+    WrapEntry **bucket = &m->wraps[(hash ^ (hash >> 32)) & (WRAP_BUCKETS - 1u)];
+    const WrapEntry *like = NULL;
+    WrapEntry *e = *bucket;
+    for (; e; e = e->next) {
+        if (e->hash != hash || e->len != len || e->size_milli != size_milli || e->face != face ||
+            memcmp(e->text, text, len) != 0) continue;
+        if (e->width == width) break;
+        like = e;
+    }
+    if (!e) {
+        e = wrap_entry_new(m, hash, text, len, size_milli, face, width, like);
+        if (!e) return NULL;
+        e->next = *bucket;
+        *bucket = e;
+        m->wrap_bytes += e->cost;
+        m->wrap_fresh += e->cost;
+    }
+    e->epoch = m->wrap_epoch;
+    if (!wrap_break(m, e, limit)) return NULL;
+    wrap_sweep(m);
+    return e;
+}
+
+// The lines `text` is drawn on in a box `width` points wide, for layout, selection and export: the
+// same CTLines ui_metal_render draws there. Returns how many there are, at most `limit` when that is
+// not 0, fills `lines` with as many as fit in `cap`, and `widest` with the width the widest one
+// needs, `width` at most: in a box that wide the text has the same lines. Returns 0 when there is
+// nothing to break or no width to break it at.
+uint64_t ui_metal_wrap_text(UiMetal *m, const uint8_t *text, uint64_t len, float size_pt, uint64_t face,
+                            float width, uint64_t limit, WrappedSpan *lines, uint64_t cap,
+                            float *widest, uint64_t widest_cap) {
+    uint16_t size_milli = txb_size_milli(size_pt);
+    if (!m || !text || len == 0u || len > UINT32_MAX || size_milli == 0u || face >= FACE_SLOTS ||
+        !(width > 0.0f) || !isfinite(width)) return 0uLL;
+    os_unfair_lock_lock(&m->wrap_mu);
+    const WrapEntry *e = wrap_text(m, text, (uint32_t)len, size_milli, (uint8_t)face, width, limit);
+    uint64_t n = e ? e->count : 0uLL;
+    if (limit != 0u && n > limit) n = limit;
+    float most = 0.0f;
+    for (uint64_t i = 0; i < n; i++) {
+        if (lines && i < cap) lines[i] = e->rows[i].span;
+        most = fmaxf(most, e->rows[i].full);
+    }
+    os_unfair_lock_unlock(&m->wrap_mu);
+    if (widest && widest_cap > 0u) *widest = fminf(most, width);
+    return n;
+}
+
 // In-flight GPU command buffers retain the textures they sample, so mutating a slot is safe for
 // already-submitted work. last_frame stores only image IDs, however, so drop its replay descriptor
 // when a referenced image or external slot changes. Leave offscreen_fresh intact so an already
@@ -2390,7 +2723,7 @@ uint32_t ui_metal_test_pipeline_count(UiMetal *m) {
 }
 uint64_t ui_metal_test_glyph_uploads(UiMetal *m) { return m->glyph_uploads; }
 uint32_t ui_metal_test_large_glyph_count(UiMetal *m) { return m->large_glyph_count; }
-uint64_t ui_metal_test_frame_builds(UiMetal *m) { return m->txb_frame_builds; }
+uint64_t ui_metal_test_wrap_builds(UiMetal *m) { return m->wrap_builds; }
 uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
 uint32_t ui_metal_test_last_clip_count(UiMetal *m) { return m->last_clip_count; }
@@ -2488,32 +2821,21 @@ bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len) 
     return false;
 #endif
 }
-bool ui_metal_test_cached_frame_probe(UiMetal *m, double *out_trunc_w) {
+bool ui_metal_test_cached_wrap_probe(UiMetal *m, double *out_trunc_w) {
     if (!m || !out_trunc_w) return false;
     *out_trunc_w = 0.0;
-    CTFrameRef frame = NULL;
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    for (uint32_t i = 0; i < CTFRAME_CACHE_SIZE; i++) {
-        if (m->txb_frames[i].used && m->txb_frames[i].frame) {
-            frame = (CTFrameRef)CFRetain(m->txb_frames[i].frame);
-            break;
-        }
+    os_unfair_lock_lock(&m->wrap_mu);
+    const WrapEntry *e = NULL;
+    for (uint32_t i = 0; i < WRAP_BUCKETS && !e; i++) e = m->wraps[i];
+    CTLineRef trunc = e && CFArrayGetCount(e->lines) > 0
+        ? CTLineCreateTruncatedLine((CTLineRef)CFArrayGetValueAtIndex(e->lines, 0), 12.0, kCTLineTruncationEnd, NULL)
+        : NULL;
+    if (trunc) {
+        *out_trunc_w = CTLineGetTypographicBounds(trunc, NULL, NULL, NULL);
+        CFRelease(trunc);
     }
-    os_unfair_lock_unlock(&m->txb_frame_mu);
-    if (!frame) return false;
-    bool ok = false;
-    CFArrayRef lines = CTFrameGetLines(frame);
-    if (lines && CFArrayGetCount(lines) > 0) {
-        CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, 0);
-        CTLineRef trunc = CTLineCreateTruncatedLine(ln, 12.0, kCTLineTruncationEnd, NULL);
-        if (trunc) {
-            *out_trunc_w = CTLineGetTypographicBounds(trunc, NULL, NULL, NULL);
-            CFRelease(trunc);
-            ok = *out_trunc_w > 0.0;
-        }
-    }
-    CFRelease(frame);
-    return ok;
+    os_unfair_lock_unlock(&m->wrap_mu);
+    return *out_trunc_w > 0.0;
 }
 uint32_t ui_metal_test_size_milli(float size_pt) { return (uint32_t)txb_size_milli(size_pt); }
 
@@ -3906,98 +4228,44 @@ static bool shape_runs_to_glyphs(
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
         if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
-            const uint8_t *run_text = text_bytes + tr->byte_off;
-            uint32_t run_len = tr->byte_len;
-            double w_milli_d = round((double)tr->rect[2] * 1000.0);
-            double h_milli_d = round((double)tr->rect[3] * 1000.0);
-            uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
-            uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
             // Blood layout's line box: ascent, descent and leading, with nothing between two lines.
-            CGFloat line_h = (CGFloat)(cur_asc + cur_desc + cur_lead);
-            if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)size_pt;
-            // CoreText drops a line without room for the whole of the font's own descent under its
-            // baseline. Snapped line boxes can round up to half a point of that away, and a line may
-            // stick out of the box by another half. So the frame is a point taller than the box. Its
-            // lines go down from its top, so they stay put.
-            const double frame_extra = 1.0;
-            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
-            if (!frame) {
-                // The caller lends its text only until present returns. A cached CTFrame
-                // keeps its attributed string, so it needs an owning copy even on ASCII input.
-                CFStringRef str = CFStringCreateWithBytes(NULL, run_text, run_len,
-                                                          kCFStringEncodingUTF8, false);
-                if (!str) continue;
-                // Pin every line to the line box. CoreText's natural line height rounds up, and
-                // its line spacing adds the leading of the font, or of the one a line falls back
-                // to for a script or an emoji: either would push trailing lines out of the box.
-                CGFloat line_mult = 1.0;
-                CGFloat para_space = 0.0;
-                CGFloat line_space = 0.0;
-                CTParagraphStyleSetting psettings[5] = {
-                    { kCTParagraphStyleSpecifierLineHeightMultiple, sizeof(CGFloat), &line_mult },
-                    { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(CGFloat), &para_space },
-                    { kCTParagraphStyleSpecifierMinimumLineHeight, sizeof(CGFloat), &line_h },
-                    { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(CGFloat), &line_h },
-                    { kCTParagraphStyleSpecifierMaximumLineSpacing, sizeof(CGFloat), &line_space },
-                };
-                CTParagraphStyleRef pstyle = CTParagraphStyleCreate(psettings, 5);
-                // The same font and tracking as the measured lines: layout sized this box for
-                // them, so any wider text would wrap into a line the box has no room for.
-                CFDictionaryRef fattrs = font_attrs_for_ctfont_mode(m, font, face_optical_tracking(m, tr->face));
-                CFMutableDictionaryRef attrs = (pstyle && fattrs) ? CFDictionaryCreateMutableCopy(NULL, 0, fattrs) : NULL;
-                if (attrs) CFDictionarySetValue(attrs, kCTParagraphStyleAttributeName, pstyle);
-                CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
-                if (attrs) CFRelease(attrs);
-                if (pstyle) CFRelease(pstyle);
-                CFRelease(str);
-                if (!astr) continue;
-                CTFramesetterRef fs = CTFramesetterCreateWithAttributedString(astr);
-#ifdef UI_METAL_TEST
-                if (fs) m->txb_frame_builds++;
-#endif
-                CGMutablePathRef path = fs ? CGPathCreateMutable() : NULL;
-                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], (CGFloat)tr->rect[3] + frame_extra));
-                frame = (fs && path) ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL) : NULL;
-                if (frame && __builtin_expect(m->trace.enabled, 0)) {
-                    m->trace.cur.line_builds++;
-                    m->trace.cur.frame_builds++;
+            double line_h = (double)(cur_asc + cur_desc + cur_lead);
+            if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (double)size_pt;
+            // As in selection and the scene exporter (ui.engine.lines_shown), a line shows unless it
+            // sticks out of the box by more than half a point, and the first one always does.
+            double room = fmax(floor(((double)tr->rect[3] + 0.5) / line_h), 1.0);
+            CFIndex most = room < (double)tr->byte_len ? (CFIndex)room : (CFIndex)tr->byte_len;
+            uint8_t al = tr->align & 0x03u;
+            os_unfair_lock_lock(&m->wrap_mu);
+            uint64_t built = m->wrap_builds;
+            const WrapEntry *w = wrap_text(m, text_bytes + tr->byte_off, tr->byte_len, tr->size_milli, tr->face,
+                                           tr->rect[2], (uint64_t)most);
+            CFIndex nlines = w ? MIN(CFArrayGetCount(w->lines), most) : 0;
+            for (CFIndex li = 0; ok && li < nlines; li++) {
+                CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(w->lines, li);
+                const WrapLine *row = &w->rows[li];
+                // A paragraph that reads right to left starts at the right of its box.
+                double flush = al == 1u ? 0.5 : al == 2u || row->span.dir == 2u ? 1.0 : 0.0;
+                float bx = tr->rect[0];
+                if (flush > 0.0) bx += (float)CTLineGetPenOffsetForFlush(ln, flush, (double)tr->rect[2]);
+                double top = (double)li * line_h;
+                float by;
+                if (cur_snap) {
+                    // Where a single line has its baseline.
+                    by = tr->rect[1] + (float)top + cur_lead * 0.5f + cur_asc;
+                } else {
+                    // The tallest fonts of the line and of the text, in whole points, in the middle of
+                    // the line's height: letters taller than it stick out as far above as below.
+                    double up = round(fmax(row->ascent, (double)cur_asc)), down = round(fmax(row->descent, (double)cur_desc));
+                    by = tr->rect[1] + (float)(top + ceil(up + (line_h - up - down) * 0.5 - 0.5));
                 }
-                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli, frame);
-                if (path) CGPathRelease(path);
-                if (fs) CFRelease(fs);
-                CFRelease(astr);
+                ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
             }
-            if (frame) {
-                CFArrayRef lines = CTFrameGetLines(frame);
-                CFIndex nlines = lines ? CFArrayGetCount(lines) : 0;
-                // As in selection and the scene exporter, a line shows unless it sticks out of the
-                // box by more than half a point. The taller frame can hold one that does.
-                double room = fmax(floor(((double)tr->rect[3] + 0.5) / line_h), 1.0);
-                if ((double)nlines > room) nlines = (CFIndex)room;
-                // Origins come in 64-line chunks of stack scratch, so a long paragraph is never
-                // cut at an arbitrary line count.
-                CGPoint origins[64];
-                uint8_t al = tr->align & 0x03u;
-                for (CFIndex first = 0; ok && first < nlines; first += 64) {
-                    CFIndex chunk = nlines - first < 64 ? nlines - first : 64;
-                    CTFrameGetLineOrigins(frame, CFRangeMake(first, chunk), origins);
-                    for (CFIndex li = 0; li < chunk; li++) {
-                        CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, first + li);
-                        float bx = tr->rect[0] + (float)origins[li].x;
-                        if (al == 1u || al == 2u) {
-                            bx += (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
-                        }
-                        // Snapped baselines are where a single line has its own, on a device pixel
-                        // that is not always one of CoreText's whole points.
-                        float by = cur_snap
-                            ? tr->rect[1] + (float)((double)(first + li) * line_h) + cur_lead * 0.5f + cur_asc
-                            : tr->rect[1] + tr->rect[3] - (float)(origins[li].y - frame_extra);
-                        ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
-                        if (!ok) break;
-                    }
-                }
-                CFRelease(frame);
+            if (__builtin_expect(m->trace.enabled, 0)) {
+                m->trace.cur.line_builds += (uint32_t)(m->wrap_builds - built);
+                m->trace.cur.wrap_builds += (uint32_t)(m->wrap_builds - built);
             }
+            os_unfair_lock_unlock(&m->wrap_mu);
         } else if (cur_has_features || !try_emit_fast_single_line(m, tr, text_bytes + tr->byte_off, tr->byte_len,
                                               trim_cap, self_clipped_scroll, font, cur_font_id,
                                               cur_system_mono, cur_is_mono, cur_has_color,
@@ -6376,7 +6644,6 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
         atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
         if (m->icon_atlas_tex) atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
         m->scale = next_scale;
-        txb_frame_cache_clear(m);
     }
     m->width_pt = width_pt;
     m->height_pt = height_pt;
@@ -7188,7 +7455,6 @@ uint64_t ui_metal_render_frame(
                 if (m->atlas_tex) m->atlas_needs_clear = true;
                 if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
                 clear_font_ids(m);
-                txb_frame_cache_clear(m);
                 m->glyph_blit_n = 0;
                 m->glyph_stage_used = 0;
                 for (uint32_t i = 0; i < m->large_glyph_count; i++) m->large_glyph_tex[i] = nil;
@@ -7512,6 +7778,9 @@ uint64_t ui_metal_render_frame(
             t_tr_p = t;
         }
 
+        os_unfair_lock_lock(&m->wrap_mu);
+        m->wrap_epoch++;
+        os_unfair_lock_unlock(&m->wrap_mu);
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
@@ -8221,7 +8490,8 @@ void ui_metal_destroy(UiMetal *m) {
     m->glyph_fallback_tex = nil;
     free(m->glyph_blits);
     m->glyph_blits = NULL;
-    txb_frame_cache_clear(m);
+    wrap_cache_clear(m);
+    if (m->wrap_words) CFRelease(m->wrap_words);
     if (m->txb_raster_ctx) {
         CGContextRelease(m->txb_raster_ctx);
         m->txb_raster_ctx = NULL;

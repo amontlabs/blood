@@ -1134,7 +1134,9 @@ pub struct Laid {
     line: Vec<f32>
     probes: Vec<u8>
     track_w: Vec<f32>
-    /// Sparse layout-computed single-line truncations for nodes with `Style.text_cut != .None`, sorted by `node`.
+    /// Sparse layout-computed single-line truncations, sorted by `node`: of nodes with
+    /// `Style.text_cut != .None` and, without an ellipsis, of white space that ends a line and has
+    /// no room in its box.
     cuts: Vec<ui.engine.TextCutAt> = []
     priv cap: Vec<f32>
     priv line_h: Vec<f32>

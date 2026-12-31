@@ -210,6 +210,54 @@ test "empty label matches MetricText and live HostText line height and baseline 
     }
 }
 
+/// A font as tall as its size, with nothing between two lines. Letters are seven points wide. The
+/// host breaks any text into `own` lines, or leaves that to Blood when it is zero.
+priv layer TightProbe(own: u64): ui.engine.HostTextProbe {
+    fn measure(_handle: u64, text: [u8], _size_pt: f32, _face: u8) -> f32 { 7.0 * text.len.to_f32() }
+    fn metrics(_handle: u64, size_pt: f32, _face: u8) -> Option<ui.FontMetrics> {
+        .Some(ui.FontMetrics { ascent: size_pt * 0.77, descent: size_pt * 0.23, leading: 0.0, cap_height: size_pt * 0.72 })
+    }
+    fn wrap(
+        _handle: u64,
+        _text: [u8],
+        _size_pt: f32,
+        _face: u8,
+        _width: f32,
+        _limit: u64,
+        mut _lines: [ui.engine.WrappedSpan],
+        mut _widest: [f32],
+    ) -> u64 { own }
+}
+
+test "two wrapped lines are tall enough for a host to draw them on two, in any font" {
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let text = bytes_of("aaaa bbbb cccc")
+    provide { TightProbe(0u64) } {
+        for size in [9.0f32, 11.5f32, 11.53f32, 13.0f32, 40.0f32] {
+            let font = ui.Font.sized(size, ui.FACE_REGULAR)
+            let (one, two, three) = (ht.wrap_with(font, text, 0u32, 14u32, 200.0), ht.wrap_with(font, text, 0u32, 14u32, 70.0), ht.wrap_with(font, text, 0u32, 14u32, 30.0))
+            let drawn_pt = ui.engine.size_pt_to_milli(size).to_f32() / 16.0
+            assert (one.h - size).abs() < 0.001 && (three.h - 3.0 * size).abs() < 0.001
+            assert ui.engine.text_run_is_wrapped(0u8, drawn_pt, two.h) && two.h < 2.21 * size + 0.1
+            assert ui.engine.lines_shown(two.h, size) == 2u64
+        }
+    }
+}
+
+test "a wrapped run is split into single lines, but not for a host that breaks text itself" {
+    let ht = ui.engine.HostText { handle: 1u64 }
+    let text = bytes_of("aaaa bbbb cccc")
+    let run = ui.engine.text_run(ui.Rect.new(0.0, 0.0, 70.0, 40.0), ui.Rect.zero(), 0u32, 14u32, 13.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let clips: [ui.engine.ClipRect; 0] = []
+    let out: Vec<ui.engine.TextRun> = []
+    provide { TightProbe(0u64) } {
+        assert ui.engine.expand_single_line_runs_with(ht, [run], text.view_of(), clips, 500.0, 64u64, mut out) && out.len() == 2u64
+    }
+    provide { TightProbe(2u64) } {
+        assert !ui.engine.expand_single_line_runs_with(ht, [run], text.view_of(), clips, 500.0, 64u64, mut out) && out.is_empty()
+    }
+}
+
 test "HostText.wrap preserves leading and consecutive spaces with zero heap allocs" {
     provide { ui.WindowHost } {
         let ht = ui.engine.HostText { handle: 0u64, fallback_adv: 10.0 }

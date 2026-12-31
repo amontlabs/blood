@@ -1235,6 +1235,24 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id)
     return result;
 }
 
+// Android gets wrapped text one line at a time, already broken by Blood: 0 leaves the breaking to it.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_wrap_text(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    float size_pt,
+    uint64_t face,
+    float width,
+    uint64_t limit,
+    WrappedSpan *lines_ptr,
+    uint64_t lines_len,
+    float *widest_ptr,
+    uint64_t widest_len) {
+    (void)host; (void)text_ptr; (void)text_len; (void)size_pt; (void)face; (void)width; (void)limit;
+    (void)lines_ptr; (void)lines_len; (void)widest_ptr; (void)widest_len;
+    return 0uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     uint64_t host,
     float size_pt,

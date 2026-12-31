@@ -308,7 +308,7 @@ extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
-extern uint64_t ui_metal_test_frame_builds(UiMetal *);
+extern uint64_t ui_metal_test_wrap_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_trunc_builds(UiMetal *);
 extern uint32_t ui_metal_test_last_clip_count(UiMetal *);
@@ -346,7 +346,7 @@ extern uint64_t ui_metal_test_mat_lib_loads(UiMetal *);
 extern uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *);
 extern uint64_t ui_mac_a11y_test_selected_rows_notifications(UiMacA11y *);
 extern bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len);
-extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
+extern bool ui_metal_test_cached_wrap_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
@@ -611,10 +611,16 @@ static void *font_race_worker(void *raw) {
                 float fm[4] = { 0 };
                 ok = ui_metal_font_metrics(arg->m, pt, face, fm) &&
                      isfinite(fm[0]) && fm[0] > 0.0f && isfinite(fm[1]) && fm[1] > 0.0f;
-            } else {
+            } else if (arg->kind == 3) {
                 float xs[5] = { 0 };
                 ok = ui_metal_field_offsets(arg->m, sample, sizeof(sample) - 1, pt, face, stops, 5, xs, 5) == 5 &&
                      isfinite(xs[4]) && xs[4] > xs[0];
+            } else {
+                WrappedSpan lines[4] = { 0 };
+                float widest = 0.0f;
+                uint64_t n = ui_metal_wrap_text(arg->m, sample, sizeof(sample) - 1, pt, face, pt * 5.0f, 0, lines, 4, &widest, 1);
+                ok = n >= 2 && n <= 4 && lines[0].byte_lo == 0 && lines[n - 1].byte_hi == sizeof(sample) - 1 &&
+                     widest > 0.0f && widest <= pt * 5.0f;
             }
         }
     }
@@ -716,7 +722,7 @@ static bool verify_metal_trace(void) {
          strstr(log_on, "offscreen_us=") != NULL &&
          strstr(log_on, "base_cand=2 overlay_cand=2 base_runs=2 overlay_runs=2 ") != NULL &&
          strstr(log_on, "emitted_glyphs=0 ") == NULL &&
-         strstr(log_on, "line_builds=2 frame_builds=0 ") != NULL &&
+         strstr(log_on, "line_builds=2 wrap_builds=0 ") != NULL &&
          strstr(log_on, "sync_tx=1 sync_flush=1 sync_reasons=1/0/0/0/1 sync_tx_us=12/12/12/12 ") != NULL &&
          strstr(log_on, "width_hit=2 width_miss=1 width_bypass_len_97_192=1 width_bypass_len_193_plus=1 width_bypass_family=1") != NULL &&
          strstr(log_on, "SECRET_PII") == NULL &&
@@ -858,9 +864,9 @@ static bool verify_font_concurrency(void) {
         ui_metal_destroy(m);
         return false;
     }
-    pthread_t th[4];
-    FontRaceArg args[4];
-    for (uint32_t i = 0; i < 4; i++) {
+    pthread_t th[5];
+    FontRaceArg args[5];
+    for (uint32_t i = 0; i < 5; i++) {
         args[i] = (FontRaceArg){ .m = m, .kind = i, .ok = false };
         if (pthread_create(&th[i], NULL, font_race_worker, &args[i]) != 0) {
             for (uint32_t j = 0; j < i; j++) pthread_join(th[j], NULL);
@@ -869,7 +875,7 @@ static bool verify_font_concurrency(void) {
         }
     }
     bool ok = true;
-    for (uint32_t i = 0; i < 4; i++) {
+    for (uint32_t i = 0; i < 5; i++) {
         pthread_join(th[i], NULL);
         ok = ok && args[i].ok;
     }
@@ -947,8 +953,8 @@ static bool verify_tabular_colon(void) {
     return ok && fabsf(colon - zero) <= 0.5f;
 }
 
-// 64-line multiline text drawn twice: the second frame rebuilds no CTFrame even after the
-// caller's lent buffer is scrubbed and freed. A larger glyph grows the persistent raster
+// 64 lines of text, measured and then drawn twice: they are broken once, and stay as they were
+// after the caller scrubs and frees the buffer it lent. A larger glyph grows the persistent raster
 // scratch once and never again for repeated frames.
 static bool verify_text_caches(void) {
     UiMetal *m = ui_metal_create(NULL, 240, 2000, 1, true);
@@ -972,18 +978,21 @@ static bool verify_text_caches(void) {
     memcpy(caller_buf, lines, text_n);
     TextRun block = run(4, 4, 220, 1980, 0, (uint32_t)text_n, 10, 0);
     double trunc_before = 0.0, trunc_after = 0.0;
-    bool ok = ui_metal_render(m, NULL, 0, &block, 1, (const uint8_t *)caller_buf, text_n, NULL, 0, NULL, 0, false, 0) > 0 &&
-              ui_metal_read_pixels(m, px_before, px_n) == px_n &&
-              ui_metal_test_cached_frame_probe(m, &trunc_before);
-    uint64_t built1 = ui_metal_test_frame_builds(m);
+    float widest = 0.0f;
+    bool ok = ui_metal_wrap_text(m, (const uint8_t *)caller_buf, text_n, 10, 0, 220, 0, NULL, 0, &widest, 1) == 64 &&
+              widest > 0.0f && widest < 220.0f;
+    uint64_t built1 = ui_metal_test_wrap_builds(m);
+    ok = ok && ui_metal_render(m, NULL, 0, &block, 1, (const uint8_t *)caller_buf, text_n, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_before, px_n) == px_n &&
+         ui_metal_test_cached_wrap_probe(m, &trunc_before);
     // Scrub and free the caller buffer immediately after presentation returns.
     memset(caller_buf, 'W', text_n);
     free(caller_buf);
-    ok = ok && built1 >= 1 &&
-         ui_metal_test_cached_frame_probe(m, &trunc_after) &&
+    ok = ok && built1 == 1 &&
+         ui_metal_test_cached_wrap_probe(m, &trunc_after) &&
          trunc_before == trunc_after &&
          ui_metal_render(m, NULL, 0, &block, 1, (const uint8_t *)lines, text_n, NULL, 0, NULL, 0, false, 0) > 0 &&
-         ui_metal_test_frame_builds(m) == built1 &&
+         ui_metal_test_wrap_builds(m) == built1 &&
          ui_metal_read_pixels(m, px_after, px_n) == px_n &&
          memcmp(px_before, px_after, px_n) == 0;
     free(px_before);
@@ -1009,7 +1018,7 @@ static bool verify_label_cache(void) {
     uint8_t text[300];
     for (size_t i = 0; i < sizeof(text); i++) text[i] = (uint8_t)(i % 7 == 6 ? ' ' : 'a' + (i % 23));
     uint8_t before[240 * 48 * 4], after[sizeof(before)];
-    // 30 pt tall at 16 pt stays a single-line label (the CTFrame path starts above 2.2x size).
+    // 30 pt tall at 16 pt stays a single-line label (text wraps in a box above 2.2x its size).
     TextRun t = run(8, 4, 200, 30, 0, sizeof(text), 16, 0);
     bool ok = label_pixels(m, &t, text, before, sizeof(before));
     uint64_t lines = ui_metal_test_label_builds(m), cuts = ui_metal_test_label_trunc_builds(m);
@@ -7747,7 +7756,7 @@ int main(int argc, char **argv) {
         && pic > 30000 && coloured > 30000 && words > 500 && chalk > 200 && lines > 500
         && glass_ok && slots_ok && frost_ok && rim > 200 && chrome_ok && icons_ok &&
         metrics_ok && exact_size_ok && colon_ok && text_cache_ok && label_cache_ok;
-    printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s frame_cache=%s raster_scratch=%s label_cache=%s\n",
+    printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s wrap_cache=%s raster_scratch=%s label_cache=%s\n",
            metrics_ok ? "ok" : "FAILED", exact_size_ok ? "ok" : "FAILED", colon_ok ? "ok" : "FAILED",
            text_cache_ok ? "ok" : "FAILED", text_cache_ok ? "ok" : "FAILED", label_cache_ok ? "ok" : "FAILED");
     printf("smoke_mac: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu hotkey_lifecycle=%s hotkeys=%u keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu chalk_px=%zu stroke_px=%zu glass_knobs=%s ext_slots=%s ext_px=%zu/%zu/%zu/%zu cleared_px=%zu frost=%s stripes=%d frosted=%d glass_rim_px=%zu chrome=%s icons=%s icon_px=%zu/%zu/%zu hooks=%s text_shift=%s evicted=%llu -> %s\n",

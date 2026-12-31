@@ -308,7 +308,7 @@ extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
 extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
-extern uint64_t ui_metal_test_frame_builds(UiMetal *);
+extern uint64_t ui_metal_test_wrap_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_trunc_builds(UiMetal *);
 extern uint32_t ui_metal_test_last_clip_count(UiMetal *);
@@ -346,11 +346,12 @@ extern uint64_t ui_metal_test_mat_lib_loads(UiMetal *);
 extern uint64_t ui_mac_a11y_test_layout_notifications(UiMacA11y *);
 extern uint64_t ui_mac_a11y_test_selected_rows_notifications(UiMacA11y *);
 extern bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len);
-extern bool ui_metal_test_cached_frame_probe(UiMetal *, double *out_trunc_w);
+extern bool ui_metal_test_cached_wrap_probe(UiMetal *, double *out_trunc_w);
 extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
 extern uint32_t ui_metal_test_overlay_state(UiMetal *m);
+extern void ui_metal_test_reject_effects(UiMetal *m, bool reject);
 
 static void signal_reload(void *ctx) {
     dispatch_semaphore_signal((__bridge dispatch_semaphore_t)ctx);
@@ -610,10 +611,16 @@ static void *font_race_worker(void *raw) {
                 float fm[4] = { 0 };
                 ok = ui_metal_font_metrics(arg->m, pt, face, fm) &&
                      isfinite(fm[0]) && fm[0] > 0.0f && isfinite(fm[1]) && fm[1] > 0.0f;
-            } else {
+            } else if (arg->kind == 3) {
                 float xs[5] = { 0 };
                 ok = ui_metal_field_offsets(arg->m, sample, sizeof(sample) - 1, pt, face, stops, 5, xs, 5) == 5 &&
                      isfinite(xs[4]) && xs[4] > xs[0];
+            } else {
+                WrappedSpan lines[4] = { 0 };
+                float widest = 0.0f;
+                uint64_t n = ui_metal_wrap_text(arg->m, sample, sizeof(sample) - 1, pt, face, pt * 5.0f, 0, lines, 4, &widest, 1);
+                ok = n >= 2 && n <= 4 && lines[0].byte_lo == 0 && lines[n - 1].byte_hi == sizeof(sample) - 1 &&
+                     widest > 0.0f && widest <= pt * 5.0f;
             }
         }
     }
@@ -715,7 +722,7 @@ static bool verify_metal_trace(void) {
          strstr(log_on, "offscreen_us=") != NULL &&
          strstr(log_on, "base_cand=2 overlay_cand=2 base_runs=2 overlay_runs=2 ") != NULL &&
          strstr(log_on, "emitted_glyphs=0 ") == NULL &&
-         strstr(log_on, "line_builds=2 frame_builds=0 ") != NULL &&
+         strstr(log_on, "line_builds=2 wrap_builds=0 ") != NULL &&
          strstr(log_on, "sync_tx=1 sync_flush=1 sync_reasons=1/0/0/0/1 sync_tx_us=12/12/12/12 ") != NULL &&
          strstr(log_on, "width_hit=2 width_miss=1 width_bypass_len_97_192=1 width_bypass_len_193_plus=1 width_bypass_family=1") != NULL &&
          strstr(log_on, "SECRET_PII") == NULL &&
@@ -857,9 +864,9 @@ static bool verify_font_concurrency(void) {
         ui_metal_destroy(m);
         return false;
     }
-    pthread_t th[4];
-    FontRaceArg args[4];
-    for (uint32_t i = 0; i < 4; i++) {
+    pthread_t th[5];
+    FontRaceArg args[5];
+    for (uint32_t i = 0; i < 5; i++) {
         args[i] = (FontRaceArg){ .m = m, .kind = i, .ok = false };
         if (pthread_create(&th[i], NULL, font_race_worker, &args[i]) != 0) {
             for (uint32_t j = 0; j < i; j++) pthread_join(th[j], NULL);
@@ -868,7 +875,7 @@ static bool verify_font_concurrency(void) {
         }
     }
     bool ok = true;
-    for (uint32_t i = 0; i < 4; i++) {
+    for (uint32_t i = 0; i < 5; i++) {
         pthread_join(th[i], NULL);
         ok = ok && args[i].ok;
     }
@@ -946,8 +953,8 @@ static bool verify_tabular_colon(void) {
     return ok && fabsf(colon - zero) <= 0.5f;
 }
 
-// 64-line multiline text drawn twice: the second frame rebuilds no CTFrame even after the
-// caller's lent buffer is scrubbed and freed. A larger glyph grows the persistent raster
+// 64 lines of text, measured and then drawn twice: they are broken once, and stay as they were
+// after the caller scrubs and frees the buffer it lent. A larger glyph grows the persistent raster
 // scratch once and never again for repeated frames.
 static bool verify_text_caches(void) {
     UiMetal *m = ui_metal_create(NULL, 240, 2000, 1, true);
@@ -971,18 +978,21 @@ static bool verify_text_caches(void) {
     memcpy(caller_buf, lines, text_n);
     TextRun block = run(4, 4, 220, 1980, 0, (uint32_t)text_n, 10, 0);
     double trunc_before = 0.0, trunc_after = 0.0;
-    bool ok = ui_metal_render(m, NULL, 0, &block, 1, (const uint8_t *)caller_buf, text_n, NULL, 0, NULL, 0, false, 0) > 0 &&
-              ui_metal_read_pixels(m, px_before, px_n) == px_n &&
-              ui_metal_test_cached_frame_probe(m, &trunc_before);
-    uint64_t built1 = ui_metal_test_frame_builds(m);
+    float widest = 0.0f;
+    bool ok = ui_metal_wrap_text(m, (const uint8_t *)caller_buf, text_n, 10, 0, 220, 0, NULL, 0, &widest, 1) == 64 &&
+              widest > 0.0f && widest < 220.0f;
+    uint64_t built1 = ui_metal_test_wrap_builds(m);
+    ok = ok && ui_metal_render(m, NULL, 0, &block, 1, (const uint8_t *)caller_buf, text_n, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, px_before, px_n) == px_n &&
+         ui_metal_test_cached_wrap_probe(m, &trunc_before);
     // Scrub and free the caller buffer immediately after presentation returns.
     memset(caller_buf, 'W', text_n);
     free(caller_buf);
-    ok = ok && built1 >= 1 &&
-         ui_metal_test_cached_frame_probe(m, &trunc_after) &&
+    ok = ok && built1 == 1 &&
+         ui_metal_test_cached_wrap_probe(m, &trunc_after) &&
          trunc_before == trunc_after &&
          ui_metal_render(m, NULL, 0, &block, 1, (const uint8_t *)lines, text_n, NULL, 0, NULL, 0, false, 0) > 0 &&
-         ui_metal_test_frame_builds(m) == built1 &&
+         ui_metal_test_wrap_builds(m) == built1 &&
          ui_metal_read_pixels(m, px_after, px_n) == px_n &&
          memcmp(px_before, px_after, px_n) == 0;
     free(px_before);
@@ -1008,7 +1018,7 @@ static bool verify_label_cache(void) {
     uint8_t text[300];
     for (size_t i = 0; i < sizeof(text); i++) text[i] = (uint8_t)(i % 7 == 6 ? ' ' : 'a' + (i % 23));
     uint8_t before[240 * 48 * 4], after[sizeof(before)];
-    // 30 pt tall at 16 pt stays a single-line label (the CTFrame path starts above 2.2x size).
+    // 30 pt tall at 16 pt stays a single-line label (text wraps in a box above 2.2x its size).
     TextRun t = run(8, 4, 200, 30, 0, sizeof(text), 16, 0);
     bool ok = label_pixels(m, &t, text, before, sizeof(before));
     uint64_t lines = ui_metal_test_label_builds(m), cuts = ui_metal_test_label_trunc_builds(m);
@@ -4861,6 +4871,124 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     return ok;
 }
 
+// A layer that keeps the last texture it handed out, to read back what a frame put on screen.
+@interface SmokeCaptureMetalLayer : CAMetalLayer
+@property (nonatomic, strong) id<MTLTexture> last;
+@end
+
+@implementation SmokeCaptureMetalLayer
+- (id<CAMetalDrawable>)nextDrawable {
+    id<CAMetalDrawable> drawable = [super nextDrawable];
+    self.last = drawable.texture;
+    return drawable;
+}
+@end
+
+enum { FX_W = 192, FX_H = 128, FX_BYTES = FX_W * FX_H * 4 };
+
+// The texels of a layer's texture that nothing draws to any more.
+static bool fx_read(id<MTLTexture> t, uint8_t *out) {
+    if (!t || t.framebufferOnly || t.width != FX_W || t.height != FX_H) return false;
+    id<MTLBuffer> buf = [t.device newBufferWithLength:FX_BYTES options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[t.device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(FX_W, FX_H, 1) toBuffer:buf destinationOffset:0
+        destinationBytesPerRow:FX_W * 4 destinationBytesPerImage:FX_BYTES];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    memcpy(out, buf.contents, FX_BYTES);
+    return true;
+}
+
+static UiMetal *fx_open(CAMetalLayer *layer) {
+    return ui_metal_create((__bridge void *)layer, FX_W / 2, FX_H / 2, 2.0f, layer == nil);
+}
+
+static bool fx_draw(UiMetal *m, const QuadInst *q, uint32_t qn, const StrokeInst *s, uint32_t sn) {
+    return ui_metal_render_frame(m, q, qn, NULL, 0, NULL, 0, NULL, 0, NULL, 0, s, sn, NULL, 0, NULL, 0, 0, 0) != 0u;
+}
+
+// What an offscreen frame holds, through the effect shaders or, with reject, as if they did not build.
+static bool fx_shot(const QuadInst *q, uint32_t qn, const StrokeInst *s, uint32_t sn, bool reject, uint8_t *out) {
+    UiMetal *m = fx_open(nil);
+    if (!m) return false;
+    ui_metal_test_reject_effects(m, reject);
+    bool ok = fx_draw(m, q, qn, s, sn) && ui_metal_read_pixels(m, out, FX_BYTES) == FX_BYTES;
+    ui_metal_destroy(m);
+    return ok;
+}
+
+// Liquid glass and sRGB strokes, on either layer, reach a window's drawables exactly as they reach an
+// offscreen frame. Where they cannot be drawn, the same quads and strokes show as plain ones.
+// `out_live` counts the layers read back: four windows' own and one overlay, less any that had no
+// drawable to show for the frame.
+static bool verify_effect_layers(int *out_live) {
+    static uint8_t got[FX_BYTES], want[FX_BYTES], bare[FX_BYTES];
+    QuadInst q[3] = { quad(0, 0, 96, 64, 0.1f, 0.2f, 0.4f), quad(20, 28, 60, 8, 0.9f, 0.1f, 0.1f), quad(24, 14, 48, 36, 0, 0, 0) };
+    q[2].fill = (blood_f16x4){ 0.02f, 0.06f, 0.02f, 0.3f };
+    q[2].border = (blood_f16x4){ 1, 1, 0, 0.5f };
+    q[2].second_ink = (blood_f16x4){ 0.2f, 0.2f, 0.2f, 0.2f };
+    StrokeInst s[2] = { wire(0, 1), wire(0, 1) };
+    for (int i = 0; i < 2; i++) {
+        s[i].ctrl = (blood_f32x4){ 10, i ? 54 : 10, 48, 32 };
+        s[i].end_w = (blood_f32x4){ 86, i ? 10 : 54, 1.5f, 88 };
+        s[i].arc = (blood_f16x4){ 0, 1, 0, 0 };
+        s[i].meta[3] = 0u;
+    }
+    const uint32_t liquid = 2u | 8u | 16u, srgb = 32u, overlay = 4u;
+    bool ok = fx_shot(q, 2, NULL, 0, false, bare);
+    *out_live = 0;
+    for (uint32_t i = 0; i < 4 && ok; i++) {
+        uint32_t layer_flag = i >= 2 ? overlay : 0u, qn = (i & 1u) ? 3u : 2u, sn = (i & 1u) ? 0u : 2u;
+        q[2].flags = liquid | layer_flag;
+        s[0].meta[2] = s[1].meta[2] = 1u | srgb | layer_flag;
+        ok = fx_shot(q, qn, s, sn, false, want) && memcmp(want, bare, FX_BYTES) != 0;
+        SmokeCaptureMetalLayer *layer = [SmokeCaptureMetalLayer layer];
+        UiMetal *m = fx_open(layer);
+        if (!m) return false;
+        // Until a frame has an effect, drawables stay display-only, which is cheaper.
+        (void)fx_draw(m, q, 2, NULL, 0);
+        bool cheap = layer.last.framebufferOnly;
+        (void)fx_draw(m, q, qn, s, sn);
+        ui_metal_destroy(m); // Waits for the frame.
+        // A machine without a display hands out no drawables.
+        if (!layer.last) continue;
+        *out_live += 1;
+        ok = ok && cheap && fx_read(layer.last, got) && memcmp(got, want, FX_BYTES) == 0;
+        if (!ok) fprintf(stderr, "effect_layers failed: scene %u display-only first=%d then=%d\n", i, cheap, layer.last.framebufferOnly);
+    }
+
+    // Without the shaders: the glass in its own fill and border, the strokes blended as plain ones.
+    q[2].flags = liquid;
+    s[0].meta[2] = s[1].meta[2] = 1u | srgb;
+    bool plain = fx_shot(q, 3, s, 2, true, got);
+    q[2].flags = 0u;
+    s[0].meta[2] = s[1].meta[2] = 1u;
+    plain = plain && fx_shot(q, 3, s, 2, false, want) && memcmp(got, want, FX_BYTES) == 0;
+    if (!plain) fprintf(stderr, "effect_layers failed: fallback\n");
+
+    // A second layer for the overlay has no pixels under it to blur: glass shows its own paint there.
+    SmokeCaptureMetalLayer *base = [SmokeCaptureMetalLayer layer], *over = [SmokeCaptureMetalLayer layer];
+    UiMetal *m = fx_open(base);
+    if (!m) return false;
+    ui_metal_set_overlay_layer(m, (__bridge void *)over);
+    q[2].flags = liquid | overlay;
+    s[0].meta[2] = s[1].meta[2] = 1u | srgb | overlay;
+    (void)fx_draw(m, q, 3, s, 2);
+    ui_metal_destroy(m);
+    if (over.last) {
+        *out_live += 1;
+        q[2].flags = overlay;
+        bool split = fx_shot(q + 2, 1, s, 2, false, want) && fx_read(over.last, got) && memcmp(got, want, FX_BYTES) == 0;
+        if (!split) fprintf(stderr, "effect_layers failed: overlay layer display-only=%d\n", over.last.framebufferOnly);
+        ok = ok && split;
+    }
+    return ok && plain;
+}
+
 static uint32_t smoke_drain_ev_keys(uint64_t h, HostEvent *first_out) {
     uint32_t count = 0u;
     HostEvent evs[16];
@@ -4949,6 +5077,147 @@ static bool smoke_post_cmd_key(
     if (!e) return false;
     [NSApp postEvent:e atStart:NO];
     return true;
+}
+
+static NSArray<NSString *> *subview_classes(NSView *root) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSView *v in root.subviews) [names addObject:NSStringFromClass(v.class)];
+    return names;
+}
+
+static uint64_t webview_sync(uint64_t h, uint64_t view_id, const char *url, NSRect r, bool visible) {
+    return blood_ui_embed_webview_sync(h, view_id, (const uint8_t *)url, strlen(url),
+        (float)r.origin.x, (float)r.origin.y, (float)r.size.width, (float)r.size.height, visible ? 1uLL : 0uLL);
+}
+
+static bool webview_url_is(uint64_t h, uint64_t view_id, const char *want) {
+    uint8_t buf[64] = { 0 };
+    uint64_t len = strlen(want);
+    return blood_ui_embed_webview_url(h, view_id, NULL, 0uLL) == len
+        && (len == 0uLL || blood_ui_embed_webview_url(h, view_id, buf, len - 1uLL) == 0uLL)
+        && blood_ui_embed_webview_url(h, view_id, buf, sizeof(buf)) == len
+        && memcmp(buf, want, (size_t)len) == 0;
+}
+
+@interface UiSmokeNavAction : NSObject
+@property (nonatomic, copy) NSURLRequest *request;
+@end
+
+@implementation UiSmokeNavAction
+@end
+
+static NSInteger smoke_embed_nav_policy(id nav_del, NSView *web, const char *url_cstr) {
+    UiSmokeNavAction *act = [[UiSmokeNavAction alloc] init];
+    if (url_cstr) {
+        NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:url_cstr]];
+        act.request = u ? [NSURLRequest requestWithURL:u] : nil;
+    }
+    __block NSInteger decided = -1;
+    SEL sel = @selector(webView:decidePolicyForNavigationAction:decisionHandler:);
+    ((void (*)(id, SEL, id, id, void (^)(NSInteger)))objc_msgSend)(nav_del, sel, web, act, ^(NSInteger policy) {
+        decided = policy;
+    });
+    return decided;
+}
+
+// A refused URL returns 0 before a web view exists, and leaves a mounted one as it was. A mounted
+// one sits under overlays, follows sync, enforces navigation policy, and goes away on close and adopt.
+static bool verify_embed_webview(void) {
+    if (![NSThread isMainThread]) return false;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        const char title[] = "embed-webview";
+        uint64_t h = blood_ui_open(400, 300, (const uint8_t *)title, sizeof(title) - 1u,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        NSView *root = h ? ((__bridge NSWindow *)blood_mac_nswindow(h)).contentView : nil;
+        if (!root) {
+            if (h) blood_ui_close(h);
+            fprintf(stderr, "embed_webview failed: open\n");
+            return false;
+        }
+        const char *step = NULL;
+#define CHECK_STEP(name, cond) do { if (!step && !(cond)) step = (name); } while (0)
+        const NSRect at = NSMakeRect(10.0, 20.0, 200.0, 100.0);
+        NSArray<NSString *> *bare = subview_classes(root);
+
+        const char *refused[] = {
+            "javascript:alert(1)", "JavaScript:alert(1)", " javascript:alert(1)", "file:///etc/hosts", "data:text/html,x",
+            "blob:https://example.com/x", "example.com", "https://", "http:example.com", "https://[", "\xff\xfe",
+        };
+        for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            CHECK_STEP(refused[i], webview_sync(h, 7uLL, refused[i], at, true) == 0uLL);
+            CHECK_STEP(refused[i], [subview_classes(root) isEqualToArray:bare] && webview_url_is(h, 7uLL, ""));
+            CHECK_STEP(refused[i], blood_ui_embed_webview_close(h, 7uLL) == 0uLL);
+        }
+        const uint8_t nul_url[] = "https://a.example\0b";
+        CHECK_STEP("nul", blood_ui_embed_webview_sync(h, 7uLL, nul_url, sizeof(nul_url) - 1u, 0.0f, 0.0f, 9.0f, 9.0f, 1uLL) == 0uLL);
+        CHECK_STEP("null url", blood_ui_embed_webview_sync(h, 7uLL, NULL, 4uLL, 0.0f, 0.0f, 9.0f, 9.0f, 1uLL) == 0uLL);
+        CHECK_STEP("zero id", webview_sync(h, 0uLL, "about:blank", at, true) == 0uLL);
+        CHECK_STEP("nan", webview_sync(h, 7uLL, "about:blank", NSMakeRect(NAN, 0.0, 9.0, 9.0), true) == 0uLL);
+        CHECK_STEP("still bare", [subview_classes(root) isEqualToArray:bare]);
+
+        CHECK_STEP("mount", webview_sync(h, 7uLL, "about:blank", at, true) == 1uLL);
+        NSView *web = root.subviews.lastObject;
+        CHECK_STEP("class", [NSStringFromClass(web.class) isEqualToString:@"WKWebView"] && root.subviews.count == bare.count + 1u);
+        id nav_del = ((id (*)(id, SEL))objc_msgSend)(web, @selector(navigationDelegate));
+        CHECK_STEP("nav delegate", nav_del != nil
+            && [nav_del respondsToSelector:@selector(webView:decidePolicyForNavigationAction:decisionHandler:)]);
+        if (nav_del) {
+            CHECK_STEP("nav allow https", smoke_embed_nav_policy(nav_del, web, "https://example.com/a") == 1);
+            CHECK_STEP("nav allow http", smoke_embed_nav_policy(nav_del, web, "http://localhost:8080/") == 1);
+            CHECK_STEP("nav allow about", smoke_embed_nav_policy(nav_del, web, "about:blank") == 1);
+            CHECK_STEP("nav cancel app scheme", smoke_embed_nav_policy(nav_del, web, "myapp://launch") == 0);
+            CHECK_STEP("nav cancel ssh", smoke_embed_nav_policy(nav_del, web, "ssh://example.com") == 0);
+            CHECK_STEP("nav cancel file", smoke_embed_nav_policy(nav_del, web, "file:///etc/hosts") == 0);
+            CHECK_STEP("nav cancel js", smoke_embed_nav_policy(nav_del, web, "javascript:alert(1)") == 0);
+            CHECK_STEP("nav cancel data", smoke_embed_nav_policy(nav_del, web, "data:text/html,x") == 0);
+            CHECK_STEP("nav cancel hostless", smoke_embed_nav_policy(nav_del, web, "https://") == 0);
+            CHECK_STEP("nav cancel nil", smoke_embed_nav_policy(nav_del, web, NULL) == 0);
+        }
+        CGFloat top = root.isFlipped ? 20.0 : root.bounds.size.height - 120.0;
+        CHECK_STEP("frame", !web.isHidden && NSEqualRects(web.frame, NSMakeRect(10.0, top, 200.0, 100.0)));
+        CHECK_STEP("url", webview_url_is(h, 7uLL, "about:blank"));
+
+        CHECK_STEP("refuse mounted", webview_sync(h, 7uLL, "file:///etc/hosts", NSMakeRect(0.0, 0.0, 50.0, 50.0), false) == 0uLL);
+        CHECK_STEP("unchanged", !web.isHidden && NSEqualRects(web.frame, NSMakeRect(10.0, top, 200.0, 100.0))
+            && webview_url_is(h, 7uLL, "about:blank"));
+
+        ClipRect over = { .rect = (blood_f32x4){ 50.0f, 50.0f, 120.0f, 80.0f } };
+        CHECK_STEP("overlay hits", blood_ui_set_overlay_hits(h, &over, 1uLL, 1uLL) == 1uLL);
+        (void)blood_ui_present_frame(h, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0);
+        CHECK_STEP("second", webview_sync(h, 8uLL, "about:blank", at, true) == 1uLL);
+        NSArray<NSString *> *order = subview_classes(root);
+        CHECK_STEP("under overlay", order.count == bare.count + 3u && [order.lastObject isEqualToString:@"UiOverlayMetalView"]);
+
+        CHECK_STEP("hide", webview_sync(h, 7uLL, "", NSMakeRect(30.0, 40.0, 150.0, 80.0), false) == 1uLL && web.isHidden);
+        CHECK_STEP("kept page", webview_url_is(h, 7uLL, "about:blank") && web.frame.size.width == 150.0);
+        CHECK_STEP("empty rect", webview_sync(h, 7uLL, "", NSMakeRect(30.0, 40.0, 0.0, 80.0), true) == 1uLL && web.isHidden);
+
+        CHECK_STEP("reload", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_RELOAD) == 1uLL);
+        CHECK_STEP("stop", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_STOP) == 1uLL);
+        CHECK_STEP("no history", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_BACK) == 0uLL
+            && blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_FORWARD) == 0uLL);
+        CHECK_STEP("bad op", blood_ui_embed_webview_nav(h, 7uLL, 4u) == 0uLL);
+
+        for (uint64_t id = 20uLL; id < 34uLL; id++) CHECK_STEP("fill", webview_sync(h, id, "", at, false) == 1uLL);
+        CHECK_STEP("full", webview_sync(h, 40uLL, "", at, false) == 0uLL && root.subviews.count == bare.count + 17u);
+
+        CHECK_STEP("close one", blood_ui_embed_webview_close(h, 7uLL) == 1uLL && web.superview == nil
+            && ((id (*)(id, SEL))objc_msgSend)(web, @selector(navigationDelegate)) == nil);
+        CHECK_STEP("gone", blood_ui_embed_webview_nav(h, 7uLL, UI_WEBVIEW_NAV_STOP) == 0uLL && webview_url_is(h, 7uLL, ""));
+        CHECK_STEP("close all", blood_ui_embed_webview_close(h, 0uLL) == 1uLL && ![subview_classes(root) containsObject:@"WKWebView"]);
+
+        CHECK_STEP("remount", webview_sync(h, 9uLL, "about:blank", at, true) == 1uLL);
+        uint64_t adopted = blood_ui_adopt(h);
+        if (adopted) h = adopted;
+        CHECK_STEP("adopt", adopted != 0uLL && ![subview_classes(root) containsObject:@"WKWebView"]);
+        CHECK_STEP("remount for close", webview_sync(h, 9uLL, "about:blank", at, true) == 1uLL);
+        blood_ui_close(h);
+        CHECK_STEP("window close", ![subview_classes(root) containsObject:@"WKWebView"]);
+#undef CHECK_STEP
+        if (step) fprintf(stderr, "embed_webview failed: %s\n", step);
+        return step == NULL;
+    }
 }
 
 static bool verify_edit_responder(void) {
@@ -7191,6 +7460,8 @@ int main(int argc, char **argv) {
             bool glyph_budget = verify_glyph_budget_and_atlas_wake();
             int ov_alloc = 0;
             bool overlay = verify_overlay_layer_lifecycle(&ov_alloc);
+            int fx_live = 0;
+            bool effects = verify_effect_layers(&fx_live);
             bool frac_clip = verify_fractional_scale_clip_seam();
             bool async_wakes = ui_shell_test_async_wakes();
             bool icon_wake = ui_shell_test_icon_ready_wake();
@@ -7204,16 +7475,18 @@ int main(int argc, char **argv) {
             bool wheel_phase = ui_shell_test_wheel_phase();
             bool wheel_scale = ui_shell_test_wheel_scale();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
+            bool embed_webview = verify_embed_webview();
             bool edit_responder = verify_edit_responder();
             bool text_context = verify_text_context();
             bool a11y_text = verify_a11y_text();
             bool color_emoji = verify_color_emoji();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s wheel_scale=%s modal_budget=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s mat_metallib=%s overlay_lifecycle=%s ov_alloc=%d effect_layers=%s fx_live=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s menu_key_repeat=%s full_keyboard_access=%s pointer_down_info=%s secondary_click=%s pointer_buttons=%s selectable_menu=%s wheel_phase=%s wheel_scale=%s modal_budget=%s embed_webview=%s edit_responder=%s text_context=%s a11y_text=%s color_emoji=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", mat_metallib ? "ok" : "FAILED",
                    overlay ? "ok" : "FAILED", ov_alloc,
+                   effects ? "ok" : "FAILED", fx_live,
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", menu_key_repeat ? "ok" : "FAILED",
@@ -7225,11 +7498,12 @@ int main(int argc, char **argv) {
                    wheel_phase ? "ok" : "FAILED",
                    wheel_scale ? "ok" : "FAILED",
                    modal_budget ? "ok" : "FAILED",
+                   embed_webview ? "ok" : "FAILED",
                    edit_responder ? "ok" : "FAILED",
                    text_context ? "ok" : "FAILED",
                    a11y_text ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && wheel_scale && modal_budget && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && mat_metallib && glyph_budget && overlay && effects && frac_clip && async_wakes && icon_wake && ime_repeat && menu_key_repeat && full_keyboard_access && pointer_down_info && secondary_click && pointer_buttons && selectable_menu && wheel_phase && wheel_scale && modal_budget && embed_webview && edit_responder && text_context && a11y_text && color_emoji ? 0 : 1;
         }
     }
 #endif
@@ -7482,7 +7756,7 @@ int main(int argc, char **argv) {
         && pic > 30000 && coloured > 30000 && words > 500 && chalk > 200 && lines > 500
         && glass_ok && slots_ok && frost_ok && rim > 200 && chrome_ok && icons_ok &&
         metrics_ok && exact_size_ok && colon_ok && text_cache_ok && label_cache_ok;
-    printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s frame_cache=%s raster_scratch=%s label_cache=%s\n",
+    printf("text_phase1: font_metrics=%s exact_size=%s tabular_colon=%s wrap_cache=%s raster_scratch=%s label_cache=%s\n",
            metrics_ok ? "ok" : "FAILED", exact_size_ok ? "ok" : "FAILED", colon_ok ? "ok" : "FAILED",
            text_cache_ok ? "ok" : "FAILED", text_cache_ok ? "ok" : "FAILED", label_cache_ok ? "ok" : "FAILED");
     printf("smoke_mac: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu hotkey_lifecycle=%s hotkeys=%u keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu chalk_px=%zu stroke_px=%zu glass_knobs=%s ext_slots=%s ext_px=%zu/%zu/%zu/%zu cleared_px=%zu frost=%s stripes=%d frosted=%d glass_rim_px=%zu chrome=%s icons=%s icon_px=%zu/%zu/%zu hooks=%s text_shift=%s evicted=%llu -> %s\n",

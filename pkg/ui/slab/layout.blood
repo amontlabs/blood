@@ -664,6 +664,21 @@ priv fn compute_text_cut<T: ui.engine.TextSystem>(
     text_cut(t, font, decl.bytes, at, len, width, full_w, mode, laid.ellipsis_bytes, mut laid.cut_scratch)
 }
 
+/// Leaves the white space at the end of text `i` out of the line the host draws in a box `width`
+/// points wide, when it has no room there. It hangs out of the box, as from a wrapped line: with it
+/// the host would find the line more than a point too long, and cut letters off for an ellipsis.
+@budget(max_heap_allocs: 0)
+priv fn hang_white_end(decl: ui.engine.Decl, i: u64, width: f32, mut laid: ui.engine.Laid) {
+    if !(laid.line[i] - width > 1.0) { return }
+    let at = decl.text_at[i].to_u64()
+    let end = at + decl.text_len[i].to_u64()
+    if end > decl.bytes.len() { return }
+    let shown = trimmed_len(decl.bytes.view_of()[at..end])
+    if at + shown < end {
+        laid.cuts.push(ui.engine.TextCutAt { node: i.to_u32(), span: ui.engine.TextCutSpan { prefix_len: shown.to_u32() } })
+    }
+}
+
 /// Pass 1 down: node `i` has its width; text narrower than its line wraps (the second probe),
 /// and each child gets its width and x.
 priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>, i: u64, t: T, mut laid: ui.engine.Laid) needs { HostTextOps } {
@@ -680,7 +695,8 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
     let unnarrowed = unnarrowed_w(widths[i], r.w, laid.nat[i].w, max_w)
     match decl.kind[i] {
         ui.engine.Kind.Text => {
-            let cut = decl.styles[decl.style[i].to_u64()].text_cut
+            let st = decl.styles[decl.style[i].to_u64()]
+            let cut = st.text_cut
             if cut != ui.TextCut.None {
                 if decl.text_len[i] != 0u32 {
                     let has_break = span_has_line_break(decl.bytes.view_of(), decl.text_at[i], decl.text_len[i])
@@ -691,9 +707,16 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                         laid.cuts.push(ui.engine.TextCutAt { node: i.to_u32(), span })
                     }
                 }
-            } else if text_probes_wrap(decl, widths[i], heights[i], laid, i, r.w) {
-                let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: inner_w })
-                laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], ink.h + pad_y(pad)))
+            } else {
+                if text_probes_wrap(decl, widths[i], heights[i], laid, i, r.w) {
+                    // The very width it is drawn at, not one a rounding step away.
+                    let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: ui.engine.inset_rect(r, pad).w })
+                    laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], ink.h + pad_y(pad)))
+                }
+                let trim_bit: u8 = if st.text_trim == ui.TextTrim.Cap { ui.engine.RUN_TRIM_CAP } else { 0u8 }
+                if !unnarrowed && !ui.engine.text_run_is_wrapped(trim_bit, decl.font[i].effective_pt(), laid.nat[i].h - pad_y(pad)) {
+                    hang_white_end(decl, i, inner_w, mut laid)
+                }
             }
         }
         ui.engine.Kind.Row { align: _ } => {
@@ -854,15 +877,17 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
                     }
                 } else if !is_field {
                     let cut = decl.styles[decl.style[i].to_u64()].text_cut
+                    let text_w = button_text_rect_in(r, pad, laid.cell_medium).w
                     if cut != ui.TextCut.None {
                         let has_break = span_has_line_break(decl.bytes.view_of(), decl.text_at[i], decl.text_len[i])
-                        let text_w = button_text_rect_in(r, pad, laid.cell_medium).w
                         let overflows = !unnarrowed && (!(text_w > 0.0) || laid.line[i] - text_w > TEXT_CUT_SLACK_PT)
                         if overflows || has_break {
                             let cut_w = if unnarrowed && laid.line[i] > text_w { laid.line[i] } else { text_w }
                             let span = compute_text_cut(decl, i, cut_w, cut, t, mut laid)
                             laid.cuts.push(ui.engine.TextCutAt { node: i.to_u32(), span })
                         }
+                    } else if !unnarrowed {
+                        hang_white_end(decl, i, text_w, mut laid)
                     }
                 }
             }

@@ -151,6 +151,7 @@ bool     ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *sp
 uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, float size, uint64_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);
 bool     ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, float *width);
 float    ui_metal_measure_text(UiMetal *m, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
+uint64_t ui_metal_wrap_text(UiMetal *m, const uint8_t *text, uint64_t len, float size_pt, uint64_t face, float width, uint64_t limit, WrappedSpan *lines, uint64_t cap, float *widest, uint64_t widest_cap);
 bool     ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4]);
 uint32_t ui_metal_upload_image(UiMetal *m, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_metal_release_image(UiMetal *m, uint32_t image);

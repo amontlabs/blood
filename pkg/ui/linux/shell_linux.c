@@ -2411,6 +2411,19 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }
 uint64_t blood_ui_system_dark(void) { return 0uLL; }
+uint64_t blood_ui_embed_webview_sync(
+    uint64_t host, uint64_t id, const uint8_t *url, uint64_t url_len,
+    float x, float y, float w, float h, uint64_t visible
+) {
+    (void)host; (void)id; (void)url; (void)url_len; (void)x; (void)y; (void)w; (void)h; (void)visible; return 0uLL;
+}
+uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t id, uint32_t op) {
+    (void)host; (void)id; (void)op; return 0uLL;
+}
+uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t id) { (void)host; (void)id; return 0uLL; }
+uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t id, uint8_t *out, uint64_t out_len) {
+    (void)host; (void)id; (void)out; (void)out_len; return 0uLL;
+}
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
@@ -2731,6 +2744,19 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }
 uint64_t blood_ui_system_dark(void) { return 0uLL; }
+uint64_t blood_ui_embed_webview_sync(
+    uint64_t host, uint64_t id, const uint8_t *url, uint64_t url_len,
+    float x, float y, float w, float h, uint64_t visible
+) {
+    (void)host; (void)id; (void)url; (void)url_len; (void)x; (void)y; (void)w; (void)h; (void)visible; return 0uLL;
+}
+uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t id, uint32_t op) {
+    (void)host; (void)id; (void)op; return 0uLL;
+}
+uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t id) { (void)host; (void)id; return 0uLL; }
+uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t id, uint8_t *out, uint64_t out_len) {
+    (void)host; (void)id; (void)out; (void)out_len; return 0uLL;
+}
 void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     (void)host; (void)out; (void)cap;
@@ -2750,5 +2776,14 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
     (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
+    return 0uLL;
+}
+
+// text_linux.c wraps at spaces, by the rule of HostText.wrap: 0 leaves the breaking to that.
+uint64_t blood_ui_wrap_text(uint64_t host, const uint8_t *text, uint64_t len, float size_pt, uint64_t face,
+                            float width, uint64_t limit, WrappedSpan *lines, uint64_t cap,
+                            float *widest, uint64_t widest_cap) {
+    (void)host; (void)text; (void)len; (void)size_pt; (void)face; (void)width; (void)limit;
+    (void)lines; (void)cap; (void)widest; (void)widest_cap;
     return 0uLL;
 }

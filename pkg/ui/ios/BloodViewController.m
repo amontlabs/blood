@@ -98,6 +98,11 @@ float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, 
     return ui_metal_measure_text(surface(h).renderer, p, n, pt, (uint32_t)weight, family, len);
 }
 
+uint64_t blood_ui_wrap_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, uint64_t face, float width,
+                            uint64_t limit, WrappedSpan *lines, uint64_t cap, float *widest, uint64_t widest_cap) {
+    return ui_metal_wrap_text(surface(h).renderer, p, n, pt, face, width, limit, lines, cap, widest, widest_cap);
+}
+
 uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
     BloodSurface *s = surface(h);
     if (!s || !s.renderer || !out || out_cap < 4u || face > UINT32_MAX) return 0;
@@ -222,6 +227,23 @@ uint64_t blood_ui_set_text_context(uint64_t h, const UiTextContext *ctx, uint64_
 
 uint64_t blood_ui_system_dark(void) {
     return 0uLL;
+}
+
+uint64_t blood_ui_embed_webview_sync(
+    uint64_t host, uint64_t id, const uint8_t *url, uint64_t url_len,
+    float x, float y, float w, float h, uint64_t visible
+) {
+    (void)host; (void)id; (void)url; (void)url_len; (void)x; (void)y; (void)w; (void)h; (void)visible; return 0uLL;
+}
+
+uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t id, uint32_t op) {
+    (void)host; (void)id; (void)op; return 0uLL;
+}
+
+uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t id) { (void)host; (void)id; return 0uLL; }
+
+uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t id, uint8_t *out, uint64_t out_len) {
+    (void)host; (void)id; (void)out; (void)out_len; return 0uLL;
 }
 
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }

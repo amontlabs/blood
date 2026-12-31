@@ -35,8 +35,10 @@ pub struct Window {
     a11y_dirty: bool
     /// Active pointer cursor shape applied to the native host (starts at `Default`).
     cursor: ui.PointerCursor
-    /// Monotonic revision bumped whenever `Window.font` binds or rebinds a face slot,
-    /// keying `HostText` so `HostMemo` caches `FACE_USER` labels and invalidates on rebind.
+    /// Monotonic revision bumped whenever host text may measure differently: `Window.font` binds or
+    /// rebinds a face slot, `Window.font_features` or `Window.set_ui_scale` succeeds, or the window
+    /// moves to a display of another backing scale. It keys `HostText`, so `HostMemo` caches
+    /// `FACE_USER` labels and drops them on a bump.
     fontset_rev: u64
     /// Persistent hot-box slot for synchronous live-resize state: holds a `Vec<LiveRelayoutBox>`
     /// (one entry for `poll_window`, or every parked window during multi-window live resize),
@@ -56,6 +58,8 @@ pub struct Window {
     priv defer_encode: bool = false
     /// True when the latest onscreen `present_frame` carried bit 0 (`active`); unaffected by offscreen submits.
     priv last_onscreen_active: bool = false
+    /// Backing pixels per point that text was last laid out for; `0.0` while on no known display.
+    priv backing_scale: f32 = 0.0
 }
 
 priv fn new_window_shell(move core: ui.engine.ShellCore, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
@@ -115,6 +119,7 @@ pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.
     let core = ui.engine.ShellCore.open_host(open_w, open_h, bytes.view_of(), raw_bits, theme)
     let handle = core.host_handle()
     let sh = new_window_shell(move core, mode, window_capabilities(handle))
+    sh.backing_scale = host_backing_scale(sh)
     if handle != 0u64 && has_min {
         let _ = sh.set_min_size(min_w, min_h)
     }
@@ -132,6 +137,7 @@ pub fn Window.adopt(handle: u64, theme: ui.tokens.Theme, mode: ui.SurfaceMode) -
     let core = ui.engine.ShellCore.adopt_host(handle, theme)
     let caps = window_capabilities(core.host_handle())
     let sh = new_window_shell(move core, mode, caps)
+    sh.backing_scale = host_backing_scale(sh)
     if sh.is_open() {
         let _ = sh.set_theme(theme)
         let (raw_min_w, raw_min_h) = mode.min_size_pt()
@@ -206,6 +212,58 @@ pub fn system_dark() -> Option<ui.tokens.Theme> needs { ui.WindowHost } {
     }
 }
 
+/// Shows web view `id` (nonzero) at `(x, y, w, h)` logical points from the window's top left,
+/// mounting it on first use. Call it again to move, hide, or navigate it.
+///
+/// `url` must be `http:`, `https:`, or `about:`; `""` keeps the current page, and repeating a URL
+/// does not reload it. Base content paints under the web view and overlays paint over it. Returns
+/// `false`, with nothing mounted or changed, when `url` is refused, the window is closed or
+/// headless, 16 web views are open, or the host is not macOS.
+pub fn Window.embed_webview_sync(
+    sh: ui.Window,
+    id: u64,
+    url: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    visible: bool,
+) -> bool needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host == 0u64 || id == 0u64 { return false }
+    let bytes = ui.engine.shell_bytes(url)
+    ui.WindowHost.embed_webview_sync(host, id, bytes.view_of(), x, y, w, h, ui.engine.shell_flag(visible)) == 1u64
+}
+
+/// Runs `op` (`WEBVIEW_NAV_*`) on web view `id`; false when it is absent or has no page to go to.
+pub fn Window.embed_webview_nav(sh: ui.Window, id: u64, op: u8) -> bool needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    host != 0u64 && ui.WindowHost.embed_webview_nav(host, id, op.to_u32()) == 1u64
+}
+
+/// Removes web view `id`, or every web view of the window when `id` is `0`. Closing the window
+/// removes them too.
+pub fn Window.embed_webview_close(sh: ui.Window, id: u64) needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host != 0u64 {
+        let _ = ui.WindowHost.embed_webview_close(host, id)
+    }
+}
+
+/// The URL web view `id` shows now, after links and redirects; `""` when there is none.
+pub fn Window.embed_webview_url(sh: ui.Window, id: u64) -> str needs { ui.WindowHost } {
+    let host = sh.core.host_handle()
+    if host == 0u64 { return "" }
+    provide { std.mem.Arena } {
+        let empty: [u8] = std.slice.new<u8>(0, 0)
+        let len = ui.WindowHost.embed_webview_url(host, id, mut empty)
+        if len == 0u64 { return "" }
+        let out: [u8] = std.slice.new<u8>(len, 0)
+        if ui.WindowHost.embed_webview_url(host, id, mut out) != len { return "" }
+        std.text.from_utf8_lossy(out)
+    }
+}
+
 /// Sets the window stacking level (`WindowLevel`); false when closed or rejected.
 @budget(max_heap_allocs: 0)
 pub fn Window.set_window_level(mut sh: ui.Window, level: ui.WindowLevel) -> bool needs { ui.WindowHost } {
@@ -217,14 +275,17 @@ pub fn Window.set_window_level(mut sh: ui.Window, level: ui.WindowLevel) -> bool
 pub fn Window.set_logical_size(mut sh: ui.Window, w_pt: u32, h_pt: u32) needs { ui.WindowHost } {
     if sh.core.host_handle() != 0u64 && w_pt >= 10u32 && h_pt >= 10u32 {
         ui.WindowHost.set_logical_size(sh.core.host_handle(), w_pt, h_pt)
+        let _ = sh.sync_backing_scale()
     }
 }
 
 /// Sets the window's minimum content size in logical points (`0.0` = unconstrained along that axis).
 @budget(max_heap_allocs: 0)
 pub fn Window.set_min_size(mut sh: ui.Window, min_w_pt: f32, min_h_pt: f32) -> bool needs { ui.WindowHost } {
-    sh.core.host_handle() != 0u64
+    let ok = sh.core.host_handle() != 0u64
         && ui.WindowHost.set_min_size(sh.core.host_handle(), clamp_min_pt(min_w_pt), clamp_min_pt(min_h_pt)) == 1u64
+    if ok { let _ = sh.sync_backing_scale() }
+    ok
 }
 
 /// Sets the window's pointer cursor shape (`PointerCursor`), skipping FFI when unchanged.
@@ -445,6 +506,11 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         } else {
             ui.engine.FrameKind.Idle
         }
+    }
+    // A window dragged to a display of another scale keeps its size, but its text measures anew.
+    if modal_ev.kind == ui.engine.EV_RESIZE && st.sh.sync_backing_scale() {
+        st.text = st.sh.host_text()
+        kind = .Relayout
     }
     if moves && st.motion.sizing_busy(st.shown_ns) { kind = .Relayout }
     if kind is ui.engine.FrameKind.Idle {
@@ -972,6 +1038,10 @@ pub fn Window.font(mut sh: ui.Window, face: u8, spec: str, weight: u8) -> bool n
 /// the same slot, are cleared when `Window.font` fails (resetting the slot to the system face),
 /// and persist across `Window.adopt` (pass `""` to clear). Returns `false` on an invalid/closed
 /// host, rejected slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
+///
+/// Two entries are no OpenType features, and off by default: `trak` spaces the system UI face by
+/// its optical tracking table, and `snap` rounds the slot's line metrics to whole device pixels,
+/// both on wrapped lines as on single ones.
 pub fn Window.font_features(mut sh: ui.Window, face: u8, features: str) -> bool needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return false }
     let bytes = ui.engine.shell_bytes(features)
@@ -1065,6 +1135,35 @@ pub fn Window.window_display(sh: ui.Window) -> Option<ui.DisplayMetrics> needs {
     } else {
         Option<ui.DisplayMetrics>.None
     }
+}
+
+/// The backing scale the host renders `sh` at, or `0.0` while the window is on no known display.
+@budget(max_heap_allocs: 0)
+priv fn host_backing_scale(sh: ui.Window) -> f32 needs { ui.WindowHost } {
+    match sh.window_display() {
+        .Some(d) => ui.nonneg_f32(d.scale)
+        .None => 0.0
+    }
+}
+
+/// Internal to `pkg/ui`: records `scale` as the backing scale of `sh` and bumps `fontset_rev` when it
+/// is a new one. An unknown scale (`0.0`) keeps the last known one, which the window comes back to.
+@budget(max_heap_allocs: 0)
+fn note_backing_scale(mut sh: ui.Window, scale: f32) -> bool {
+    if !(scale > 0.0) || scale == sh.backing_scale { return false }
+    sh.backing_scale = scale
+    sh.fontset_rev = sh.fontset_rev + 1u64
+    true
+}
+
+/// Checks which backing scale the window now shows at, and returns whether it changed (a drag from
+/// a 2x display to a 1x one). Line metrics may be rounded to device pixels, so a new scale drops
+/// every cached text layout. The host reports such a move as an `EV_RESIZE`, at an unchanged size;
+/// `ui.app.Runner`, `Window.run*`, `Window.poll_inputs*` and live resizes call this for each one. A
+/// loop that hands events to `Window.route_event*` or `Scene.input*` itself calls it first.
+@budget(max_heap_allocs: 0)
+pub fn Window.sync_backing_scale(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    note_backing_scale(mut sh, host_backing_scale(sh))
 }
 
 /// Sets logical-to-window UI scale in milli-units (`1000` = `1.0x`; clamped to `750..1600` on

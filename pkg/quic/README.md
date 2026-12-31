@@ -48,9 +48,19 @@ Both calls exist on `Connection` and `Client`, and on `Server` with a `conn_id` 
 - **`export_keying_material(label, context, use_context, out_len)`** derives RFC 8446 §7.5 keying material. Both peers get the same bytes for the same label and context, so signing or comparing them ties an application login to this one TLS session. `label` is at most 249 bytes and `out_len` is `1..=8160`; anything else fails with `Error.InvalidArgument`.
 - **`peer_spki_der()`** returns the DER SubjectPublicKeyInfo of the peer's leaf certificate, whose private key the handshake proved the peer holds, or an empty vector when the peer sent no certificate (servers do not ask clients for one). To pin a self-signed server, use `VerifyMode.InsecureSkipVerify` and compare this value with the pin before sending anything.
 
+## Hybrid Ed448 + ML-DSA-44 signatures (`hybrid_sigalg`)
+
+`hybrid_sigalg: true` on `ClientConfig` or `ServerConfig` adds the TLS 1.3 signature scheme `0xfe48` (private-use range), implemented by an OpenSSL provider in `hybrid_sigalg.c`. It is off by default.
+
+- **Certificate key:** algorithm OID `2.25.15706015608844328098153814057505240489` over the concatenated Ed448, ML-DSA-44, and X448 public keys (a 1457-byte SubjectPublicKeyInfo). `ServerConfig.key_pem` is a PKCS#8 document holding the 32-byte master seed.
+- **Signature:** Ed448 then ML-DSA-44 over the same message, both with context string `stencil-node-v2`. Both halves must verify.
+- **Isolation:** the provider is loaded once into its own `OSSL_LIB_CTX`. TLS contexts built without the option neither offer nor accept the scheme.
+- **Trust:** hybrid certificates are usually self-signed. Use `VerifyMode.InsecureSkipVerify` and compare `peer_spki_der()` with a pin before sending anything; `InsecureSkipVerify` alone authenticates nobody.
+- **Limitation:** Ed448 keys of small order are refused, but keys with a small-order component are not detected, because OpenSSL exposes no Ed448 group operations.
+
 ## Native dependency setup
 
-`pkg/quic/package.blood` compiles `quic_shim.c` (`-std=c11 -Wall -Wextra -O2`) and links:
+`pkg/quic/package.blood` compiles `quic_shim.c` and `hybrid_sigalg.c` (`-std=c11 -Wall -Wextra -O2`) and links:
 
 - `libngtcp2` (`>= 1.16`, tested on `1.25.0`)
 - `libngtcp2_crypto_ossl`
@@ -68,7 +78,7 @@ BLOOD_JOBS=2 blood --db /tmp/blood-quic-db test --release pkg/quic/
 
 ## Trust boundaries & limitations
 
-- **Trusted native FFI (`allow_ffi: true`):** `quic_shim.c`, `libngtcp2`, `libngtcp2_crypto_ossl`, and OpenSSL run as native C code with host process privileges; Blood does not sandbox foreign C libraries. `package.blood` explicitly enumerates all 38 `blood_quic_*` symbols (no wildcards), all `Native` extern ops are `priv`, and Blood code uses zero `std.Unsafe`.
+- **Trusted native FFI (`allow_ffi: true`):** `quic_shim.c`, `hybrid_sigalg.c`, `libngtcp2`, `libngtcp2_crypto_ossl`, and OpenSSL run as native C code with host process privileges; Blood does not sandbox foreign C libraries. `package.blood` explicitly enumerates all 38 `blood_quic_*` symbols (no wildcards), all `Native` extern ops are `priv`, and Blood code uses zero `std.Unsafe`.
 - **Safe defaults:** `ClientConfig.verify` defaults to `VerifyMode.VerifyPeer` and refuses empty `server_name`. `VerifyMode.InsecureSkipVerify` is an explicit opt-in for local test harnesses only. `ServerConfig.max_connections` defaults to `1024` (must be `>= 1`), `Server` advertises `disable_active_migration`, and unread server events drop oldest once `65_536` are queued.
 - **Current scope & limitations:**
   - Targets QUIC v1 (`0x00000001`) over macOS and Linux (Windows `Link` block and Wasm are not supported).

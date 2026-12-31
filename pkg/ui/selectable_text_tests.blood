@@ -782,7 +782,7 @@ test "selectable_text HostText step_host relayout, double-click word drag, custo
         let fill = std.simd.f16x4.to_array(marks[0u64].fill)
         assert fill[0u64].to_f32() > fill[2u64].to_f32() && fill[3u64].to_f32() > 0.35
 
-        // Select wrapped text under HostText (WrapCursor) and relayout 400 -> 180 -> 400 with draw forbidden!
+        // Select wrapped text under HostText and relayout 400 -> 180 -> 400 with draw forbidden!
         let rw = node_rect(w, id_of("wrapped"))
         w.input_with(mut app, ui.Input.Tick { now_ns: 1_000_000_000u64 }, sel_app_draw, sel_app_on)
         w.input_with(mut app, ui.Input.Down { x: rw.x + 4.0, y: rw.y + 8.0 }, sel_app_draw, sel_app_on)
@@ -998,6 +998,36 @@ test "selectable_text proportional TextSystem stops and Style.text_cut End/Middl
     w.input_with(mut app, ui.Input.Down { x: rm.x + 41.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
     w.input_with(mut app, ui.Input.Up { x: rm.x + 41.0, y: rm.y + 8.0 }, draw_cut_prop) { _, move _, move c => c }
     assert w.text_selection() is .Some(sp_r) && sp_r.anchor == 22u32 && sp_r.focus == 22u32
+}
+
+/// Texts that end in white space, in boxes with no room for it, and how many of their bytes show.
+priv const LOOSE_ENDS: [(str, str, u32); 2] = [("ended", "abc def      ", 7u32), ("blank", "             ", 0u32)]
+
+priv fn draw_loose_ends(_u: u64, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        for (key, text, _) in LOOSE_ENDS { v.selectable_text(key, text, ui.SelectableSpec { w: .Fixed(60.0), h: .Fixed(16.0) }) }
+    }
+}
+
+test "selectable_text ends at the last letter where the white space after it has no room, and copies that too" {
+    let w = ui.Scene.open<Msg>(64, 300.0, 240.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let state: u64 = 0u64
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw_loose_ends)
+    for (key, text, shown) in LOOSE_ENDS {
+        let at = node_rect(w, id_of(key))
+        w.input_with(mut state, ui.Input.Down { x: at.right() - 1.0, y: at.y + 8.0 }, draw_loose_ends) { _, move _, move c => c }
+        w.input_with(mut state, ui.Input.Up { x: at.right() - 1.0, y: at.y + 8.0 }, draw_loose_ends) { _, move _, move c => c }
+        assert w.text_selection() is .Some(caret) && caret.anchor == shown && caret.focus == shown
+        w.input_with(mut state, cmd_key('a'), draw_loose_ends) { _, move _, move c => c }
+        assert w.selected_text() is .Some(all) && all == text
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw_loose_ends)
+        for mark in field_mark_quads(sh.core.fb) {
+            let rect = std.simd.f32x4.to_array(mark.rect)
+            assert (rect[0u64] - at.x).abs() < 0.5 && (rect[2u64] - 7.0 * shown.to_f32()).abs() < 0.5
+        }
+    }
 }
 
 priv fn draw_scroll_sel(txt: str, mut v: ui.View<Msg>) {
@@ -1767,10 +1797,12 @@ test "selectable_text culled RTL Arabic vertical moves mirror direction and Core
             }
             assert last_vis > 0u64 && last_vis + 1u64 < 200u64
             let ln_bot = rw.slab.shown.select_lines[last_vis]
-            // Case 1: Click visual right edge (`ln_bot.x + ln_bot.w`) -> logical col 0 (`byte_lo`),
+            // The rows start at the right edge of the text, which is no longer part of it.
+            let start_x = ln_bot.x + ln_bot.w - 0.5
+            // Case 1: Click the visual start of the row -> logical col 0 (`byte_lo`),
             // then Shift+Down -> moves 1 row to `byte_lo` of `last_vis + 1` (52 bytes, NOT 103 bytes / 2 rows!).
-            rw.input_with(mut doc_rtl, ui.Input.Down { x: ln_bot.x + ln_bot.w, y: ln_bot.y + ln_bot.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
-            rw.input_with(mut doc_rtl, ui.Input.Up { x: ln_bot.x + ln_bot.w, y: ln_bot.y + ln_bot.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            rw.input_with(mut doc_rtl, ui.Input.Down { x: start_x, y: ln_bot.y + ln_bot.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            rw.input_with(mut doc_rtl, ui.Input.Up { x: start_x, y: ln_bot.y + ln_bot.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
             let sp0 = rw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
             assert sp0.focus == last_vis.to_u32() * row_stride
             rw.input_with(mut doc_rtl, shift_key(ui.KeyIn.Down), draw_scrolled_400) { _, move _, move c => c }
@@ -1782,8 +1814,8 @@ test "selectable_text culled RTL Arabic vertical moves mirror direction and Core
             // culled (`stop_count == 0`) while row 1 is visible (`stop_count > 0`), then Shift+Down ->
             // lands at col 0 of row 1 (`row_stride`), NOT col 51 (line end)!
             let ln0 = rw.slab.shown.select_lines[0u64]
-            rw.input_with(mut doc_rtl, ui.Input.Down { x: ln0.x + ln0.w, y: ln0.y + ln0.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
-            rw.input_with(mut doc_rtl, ui.Input.Up { x: ln0.x + ln0.w, y: ln0.y + ln0.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            rw.input_with(mut doc_rtl, ui.Input.Down { x: start_x, y: ln0.y + ln0.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
+            rw.input_with(mut doc_rtl, ui.Input.Up { x: start_x, y: ln0.y + ln0.h * 0.5 }, draw_scrolled_400) { _, move _, move c => c }
             let sp_top = rw.text_selection() ?? ui.TextSelectionSpan { id: ui.Id.none(), anchor: 0u32, focus: 0u32, lo: 0u32, hi: 0u32 }
             assert sp_top.focus == 0u32
             rw.input_with(mut doc_rtl, ui.Input.Wheel { x: 40.0, y: 40.0, dy: ln0.h + 1.0 }, draw_scrolled_400) { _, move _, move c => c }

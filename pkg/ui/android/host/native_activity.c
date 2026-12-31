@@ -1235,6 +1235,24 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id)
     return result;
 }
 
+// Android gets wrapped text one line at a time, already broken by Blood: 0 leaves the breaking to it.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_wrap_text(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    float size_pt,
+    uint64_t face,
+    float width,
+    uint64_t limit,
+    WrappedSpan *lines_ptr,
+    uint64_t lines_len,
+    float *widest_ptr,
+    uint64_t widest_len) {
+    (void)host; (void)text_ptr; (void)text_len; (void)size_pt; (void)face; (void)width; (void)limit;
+    (void)lines_ptr; (void)lines_len; (void)widest_ptr; (void)widest_len;
+    return 0uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     uint64_t host,
     float size_pt,
@@ -1431,6 +1449,23 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_set_text_context(
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_system_dark(void) {
     return 0uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_embed_webview_sync(
+    uint64_t host, uint64_t id, const uint8_t *url, uint64_t url_len,
+    float x, float y, float w, float h, uint64_t visible
+) {
+    (void)host; (void)id; (void)url; (void)url_len; (void)x; (void)y; (void)w; (void)h; (void)visible; return 0uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_embed_webview_nav(uint64_t host, uint64_t id, uint32_t op) {
+    (void)host; (void)id; (void)op; return 0uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_embed_webview_close(uint64_t host, uint64_t id) { (void)host; (void)id; return 0uLL; }
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_embed_webview_url(uint64_t host, uint64_t id, uint8_t *out, uint64_t out_len) {
+    (void)host; (void)id; (void)out; (void)out_len; return 0uLL;
 }
 
 // --- Input translation ---

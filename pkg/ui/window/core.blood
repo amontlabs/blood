@@ -850,6 +850,8 @@ priv fn route_start_step<Msg: std.Clone>(move d: RouteDriver, mut sh: ui.Window,
     if d.ev.kind == EV_COMMIT || d.ev.kind == EV_SELECT || d.ev.kind == EV_PREEDIT {
         sh.core.text_context_dirty = true
     }
+    // A resize also reports a move to a display of another scale: text is laid out for it below.
+    if d.ev.kind == EV_RESIZE { let _ = sh.sync_backing_scale() }
     let commit_waits = d.ev.kind == EV_COMMIT && (d.ev.mods & COMMIT_COMPOSED) != 0u32 && w.eph.deferred_selection is Option.Some(_)
     if w.auto_confirm && !commit_waits && w.needs_routes_step() && ev_needs_routes(d.ev) {
         let was_frozen = w.routing.pointer_frozen

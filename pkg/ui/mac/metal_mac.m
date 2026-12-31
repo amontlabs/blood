@@ -90,7 +90,20 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define FONT_CACHE_SIZE        256
 #define WIDTH_CACHE_SIZE  4096
 #define WIDTH_MAX_BYTES   96
-#define CTFRAME_CACHE_SIZE 128
+// Wrapped paragraphs are kept for reuse until they take about WRAP_KEEP_BYTES, and those of the
+// last two frames for longer. Laying text out draws no frame: each WRAP_FRESH_BYTES of it count as
+// one, enough for a layout of thousands of paragraphs to find them all again in the next.
+#define WRAP_BUCKETS      1024u
+#define WRAP_KEEP_BYTES   (8uLL << 20)
+#define WRAP_FRESH_BYTES  (64uLL << 20)
+// What Core Text takes for Latin text: a typesetter for each byte of it, and a line. Chinese and
+// Arabic take up to four times that.
+#define WRAP_TEXT_COST    38uLL
+#define WRAP_LINE_COST    1536uLL
+#define WRAP_ENTRY_COST   1024uLL
+// How far past its box a line may run before it breaks, in points. A box that hugs its text gets
+// its width through a chain of float sums, which lose more than the 0.0002 pt Core Text allows.
+#define WRAP_FIT_SLACK    0.005
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES       256
 // TextRun.face slots 0..6 are the system faces; from FACE_USER on an app registers its own.
@@ -99,9 +112,27 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define FACE_TABULAR_MONO 6
 #define FACE_USER         16
 #define FACE_SLOTS        256
-// Overlay quads flagged QUAD_FROST that get a frosted backdrop in one frame; the rest draw unfrosted.
-#define MAX_FROSTED      8
-#define QUAD_FROST       16u
+// Overlay quads flagged QUAD_FROST that get a frosted backdrop in one frame, and QUAD_LIQUID_GLASS
+// quads in each layer that refract what is under them; the rest draw as plain quads.
+#define MAX_FROSTED       8
+#define QUAD_LIQUID_GLASS 2u
+#define QUAD_LIQUID_DARK  8u
+#define QUAD_FROST        16u
+#define STROKE_SRGB_BIT   32u
+
+typedef struct {
+    float rect[4];        // x, y, w, h in pt
+    float viewport_pt[2]; // vw, vh in pt
+    float target_px[2];   // target width, height in px
+    float tone[4];        // k, c, alpha, bow
+    float tint[4];        // tint_rgb (straight sRGB), g0
+    float light[4];       // g1, band, bead_strength, lens_strength
+    float params[4];      // scale, cap, squircle, radii_tl
+    float radii[4];       // tl, tr, br, bl
+    float border_srgb[4]; // straight sRGB border RGB + alpha
+    float border_meta[4]; // border_w_pt, opacity, 0, 0
+    float shadow[4];      // blur, dy, alpha, and how far around the rect to draw
+} LiquidGlassUniforms;
 
 typedef struct {
     uint64_t key;
@@ -122,20 +153,42 @@ typedef struct {
     uint8_t  bytes[WIDTH_MAX_BYTES];
 } WidthCacheEntry;
 
-// Multiline CoreText frames, keyed by text bytes and layout box. Retained frames keep their
-// lines; a hit skips attributed-string, paragraph-style and framesetter construction entirely.
 typedef struct {
-    uint64_t hash;
-    uint64_t width_milli;
-    uint64_t height_milli;
-    uint64_t last_use;
+    WrappedSpan span;
+    float full;           // The narrowest box that breaks the text here, `width` at most.
+    double ascent;        // Of the tallest font on the line.
+    double descent;
+} WrapLine;
+
+// A text at one size and face, broken into the lines it has in a box of one width. Layout,
+// selection and the scene exporter read these lines and the painter draws them, so a box is never
+// sized for other lines than the ones it shows. The typesetter is most of the cost: entries that
+// differ only in width share it.
+typedef struct WrapEntry {
+    struct WrapEntry *next; // In the same bucket.
+    uint64_t hash;        // text_hash, which leaves out the width.
+    uint64_t epoch;       // Value of wrap_epoch at the last use.
+    uint64_t cost;        // Rough bytes held.
+    uint8_t *text;        // Owned copy of `len` bytes.
     uint32_t len;
     uint16_t size_milli;
     uint8_t  face;
-    bool     used;
-    uint8_t *text;
-    CTFrameRef frame;
-} CTFrameCacheEntry;
+    bool     has_rtl;     // Some character reads right to left.
+    bool     bidi;        // Some character of the paragraph of the line at `at` does.
+    bool     rtl;         // That paragraph starts at the right.
+    bool     whole;       // `rows` has every line, not only as many as were asked for.
+    float    trak;        // Points of tracking after each letter.
+    float    width;
+    uint32_t at;          // Where the next line starts, in bytes and in UTF-16 units.
+    CFIndex  unit;
+    uint32_t para_end;    // Byte past the paragraph of the line at `at`.
+    CFAttributedStringRef str;
+    CTTypesetterRef setter; // Of `str`.
+    CFDataRef breaks;     // A bit for each UTF-16 unit that Unicode lets a line start with.
+    CFMutableArrayRef lines; // A CTLine for each row, but for the blank one after a last hard break.
+    WrapLine *rows;
+    uint32_t count, cap;
+} WrapEntry;
 
 // Render-thread only. A shaped CTLine can move, recolor, realign and clip every frame without
 // asking Core Text to lay the same label out again. 1024 sets x 4 ways (4096 lines), keyed by
@@ -244,7 +297,8 @@ typedef struct {
 
 typedef struct {
     CTFontRef       font;
-    CFDictionaryRef attrs; // Lazily allocated { kCTFontAttributeName: font }; render-thread only.
+    CFDictionaryRef attrs;      // Lazily allocated { kCTFontAttributeName: font }; render-thread only.
+    CFDictionaryRef attrs_trak; // Same with kCTTrackingAttributeName for SF Pro optical tracking.
     uint32_t        id;
     uint64_t        last_use;
 } FontIdEntry;
@@ -259,10 +313,13 @@ typedef struct {
 } GlyphBlit;
 
 // A registered face: the descriptor CoreText makes a font of at any size (NULL for the system face),
-// plus optional per-slot OpenType feature settings (guarded by font_mu).
+// plus optional per-slot OpenType feature settings, opt-in SF Pro AAT 'trak' tracking, and
+// opt-in device-pixel vertical metric snapping (guarded by font_mu).
 typedef struct {
     CTFontDescriptorRef desc;
     CFArrayRef          features;
+    bool                optical_tracking;
+    bool                snap_metrics;
 } FaceSlot;
 
 typedef struct {
@@ -296,6 +353,8 @@ typedef struct {
     uint32_t        base_s_count;
     uint32_t        ov_s_start;
     uint32_t        ov_s_count;
+    bool            base_srgb_s; // some of the layer's strokes are STROKE_SRGB
+    bool            ov_srgb_s;
     uint32_t        base_ic_count;
     uint32_t        ov_ic_start;
     uint32_t        ov_ic_count;
@@ -304,6 +363,8 @@ typedef struct {
     uint32_t        ov_g_count;
     bool            has_mono_glyphs;
     bool            has_color_glyphs;
+    uint32_t        base_liq_n; // the layer's first liquid-glass quads, the ones drawn as glass
+    uint32_t        ov_liq_n;
     uint32_t        frost_n;
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
@@ -373,7 +434,7 @@ enum {
 
 typedef struct {
     uint32_t base_cand, ov_cand, base_runs, ov_runs;
-    uint32_t line_builds, frame_builds;
+    uint32_t line_builds, wrap_builds;
 } UiMetalTraceFrameCur;
 
 typedef struct {
@@ -386,7 +447,7 @@ typedef struct {
     uint32_t drops;
     uint32_t ph[TRACE_PH_COUNT][UI_METAL_TRACE_CAP];
     uint64_t base_cand, ov_cand, base_runs, ov_runs;
-    uint64_t emitted_glyphs, line_builds, frame_builds;
+    uint64_t emitted_glyphs, line_builds, wrap_builds;
     uint64_t sync_tx, sync_flush;
     uint32_t sync_flush_n;
     uint32_t sync_us[UI_METAL_TRACE_CAP];
@@ -413,6 +474,14 @@ struct UiMetal {
     // Frosted backdrops use a separable blur ping-pong at half-point resolution.
     id<MTLTexture>             blur_tex_a;
     id<MTLTexture>             blur_tex_b;
+    id<MTLTexture>             sharp_copy_tex;
+    id<MTLRenderPipelineState> liquid_glass_pso;
+    id<MTLRenderPipelineState> lg_blur_h_pso;
+    id<MTLRenderPipelineState> lg_blur_v_pso;
+    id<MTLRenderPipelineState> srgb_stroke_pso;
+    // Set once a shader above fails to build, so a frame falls back instead of compiling it again.
+    bool                       liquid_glass_failed;
+    bool                       srgb_stroke_failed;
     uint32_t                   blur_w;
     uint32_t                   blur_h;
     uint32_t                   blur_idle_frames;
@@ -439,7 +508,6 @@ struct UiMetal {
     bool                       used_metallib;
     uint64_t                   instance_grows;
     uint64_t                   glyph_uploads;
-    uint64_t                   txb_frame_builds;
     uint64_t                   txb_raster_grows;
     uint64_t                   label_builds;
     uint64_t                   label_trunc_builds;
@@ -525,9 +593,16 @@ struct UiMetal {
     // different threads. calloc leaves both locks at OS_UNFAIR_LOCK_INIT.
     os_unfair_lock             font_mu;
     uint64_t                   width_gen;
-    CTFrameCacheEntry          txb_frames[CTFRAME_CACHE_SIZE];
-    uint64_t                   txb_frame_clock;
-    os_unfair_lock             txb_frame_mu;
+    // Guards the wraps. Held while their lines are broken and while they are drawn, as Core Text's
+    // objects belong to one thread at a time. Taken before font_mu, never after it.
+    os_unfair_lock             wrap_mu;
+    WrapEntry                 *wraps[WRAP_BUCKETS];
+    uint64_t                   wrap_bytes;  // Rough bytes all entries hold,
+    uint64_t                   wrap_fresh;  // and those added since the last epoch.
+    uint64_t                   wrap_epoch;  // Goes up with every frame that draws text.
+    uint64_t                   wrap_swept;  // Epoch of the last sweep.
+    uint64_t                   wrap_builds; // How often a paragraph had to be broken into lines.
+    CFStringTokenizerRef       wrap_words;  // Kept: opening one takes longer than a short text does.
     uint32_t                   font_count;
     uint64_t                   font_clock;
     FontIdEntry                font_ids[FONT_ID_CAP];
@@ -728,7 +803,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
         "ov_drawable_us=%u/%u/%u/%u encode_commit_us=%u/%u/%u/%u sched_us=%u/%u/%u/%u "
         "offscreen_us=%u/%u/%u/%u base_cand=%llu overlay_cand=%llu "
         "base_runs=%llu overlay_runs=%llu emitted_glyphs=%llu "
-        "line_builds=%llu frame_builds=%llu "
+        "line_builds=%llu wrap_builds=%llu "
         "sync_tx=%llu sync_flush=%llu sync_reasons=%llu/%llu/%llu/%llu/%llu "
         "sync_tx_us=%u/%u/%u/%u%s\n",
         (unsigned long long)t->win_id, (unsigned long long)t->seq, bi, b->n, b->drops,
@@ -745,7 +820,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
         (unsigned long long)b->base_cand, (unsigned long long)b->ov_cand,
         (unsigned long long)b->base_runs, (unsigned long long)b->ov_runs,
         (unsigned long long)b->emitted_glyphs,
-        (unsigned long long)b->line_builds, (unsigned long long)b->frame_builds,
+        (unsigned long long)b->line_builds, (unsigned long long)b->wrap_builds,
         (unsigned long long)b->sync_tx, (unsigned long long)b->sync_flush,
         (unsigned long long)b->sync_reasons[0], (unsigned long long)b->sync_reasons[1],
         (unsigned long long)b->sync_reasons[2], (unsigned long long)b->sync_reasons[3],
@@ -761,7 +836,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
     b->n = 0u;
     b->drops = 0u;
     b->base_cand = b->ov_cand = b->base_runs = b->ov_runs = 0uLL;
-    b->emitted_glyphs = b->line_builds = b->frame_builds = 0uLL;
+    b->emitted_glyphs = b->line_builds = b->wrap_builds = 0uLL;
     b->sync_tx = b->sync_flush = 0uLL;
     b->sync_flush_n = 0u;
     memset(b->sync_reasons, 0, sizeof(b->sync_reasons));
@@ -786,7 +861,7 @@ static void trace_record_frame(UiMetal *m, bool use_offscreen, bool dropped, boo
     b->ov_runs += t->cur.ov_runs;
     b->emitted_glyphs += f->emitted_glyphs;
     b->line_builds += t->cur.line_builds;
-    b->frame_builds += t->cur.frame_builds;
+    b->wrap_builds += t->cur.wrap_builds;
     // Defer interval flush on sync_tx (even at interval == UI_METAL_TRACE_CAP) when the bucket
     // matches ui_metal_trace_sync_tx so its finalizer records the tx in the same batch and flushes.
     const bool defer_sync = sync_tx && bi == (m->headless ? 1u : 0u);
@@ -855,6 +930,113 @@ static inline MTLStorageMode cpu_tex_storage_mode(id<MTLDevice> dev) {
 static CGFloat weight_trait(uint8_t w) {
     if (w == FACE_LIGHT) return -0.40;
     return w == 0 ? 0.0 : (w == 1 ? 0.23 : (w == 2 ? 0.30 : 0.40));
+}
+
+// Returns Apple SF Pro's AAT 'trak' table optical tracking in points for private system UI fonts
+// (matching HarfRust/WebKit shaping on macOS), or 0.0f for monospace/non-SF fonts.
+static float sf_trak_pt(CTFontRef font) {
+    if (!font) return 0.0f;
+    CFStringRef ps = CTFontCopyPostScriptName(font);
+    if (!ps) return 0.0f;
+    bool is_sf_ui = CFStringHasPrefix(ps, CFSTR(".SFNS")) &&
+        CFStringFind(ps, CFSTR("Mono"), 0).location == kCFNotFound;
+    CFRelease(ps);
+    if (!is_sf_ui) return 0.0f;
+    CFDataRef trak = CTFontCopyTable(font, (CTFontTableTag)'trak', kCTFontTableOptionNoOptions);
+    if (!trak) return 0.0f;
+    const uint8_t *p = CFDataGetBytePtr(trak);
+    size_t len = (size_t)CFDataGetLength(trak);
+    double pt = (double)CTFontGetSize(font);
+    double out = 0.0;
+    if (len >= 12u) {
+        uint16_t hoff = (uint16_t)(((uint16_t)p[6] << 8u) | (uint16_t)p[7]);
+        if (hoff != 0u && (size_t)hoff + 8u <= len) {
+            const uint8_t *h = p + hoff;
+            uint16_t nTracks = (uint16_t)(((uint16_t)h[0] << 8u) | (uint16_t)h[1]);
+            uint16_t nSizes = (uint16_t)(((uint16_t)h[2] << 8u) | (uint16_t)h[3]);
+            uint32_t sizeOff = ((uint32_t)h[4] << 24u) | ((uint32_t)h[5] << 16u) | ((uint32_t)h[6] << 8u) | (uint32_t)h[7];
+            for (uint16_t t = 0u; t < nTracks; t++) {
+                size_t te_off = (size_t)hoff + 8u + (size_t)t * 8u;
+                if (te_off + 8u > len) break;
+                const uint8_t *te = p + te_off;
+                int32_t track = (int32_t)(((uint32_t)te[0] << 24u) | ((uint32_t)te[1] << 16u) | ((uint32_t)te[2] << 8u) | (uint32_t)te[3]);
+                uint16_t valOff = (uint16_t)(((uint16_t)te[6] << 8u) | (uint16_t)te[7]);
+                if (track == 0 && nSizes > 0u &&
+                    (size_t)sizeOff + (size_t)nSizes * 4u <= len &&
+                    (size_t)valOff + (size_t)nSizes * 2u <= len) {
+                    int ns = nSizes < 64u ? (int)nSizes : 64;
+                    double sizes[64];
+                    int16_t vals[64];
+                    for (int k = 0; k < ns; k++) {
+                        const uint8_t *sp = p + sizeOff + (size_t)k * 4u;
+                        int32_t fix = (int32_t)(((uint32_t)sp[0] << 24u) | ((uint32_t)sp[1] << 16u) | ((uint32_t)sp[2] << 8u) | (uint32_t)sp[3]);
+                        sizes[k] = (double)fix / 65536.0;
+                        const uint8_t *vp = p + valOff + (size_t)k * 2u;
+                        vals[k] = (int16_t)(((uint16_t)vp[0] << 8u) | (uint16_t)vp[1]);
+                    }
+                    double fval = (double)vals[0];
+                    if (pt <= sizes[0]) {
+                        fval = (double)vals[0];
+                    } else if (pt >= sizes[ns - 1]) {
+                        fval = (double)vals[ns - 1];
+                    } else {
+                        for (int k = 0; k < ns - 1; k++) {
+                            if (pt >= sizes[k] && pt <= sizes[k + 1]) {
+                                double span = sizes[k + 1] - sizes[k];
+                                double u = span > 1e-6 ? (pt - sizes[k]) / span : 0.0;
+                                fval = (double)vals[k] + u * ((double)vals[k + 1] - (double)vals[k]);
+                                break;
+                            }
+                        }
+                    }
+                    unsigned upem = CTFontGetUnitsPerEm(font);
+                    if (upem > 0u) out = fval * pt / (double)upem;
+                    break;
+                }
+            }
+        }
+    }
+    CFRelease(trak);
+    return (float)out;
+}
+
+static CFDictionaryRef create_ctfont_attrs(CTFontRef font, bool optical_tracking) {
+    if (!font) return NULL;
+    if (optical_tracking) {
+        float trak = sf_trak_pt(font);
+        if (fabsf(trak) > 1e-5f) {
+            CGFloat t = (CGFloat)trak;
+            CFNumberRef tn = CFNumberCreate(NULL, kCFNumberCGFloatType, &t);
+            if (tn) {
+                const void *keys[2] = { kCTFontAttributeName, kCTTrackingAttributeName };
+                const void *vals[2] = { font, tn };
+                CFDictionaryRef d = CFDictionaryCreate(NULL, keys, vals, 2,
+                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                CFRelease(tn);
+                return d;
+            }
+        }
+    }
+    const void *keys[1] = { kCTFontAttributeName };
+    const void *vals[1] = { font };
+    return CFDictionaryCreate(NULL, keys, vals, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
+
+static bool face_optical_tracking(UiMetal *m, uint8_t face) {
+    if (!m) return false;
+    os_unfair_lock_lock(&m->font_mu);
+    bool on = m->faces[face].optical_tracking;
+    os_unfair_lock_unlock(&m->font_mu);
+    return on;
+}
+
+static bool face_snap_metrics(UiMetal *m, uint8_t face) {
+    if (!m) return false;
+    os_unfair_lock_lock(&m->font_mu);
+    bool on = m->faces[face].snap_metrics;
+    os_unfair_lock_unlock(&m->font_mu);
+    return on;
 }
 
 // `base` at weight w, or `base` itself when CoreText has no such weight of it.
@@ -1018,6 +1200,8 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
 
 // Returns a +1 retained CTFontRef so concurrent LRU eviction or face rebinding never frees a
 // borrowed font while a caller is measuring, querying metrics, or shaping a run.
+// `out_has_features` is true for a slot with OpenType features or optical tracking: its glyph
+// positions come only from a shaped CTLine, never from the font's plain advances.
 static CTFontRef copy_font_with_meta(UiMetal *m, uint16_t size_milli, uint8_t face, bool *out_system_mono, bool *out_has_features) {
     if (out_system_mono) *out_system_mono = false;
     if (out_has_features) *out_has_features = false;
@@ -1026,7 +1210,7 @@ static CTFontRef copy_font_with_meta(UiMetal *m, uint16_t size_milli, uint8_t fa
     CTFontRef font = get_font_locked(m, size_milli, face);
     if (font) CFRetain(font);
     if (out_system_mono) *out_system_mono = (face == FACE_MONO && m->faces[FACE_MONO].desc == NULL);
-    if (out_has_features) *out_has_features = (m->faces[face].features != NULL);
+    if (out_has_features) *out_has_features = m->faces[face].features != NULL || m->faces[face].optical_tracking;
     os_unfair_lock_unlock(&m->font_mu);
     return font;
 }
@@ -1035,16 +1219,31 @@ static CTFontRef copy_font(UiMetal *m, uint16_t size_milli, uint8_t face) {
     return copy_font_with_meta(m, size_milli, face, NULL, NULL);
 }
 
-// Releases every cached multiline frame and drops its text copies.
-static void txb_frame_cache_clear(UiMetal *m) {
+static void wrap_entry_free(WrapEntry *e) {
+    if (e->lines) CFRelease(e->lines);
+    if (e->str) CFRelease(e->str);
+    if (e->setter) CFRelease(e->setter);
+    if (e->breaks) CFRelease(e->breaks);
+    free(e->rows);
+    free(e->text);
+    free(e);
+}
+
+// Forgets every wrapped paragraph.
+static void wrap_cache_clear(UiMetal *m) {
     if (!m) return;
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    for (uint32_t i = 0; i < CTFRAME_CACHE_SIZE; i++) {
-        if (m->txb_frames[i].frame) CFRelease(m->txb_frames[i].frame);
-        if (m->txb_frames[i].text) free(m->txb_frames[i].text);
-        m->txb_frames[i] = (CTFrameCacheEntry){ 0 };
+    os_unfair_lock_lock(&m->wrap_mu);
+    for (uint32_t i = 0; i < WRAP_BUCKETS; i++) {
+        WrapEntry *e = m->wraps[i];
+        m->wraps[i] = NULL;
+        while (e) {
+            WrapEntry *next = e->next;
+            wrap_entry_free(e);
+            e = next;
+        }
     }
-    os_unfair_lock_unlock(&m->txb_frame_mu);
+    m->wrap_bytes = m->wrap_fresh = 0uLL;
+    os_unfair_lock_unlock(&m->wrap_mu);
 }
 
 // Caller holds font_mu. Drops every cached CTFontRef built from slot `face`.
@@ -1061,10 +1260,10 @@ static void evict_cached_fonts_locked(UiMetal *m, uint8_t face) {
     m->font_count = kept;
 }
 
-// Clears shaped frame/width caches and schedules a glyph-atlas/label/cp_glyph reset next frame.
+// Clears the wrapped paragraphs and measured widths and schedules a glyph-atlas/label/cp_glyph reset next frame.
 // Caller must not hold font_mu.
 static void invalidate_face_caches(UiMetal *m) {
-    txb_frame_cache_clear(m);
+    wrap_cache_clear(m);
     os_unfair_lock_lock(&m->width_mu);
     memset(m->width_cache, 0, sizeof(m->width_cache));
     m->width_gen++;
@@ -1073,9 +1272,9 @@ static void invalidate_face_caches(UiMetal *m) {
 }
 
 // Atomically swaps slot `face`'s descriptor and drops every cached face made from `face` inside
-// `font_mu`, then clears cached frames/widths and marks the glyph atlas for reset next frame.
-// Preserves `m->faces[face].features` when `desc != NULL`; clears and releases it when
-// `desc == NULL` (failed rebind resetting the slot to the fallback system face).
+// `font_mu`, then clears wrapped paragraphs and widths and marks the glyph atlas for reset next frame.
+// Preserves the slot's features, tracking and metric snapping when `desc != NULL`; clears them
+// when `desc == NULL` (failed rebind resetting the slot to the fallback system face).
 static void replace_face(UiMetal *m, uint8_t face, CTFontDescriptorRef desc) {
     CTFontDescriptorRef old_desc = NULL;
     CFArrayRef old_features = NULL;
@@ -1085,6 +1284,8 @@ static void replace_face(UiMetal *m, uint8_t face, CTFontDescriptorRef desc) {
     if (!desc) {
         old_features = m->faces[face].features;
         m->faces[face].features = NULL;
+        m->faces[face].optical_tracking = false;
+        m->faces[face].snap_metrics = false;
     }
     evict_cached_fonts_locked(m, face);
     os_unfair_lock_unlock(&m->font_mu);
@@ -1170,6 +1371,8 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
     while (start < end && is_feature_ws(spec[start])) start++;
     while (end > start && is_feature_ws(spec[end - 1u])) end--;
     CFMutableArrayRef arr = NULL;
+    bool opt_trak = false;
+    bool opt_snap = false;
     if (start < end) {
         arr = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
         if (!arr) return false;
@@ -1217,24 +1420,33 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
                 }
                 val = (int)parsed;
             }
-            CFStringRef tag = CFStringCreateWithBytes(NULL, tag_ptr, 4, kCFStringEncodingASCII, false);
-            CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &val);
-            const void *fkeys[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
-            const void *fvals[2] = { tag, num };
-            CFDictionaryRef entry = (tag && num) ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
-            if (entry) CFArrayAppendValue(arr, entry);
-            if (entry) CFRelease(entry);
-            if (num) CFRelease(num);
-            if (tag) CFRelease(tag);
-            if (!entry) { CFRelease(arr); return false; }
+            if (memcmp(tag_ptr, "trak", 4u) == 0) {
+                opt_trak = (val != 0);
+            } else if (memcmp(tag_ptr, "snap", 4u) == 0) {
+                opt_snap = (val != 0);
+            } else {
+                CFStringRef tag = CFStringCreateWithBytes(NULL, tag_ptr, 4, kCFStringEncodingASCII, false);
+                CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &val);
+                const void *fkeys[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
+                const void *fvals[2] = { tag, num };
+                CFDictionaryRef entry = (tag && num) ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+                if (entry) CFArrayAppendValue(arr, entry);
+                if (entry) CFRelease(entry);
+                if (num) CFRelease(num);
+                if (tag) CFRelease(tag);
+                if (!entry) { CFRelease(arr); return false; }
+            }
             if (comma == end) break;
             pos = comma + 1u;
         }
+        if (CFArrayGetCount(arr) == 0) { CFRelease(arr); arr = NULL; }
     }
     CFArrayRef old_features = NULL;
     os_unfair_lock_lock(&m->font_mu);
     old_features = m->faces[face].features;
     m->faces[face].features = arr;
+    m->faces[face].optical_tracking = opt_trak;
+    m->faces[face].snap_metrics = opt_snap;
     evict_cached_fonts_locked(m, (uint8_t)face);
     os_unfair_lock_unlock(&m->font_mu);
     if (old_features) CFRelease(old_features);
@@ -1262,9 +1474,18 @@ bool ui_metal_font_metrics(UiMetal *m, float size_pt, uint32_t face, float out[4
     uint8_t slot = face < FACE_SLOTS ? (uint8_t)face : 0u;
     CTFontRef font = copy_font(m, sm, slot);
     if (!font) return false;
-    out[0] = (float)CTFontGetAscent(font);
-    out[1] = (float)CTFontGetDescent(font);
-    out[2] = (float)CTFontGetLeading(font);
+    float asc = (float)CTFontGetAscent(font);
+    float desc = (float)CTFontGetDescent(font);
+    float lead = (float)CTFontGetLeading(font);
+    if (face_snap_metrics(m, slot)) {
+        float sc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
+        asc = roundf(asc * sc) / sc;
+        desc = roundf(desc * sc) / sc;
+        lead = roundf(lead * sc) / sc;
+    }
+    out[0] = asc;
+    out[1] = desc;
+    out[2] = lead;
     out[3] = (float)CTFontGetCapHeight(font);
     CFRelease(font);
     return true;
@@ -1276,75 +1497,6 @@ static inline uint64_t fnv1a_bytes(const uint8_t *bytes, uint32_t len) {
         h = (h ^ bytes[i]) * 1099511628211uLL;
     }
     return h == 0 ? 1uLL : h;
-}
-
-static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_milli,
-                               uint8_t face, uint64_t width_milli, uint64_t height_milli) {
-    uint64_t h = fnv1a_bytes(text, len);
-    h = (h ^ (uint64_t)len) * 1099511628211uLL;
-    h = (h ^ size_milli) * 1099511628211uLL;
-    h = (h ^ face) * 1099511628211uLL;
-    h = (h ^ width_milli) * 1099511628211uLL;
-    h = (h ^ height_milli) * 1099511628211uLL;
-    return h;
-}
-
-// Returns a retained cached frame for the exact key, or NULL. Four-slot linear probing keeps
-// lookups bounded while avoiding direct-map thrash between two nearby labels.
-static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                         uint16_t size_milli, uint8_t face,
-                                         uint64_t width_milli, uint64_t height_milli) {
-    if (!m || !text || len == 0) return NULL;
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
-    uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
-    CTFrameRef found = NULL;
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    for (uint32_t i = 0; i < 4; i++) {
-        CTFrameCacheEntry *e = &m->txb_frames[(base + i) & (CTFRAME_CACHE_SIZE - 1)];
-        if (!e->used) break;
-        if (e->hash == h && e->len == len && e->size_milli == size_milli && e->face == face &&
-            e->width_milli == width_milli && e->height_milli == height_milli &&
-            e->frame && e->text && memcmp(e->text, text, len) == 0) {
-            e->last_use = ++m->txb_frame_clock;
-            found = (CTFrameRef)CFRetain(e->frame);
-            break;
-        }
-    }
-    os_unfair_lock_unlock(&m->txb_frame_mu);
-    return found;
-}
-
-// Stores a retained frame and a full copy of its text, evicting the coldest probed entry when
-// the four-slot window is full. Copy failure simply skips caching; rendering still proceeds.
-static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
-                                  uint16_t size_milli, uint8_t face,
-                                  uint64_t width_milli, uint64_t height_milli,
-                                  CTFrameRef frame) {
-    if (!m || !text || len == 0 || !frame) return;
-    uint8_t *copy = malloc(len);
-    if (!copy) return;
-    memcpy(copy, text, len);
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
-    uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    uint32_t slot = base;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0; i < 4; i++) {
-        uint32_t at = (base + i) & (CTFRAME_CACHE_SIZE - 1);
-        CTFrameCacheEntry *e = &m->txb_frames[at];
-        if (!e->used) { slot = at; break; }
-        if (e->last_use < oldest) { oldest = e->last_use; slot = at; }
-    }
-    CTFrameCacheEntry *dst = &m->txb_frames[slot];
-    if (dst->frame) CFRelease(dst->frame);
-    if (dst->text) free(dst->text);
-    CFRetain(frame);
-    *dst = (CTFrameCacheEntry){
-        .hash = h, .width_milli = width_milli, .height_milli = height_milli,
-        .last_use = ++m->txb_frame_clock, .len = len, .size_milli = size_milli,
-        .face = face, .used = true, .text = copy, .frame = frame,
-    };
-    os_unfair_lock_unlock(&m->txb_frame_mu);
 }
 
 typedef struct {
@@ -1488,8 +1640,10 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
     if (!font) return 0;
     NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!string) { CFRelease(font); return 0; }
-    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:string
-        attributes:@{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font }];
+    CFDictionaryRef cf_attrs = create_ctfont_attrs(font, face_optical_tracking(m, (uint8_t)face));
+    NSAttributedString *attr = cf_attrs ? [[NSAttributedString alloc] initWithString:string
+        attributes:(__bridge NSDictionary *)cf_attrs] : nil;
+    if (cf_attrs) CFRelease(cf_attrs);
     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
     if (!line) { CFRelease(font); return 0; }
 
@@ -1795,9 +1949,7 @@ float ui_metal_measure_text(
         CFRelease(font);
         return 0.0f;
     }
-    const void *keys[1] = { kCTFontAttributeName };
-    const void *vals[1] = { font };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef attrs = create_ctfont_attrs(font, !custom_family && face_optical_tracking(m, face));
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     double tw = line ? CTLineGetTypographicBounds(line, NULL, NULL, NULL) : 0.0;
@@ -1826,6 +1978,352 @@ float ui_metal_measure_text(
         os_unfair_lock_unlock(&m->width_mu);
     }
     return out_pt;
+}
+
+// The scalar at s[*i], and moves *i past it. `s` is UTF-8 that Core Foundation accepted.
+static uint32_t utf8_next(const uint8_t *s, uint32_t len, uint32_t *i) {
+    uint8_t lead = s[(*i)++];
+    if (lead < 0x80u) return lead;
+    uint32_t more = lead < 0xE0u ? 1u : lead < 0xF0u ? 2u : 3u;
+    uint32_t cp = lead & (0x3Fu >> more);
+    for (; more > 0u && *i < len; more--) cp = (cp << 6) | (s[(*i)++] & 0x3Fu);
+    return cp;
+}
+
+// White space that hangs out of the end of a line. No-break spaces stay with their words.
+static bool is_white(uint32_t cp) {
+    if (cp < 0x80u) return cp == ' ' || (cp >= '\t' && cp <= '\r');
+    if (cp == 0xA0u || cp == 0x2007u || cp == 0x202Fu) return false;
+    return CFCharacterSetIsLongCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetWhitespaceAndNewline), cp);
+}
+
+// A new paragraph starts after these: its own first letters choose its direction.
+static bool ends_paragraph(uint32_t cp) {
+    return cp == '\n' || cp == '\r' || cp == 0x85u || cp == 0x2029u;
+}
+
+// A new line starts after these at any width: vertical tabs, form feeds and U+2028 break a line
+// without ending its paragraph.
+static bool is_hard_break(uint32_t cp) {
+    return ends_paragraph(cp) || cp == '\v' || cp == '\f' || cp == 0x2028u;
+}
+
+// Letters of the right-to-left blocks, the mark that stands for one, and the controls that make
+// other letters read that way.
+static bool is_rtl(uint32_t cp) {
+    return (cp >= 0x590u && cp <= 0x8FFu) || cp == 0x200Fu || cp == 0x202Bu || cp == 0x202Eu || cp == 0x2067u ||
+        (cp >= 0xFB1Du && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFFu) ||
+        (cp >= 0x10800u && cp <= 0x10FFFu) || (cp >= 0x1E800u && cp <= 0x1EFFFu);
+}
+
+// Finds where the paragraph that starts at e->at ends, and which way it reads.
+static void wrap_paragraph(UiMetal *m, WrapEntry *e) {
+    e->para_end = e->len;
+    e->bidi = e->rtl = false;
+    if (!e->has_rtl) return;
+    for (uint32_t i = e->at; i < e->len; ) {
+        uint32_t cp = utf8_next(e->text, e->len, &i);
+        e->bidi = e->bidi || is_rtl(cp);
+        if (ends_paragraph(cp)) { e->para_end = i; break; }
+    }
+    if (!e->bidi) return;
+    uint32_t len = e->para_end - e->at;
+    CTFontRef font = copy_font(m, e->size_milli, e->face);
+    NSString *string = [[NSString alloc] initWithBytes:e->text + e->at length:len encoding:NSUTF8StringEncoding];
+    if (font && string) (void)ui_ct_line_base_rtl(e->text + e->at, len, string, font, &e->rtl);
+    if (font) CFRelease(font);
+}
+
+// Where a line ends, counted from its start: in UTF-16 units for Core Text, and as a byte of the text.
+typedef struct {
+    CFIndex  units, shown;    // The line, and the part of it up to the white space it ends in.
+    uint32_t at, shown_at;
+    bool     hard;            // A hard break ends it.
+    bool     blank;           // It ends in more white space than that.
+} LineEnd;
+
+// Where the next line of `e` ends when it may be `ask` points wide: at the last place Unicode lets
+// the text break, or after the last space, and within a word that alone is wider. Unicode keeps a
+// "/", "." or "!" on the line of the space before it; browsers do not, and neither do the other hosts.
+static LineEnd wrap_end(const WrapEntry *e, double ask) {
+    CFIndex fit = CTTypesetterSuggestClusterBreak(e->setter, e->unit, ask);
+    const uint8_t *breaks = CFDataGetBytePtr(e->breaks);
+    LineEnd end = { 0 }, now = { .at = e->at, .shown_at = e->at }, cut = { 0 };
+    bool white = false;
+    while (now.at < e->len && !now.hard && now.shown <= fit) {
+        uint32_t at = now.at;
+        uint32_t cp = utf8_next(e->text, e->len, &at);
+        CFIndex unit = e->unit + now.units;
+        bool space = is_white(cp);
+        // White space never starts a line: it hangs out of the one before.
+        if (!space && now.units > 0 && (white || (breaks[unit >> 3] >> (unit & 7) & 1u))) end = now;
+        if (now.units == fit) cut = now;
+        white = space;
+        now.units += cp > 0xFFFFu ? 2 : 1;
+        now.at = at;
+        now.hard = is_hard_break(cp) && !(cp == '\r' && at < e->len && e->text[at] == '\n');
+        now.blank = space && (now.blank || !is_hard_break(cp));
+        if (!space) { now.shown = now.units; now.shown_at = at; }
+    }
+    if (now.shown <= fit) return now;
+    return end.units > 0 ? end : cut.units > 0 ? cut : now;
+}
+
+// Whether a break at byte `at` parts two characters without white space between them.
+static bool parts_run(const WrapEntry *e, uint32_t at) {
+    if (at == 0u || at >= e->len) return false;
+    uint32_t i = at;
+    do i--; while (i > 0u && (e->text[i] & 0xC0u) == 0x80u);
+    return !is_white(utf8_next(e->text, e->len, &i));
+}
+
+// Whether the last letter of `line` has another width than on its own, for the space after it.
+// `trak` is what tracking adds to it.
+static bool ends_kerned(CTLineRef line, double trak) {
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    CFIndex n = runs ? CFArrayGetCount(runs) : 0;
+    CTRunRef run = n > 0 ? (CTRunRef)CFArrayGetValueAtIndex(runs, n - 1) : NULL;
+    CFIndex glyphs = run ? CTRunGetGlyphCount(run) : 0;
+    CTFontRef font = glyphs > 0 ? CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName) : NULL;
+    if (!font) return true;
+    CGGlyph last = 0;
+    CGSize here = CGSizeZero, own = CGSizeZero;
+    CTRunGetGlyphs(run, CFRangeMake(glyphs - 1, 1), &last);
+    CTRunGetAdvances(run, CFRangeMake(glyphs - 1, 1), &here);
+    (void)CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &last, &own, 1);
+    return fabs(here.width - own.width - trak) > 1e-4;
+}
+
+// The CTLine of the next line of `e` without the white space it ends in, which hangs out of the
+// box: its width is what shows. A line of nothing else keeps it, and shows nothing.
+static CTLineRef wrap_ctline(const WrapEntry *e, LineEnd end, double *width) {
+    CFRange part = CFRangeMake(e->unit, end.shown > 0 ? end.shown : end.units);
+    bool own = !e->bidi && (parts_run(e, e->at) || parts_run(e, end.at));
+    CTLineRef line = part.length > 0 && !own ? CTTypesetterCreateLine(e->setter, part) : NULL;
+    if (part.length > 0 && !e->bidi && (own || (line && ends_kerned(line, (double)e->trak)))) {
+        // The typesetter kerns and shapes the letters at a break for the ones on the other side of
+        // it, and so may count the line as narrower than it is. On its own it is as wide as
+        // selection and the exporter measure it. That takes longer, and is no use where letters
+        // read in both directions: those take their order from the whole paragraph.
+        if (line) CFRelease(line);
+        CFAttributedStringRef str = CFAttributedStringCreateWithSubstring(NULL, e->str, part);
+        line = str ? CTLineCreateWithAttributedString(str) : NULL;
+        if (str) CFRelease(str);
+    }
+    *width = line && end.shown > 0 ? CTLineGetTypographicBounds(line, NULL, NULL, NULL) : 0.0;
+    return line;
+}
+
+// Sets the next line of `e`: as much of the text as its box takes, or one cluster when even that is
+// wider. Fills `row` but for the direction, and `end`. NULL when Core Text gives out.
+static CTLineRef wrap_line(const WrapEntry *e, WrapLine *row, LineEnd *end) {
+    // Core Text may count the tracking after the last letter, which it never draws.
+    double box = (double)e->width, room = box + WRAP_FIT_SLACK, more = fmaxf(e->trak, 0.0f), width = 0.0;
+    *end = wrap_end(e, room + more);
+    CTLineRef line = wrap_ctline(e, *end, &width);
+    CFIndex least = line && width > room ? CTTypesetterSuggestClusterBreak(e->setter, e->unit, 0.0) : 0;
+    if (line && width > room && end->shown > least) {
+        // The line itself has the last word. Core Text leaves out negative tracking, and misjudges
+        // tabs in text that reads right to left: look for the widest line that does fit.
+        double fits = 0.0, wide = room + more;
+        while (line && wide - fits > WRAP_FIT_SLACK) {
+            double ask = (fits + wide) * 0.5;
+            LineEnd other = wrap_end(e, ask);
+            if (other.units != end->units) {
+                CFRelease(line);
+                *end = other;
+                line = wrap_ctline(e, other, &width);
+            }
+            if (width > room && end->shown > least) wide = ask; else fits = ask;
+        }
+        if (line) CFRelease(line);
+        *end = wrap_end(e, fits);
+        line = wrap_ctline(e, *end, &width);
+    }
+    if (!line) return NULL;
+    (void)CTLineGetTypographicBounds(line, &row->ascent, &row->descent, NULL);
+    row->span = (WrappedSpan){ .byte_lo = e->at, .trim_hi = end->shown_at, .byte_hi = end->at, .width = (float)width };
+    // What a box that hugs its text must keep for the line to come out the same. The space a line
+    // broke at takes no room, but the spaces before a hard break or the end do. Where Core Text needs
+    // more than the line shows, the box keeps all it has: letters that join change shape at a break
+    // inside their word, and tabs have no fixed width in text that reads right to left.
+    double full = width;
+    if (e->rtl && memchr(e->text + e->at, '\t', end->at - e->at)) {
+        full = box;
+    } else if (end->blank && (end->hard || end->at == e->len)) {
+        double all = 0.0;
+        CTLineRef spaced = wrap_ctline(e, (LineEnd){ .units = end->units, .shown = end->units, .at = end->at }, &all);
+        if (spaced) CFRelease(spaced);
+        full = fmax(width, all);
+    } else if (wrap_end(e, width + WRAP_FIT_SLACK + more).units != end->units) {
+        full = box;
+    }
+    row->full = (float)fmin(full, box);
+    return line;
+}
+
+// Breaks `e` into `limit` lines, or all of them when `limit` is 0; false when Core Text or memory
+// gives out. Caller holds wrap_mu.
+static bool wrap_break(UiMetal *m, WrapEntry *e, uint64_t limit) {
+    uint32_t had = e->count;
+    bool ok = true;
+    while (ok && !e->whole && (limit == 0u || e->count < limit)) {
+        if (e->count == e->cap) {
+            uint32_t cap = e->cap ? e->cap * 2u : 4u;
+            WrapLine *grown = realloc(e->rows, cap * sizeof(*grown));
+            if (!grown) { ok = false; break; }
+            e->rows = grown;
+            e->cap = cap;
+        }
+        WrapLine row = { .span = { .byte_lo = e->at, .trim_hi = e->at, .byte_hi = e->at } };
+        LineEnd end = { 0 };
+        // A hard break at the very end opens one more line, with nothing on it to draw.
+        if (e->at < e->len) {
+            if (e->at >= e->para_end) wrap_paragraph(m, e);
+            CTLineRef line = wrap_line(e, &row, &end);
+            if (!line) { ok = false; break; }
+            CFArrayAppendValue(e->lines, line);
+            CFRelease(line);
+            row.span.dir = e->rtl ? 2u : e->bidi ? 1u : 0u;
+            e->at = end.at;
+            e->unit += end.units;
+        }
+        e->rows[e->count++] = row;
+        e->whole = e->at == e->len && !end.hard;
+    }
+    if (e->count > had) {
+        uint64_t cost = (uint64_t)(e->count - had) * WRAP_LINE_COST;
+        e->cost += cost;
+        m->wrap_bytes += cost;
+        m->wrap_fresh += cost;
+        m->wrap_builds++;
+    }
+    return ok;
+}
+
+// The places in `str` a line may start at, as a bit for each of its UTF-16 units. Caller holds wrap_mu.
+static CFDataRef copy_breaks(UiMetal *m, CFStringRef str) {
+    CFRange all = CFRangeMake(0, CFStringGetLength(str));
+    if (m->wrap_words) CFStringTokenizerSetString(m->wrap_words, str, all);
+    else m->wrap_words = CFStringTokenizerCreate(NULL, str, all, kCFStringTokenizerUnitLineBreak, NULL);
+    CFMutableDataRef bits = m->wrap_words ? CFDataCreateMutable(NULL, 0) : NULL;
+    if (!bits) return NULL;
+    CFDataSetLength(bits, (all.length >> 3) + 1);
+    uint8_t *set = CFDataGetMutableBytePtr(bits);
+    while (CFStringTokenizerAdvanceToNextToken(m->wrap_words) != kCFStringTokenizerTokenNone) {
+        CFIndex at = CFStringTokenizerGetCurrentTokenRange(m->wrap_words).location;
+        set[at >> 3] |= (uint8_t)(1u << (at & 7));
+    }
+    CFStringTokenizerSetString(m->wrap_words, CFSTR(""), CFRangeMake(0, 0)); // Lets go of `str`.
+    return bits;
+}
+
+// An entry for `text` without any line yet. It shares `like`, the typesetter of an entry of the
+// same text, size and face, or makes its own when that is NULL. Caller holds wrap_mu.
+static WrapEntry *wrap_entry_new(UiMetal *m, uint64_t hash, const uint8_t *text, uint32_t len,
+                                 uint16_t size_milli, uint8_t face, float width, const WrapEntry *like) {
+    WrapEntry *e = calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    *e = (WrapEntry){ .hash = hash, .len = len, .size_milli = size_milli, .face = face, .width = width,
+                      .cost = WRAP_ENTRY_COST + len * (like ? 1uLL : WRAP_TEXT_COST) };
+    e->text = malloc(len);
+    e->lines = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (e->text) memcpy(e->text, text, len);
+    if (like) {
+        e->str = (CFAttributedStringRef)CFRetain(like->str);
+        e->setter = (CTTypesetterRef)CFRetain(like->setter);
+        e->breaks = (CFDataRef)CFRetain(like->breaks);
+        e->has_rtl = like->has_rtl;
+        e->trak = like->trak;
+    } else {
+        // Callers lend their text for one call: the string owns a copy.
+        CFStringRef str = CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false);
+        CTFontRef font = str ? copy_font(m, size_milli, face) : NULL;
+        bool tracked = face_optical_tracking(m, face);
+        CFDictionaryRef attrs = font ? create_ctfont_attrs(font, tracked) : NULL;
+        e->str = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
+        e->trak = tracked ? sf_trak_pt(font) : 0.0f;
+        e->setter = e->str ? CTTypesetterCreateWithAttributedString(e->str) : NULL;
+        e->breaks = e->str ? copy_breaks(m, str) : NULL;
+        if (attrs) CFRelease(attrs);
+        if (font) CFRelease(font);
+        if (str) CFRelease(str);
+        for (uint32_t i = 0; e->setter && i < len && !e->has_rtl; ) e->has_rtl = is_rtl(utf8_next(text, len, &i));
+    }
+    if (!e->text || !e->lines || !e->setter || !e->breaks) { wrap_entry_free(e); return NULL; }
+    return e;
+}
+
+// Lets go of the paragraphs that neither this epoch nor the one before used, once all of them
+// hold too much. What a window keeps drawing is never dropped, however long it is.
+static void wrap_sweep(UiMetal *m) {
+    if (m->wrap_fresh > WRAP_FRESH_BYTES) { m->wrap_epoch++; m->wrap_fresh = 0uLL; }
+    if (m->wrap_bytes <= WRAP_KEEP_BYTES || m->wrap_swept == m->wrap_epoch) return;
+    m->wrap_swept = m->wrap_epoch;
+    for (uint32_t i = 0; i < WRAP_BUCKETS; i++) {
+        WrapEntry **at = &m->wraps[i];
+        while (*at) {
+            WrapEntry *e = *at;
+            if (e->epoch + 1u >= m->wrap_epoch) { at = &e->next; continue; }
+            *at = e->next;
+            m->wrap_bytes -= e->cost;
+            wrap_entry_free(e);
+        }
+    }
+}
+
+// `text` broken into the lines it has in a box `width` points wide: all of them, or the first
+// `limit` at least. NULL when Core Text cannot set it. Caller holds wrap_mu, and is done with the
+// entry before it lets go of it.
+static WrapEntry *wrap_text(UiMetal *m, const uint8_t *text, uint32_t len, uint16_t size_milli,
+                            uint8_t face, float width, uint64_t limit) {
+    uint64_t hash = text_hash(text, len, size_milli, face);
+    WrapEntry **bucket = &m->wraps[(hash ^ (hash >> 32)) & (WRAP_BUCKETS - 1u)];
+    const WrapEntry *like = NULL;
+    WrapEntry *e = *bucket;
+    for (; e; e = e->next) {
+        if (e->hash != hash || e->len != len || e->size_milli != size_milli || e->face != face ||
+            memcmp(e->text, text, len) != 0) continue;
+        if (e->width == width) break;
+        like = e;
+    }
+    if (!e) {
+        e = wrap_entry_new(m, hash, text, len, size_milli, face, width, like);
+        if (!e) return NULL;
+        e->next = *bucket;
+        *bucket = e;
+        m->wrap_bytes += e->cost;
+        m->wrap_fresh += e->cost;
+    }
+    e->epoch = m->wrap_epoch;
+    if (!wrap_break(m, e, limit)) return NULL;
+    wrap_sweep(m);
+    return e;
+}
+
+// The lines `text` is drawn on in a box `width` points wide, for layout, selection and export: the
+// same CTLines ui_metal_render draws there. Returns how many there are, at most `limit` when that is
+// not 0, fills `lines` with as many as fit in `cap`, and `widest` with the width the widest one
+// needs, `width` at most: in a box that wide the text has the same lines. Returns 0 when there is
+// nothing to break or no width to break it at.
+uint64_t ui_metal_wrap_text(UiMetal *m, const uint8_t *text, uint64_t len, float size_pt, uint64_t face,
+                            float width, uint64_t limit, WrappedSpan *lines, uint64_t cap,
+                            float *widest, uint64_t widest_cap) {
+    uint16_t size_milli = txb_size_milli(size_pt);
+    if (!m || !text || len == 0u || len > UINT32_MAX || size_milli == 0u || face >= FACE_SLOTS ||
+        !(width > 0.0f) || !isfinite(width)) return 0uLL;
+    os_unfair_lock_lock(&m->wrap_mu);
+    const WrapEntry *e = wrap_text(m, text, (uint32_t)len, size_milli, (uint8_t)face, width, limit);
+    uint64_t n = e ? e->count : 0uLL;
+    if (limit != 0u && n > limit) n = limit;
+    float most = 0.0f;
+    for (uint64_t i = 0; i < n; i++) {
+        if (lines && i < cap) lines[i] = e->rows[i].span;
+        most = fmaxf(most, e->rows[i].full);
+    }
+    os_unfair_lock_unlock(&m->wrap_mu);
+    if (widest && widest_cap > 0u) *widest = fminf(most, width);
+    return n;
 }
 
 // In-flight GPU command buffers retain the textures they sample, so mutating a slot is safe for
@@ -2225,7 +2723,7 @@ uint32_t ui_metal_test_pipeline_count(UiMetal *m) {
 }
 uint64_t ui_metal_test_glyph_uploads(UiMetal *m) { return m->glyph_uploads; }
 uint32_t ui_metal_test_large_glyph_count(UiMetal *m) { return m->large_glyph_count; }
-uint64_t ui_metal_test_frame_builds(UiMetal *m) { return m->txb_frame_builds; }
+uint64_t ui_metal_test_wrap_builds(UiMetal *m) { return m->wrap_builds; }
 uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
 uint32_t ui_metal_test_last_clip_count(UiMetal *m) { return m->last_clip_count; }
@@ -2323,32 +2821,21 @@ bool ui_metal_test_embedded_metallib(const uint8_t **out_data, size_t *out_len) 
     return false;
 #endif
 }
-bool ui_metal_test_cached_frame_probe(UiMetal *m, double *out_trunc_w) {
+bool ui_metal_test_cached_wrap_probe(UiMetal *m, double *out_trunc_w) {
     if (!m || !out_trunc_w) return false;
     *out_trunc_w = 0.0;
-    CTFrameRef frame = NULL;
-    os_unfair_lock_lock(&m->txb_frame_mu);
-    for (uint32_t i = 0; i < CTFRAME_CACHE_SIZE; i++) {
-        if (m->txb_frames[i].used && m->txb_frames[i].frame) {
-            frame = (CTFrameRef)CFRetain(m->txb_frames[i].frame);
-            break;
-        }
+    os_unfair_lock_lock(&m->wrap_mu);
+    const WrapEntry *e = NULL;
+    for (uint32_t i = 0; i < WRAP_BUCKETS && !e; i++) e = m->wraps[i];
+    CTLineRef trunc = e && CFArrayGetCount(e->lines) > 0
+        ? CTLineCreateTruncatedLine((CTLineRef)CFArrayGetValueAtIndex(e->lines, 0), 12.0, kCTLineTruncationEnd, NULL)
+        : NULL;
+    if (trunc) {
+        *out_trunc_w = CTLineGetTypographicBounds(trunc, NULL, NULL, NULL);
+        CFRelease(trunc);
     }
-    os_unfair_lock_unlock(&m->txb_frame_mu);
-    if (!frame) return false;
-    bool ok = false;
-    CFArrayRef lines = CTFrameGetLines(frame);
-    if (lines && CFArrayGetCount(lines) > 0) {
-        CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, 0);
-        CTLineRef trunc = CTLineCreateTruncatedLine(ln, 12.0, kCTLineTruncationEnd, NULL);
-        if (trunc) {
-            *out_trunc_w = CTLineGetTypographicBounds(trunc, NULL, NULL, NULL);
-            CFRelease(trunc);
-            ok = *out_trunc_w > 0.0;
-        }
-    }
-    CFRelease(frame);
-    return ok;
+    os_unfair_lock_unlock(&m->wrap_mu);
+    return *out_trunc_w > 0.0;
 }
 uint32_t ui_metal_test_size_milli(float size_pt) { return (uint32_t)txb_size_milli(size_pt); }
 
@@ -2375,9 +2862,7 @@ bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center,
     if (!font) return false;
     CFStringRef str = CFStringCreateWithCString(NULL, "0:", kCFStringEncodingUTF8);
     if (!str) { CFRelease(font); return false; }
-    const void *keys[1] = { kCTFontAttributeName };
-    const void *vals[1] = { font };
-    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef attrs = create_ctfont_attrs(font, false);
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     if (attrs) CFRelease(attrs);
     CFRelease(str);
@@ -2440,6 +2925,7 @@ static void clear_font_ids(UiMetal *m) {
     }
     for (uint32_t i = 0; i < m->font_id_count; i++) {
         if (m->font_ids[i].attrs) CFRelease(m->font_ids[i].attrs);
+        if (m->font_ids[i].attrs_trak) CFRelease(m->font_ids[i].attrs_trak);
         if (m->font_ids[i].font) CFRelease(m->font_ids[i].font);
         m->font_ids[i] = (FontIdEntry){ 0 };
     }
@@ -2485,10 +2971,11 @@ static uint32_t font_id_for_ctfont(UiMetal *m, CTFontRef font) {
             m->last_font_id = 0u;
         }
         if (m->font_ids[slot].attrs) CFRelease(m->font_ids[slot].attrs);
+        if (m->font_ids[slot].attrs_trak) CFRelease(m->font_ids[slot].attrs_trak);
         if (m->font_ids[slot].font) CFRelease(m->font_ids[slot].font);
     }
     CFRetain(font);
-    m->font_ids[slot] = (FontIdEntry){ .font = font, .attrs = NULL, .id = new_id, .last_use = ++m->font_id_clock };
+    m->font_ids[slot] = (FontIdEntry){ .font = font, .attrs = NULL, .attrs_trak = NULL, .id = new_id, .last_use = ++m->font_id_clock };
     m->last_font = font;
     m->last_font_id = new_id;
     return new_id;
@@ -2511,21 +2998,28 @@ static CTFontRef font_for_id(UiMetal *m, uint32_t font_id) {
 
 // Returns a borrowed { kCTFontAttributeName: font } dictionary owned by FontIdEntry (render-thread
 // only; valid until the next font_id_for_ctfont eviction or clear_font_ids). Caller does not release.
-static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
+static CFDictionaryRef font_attrs_for_ctfont_mode(UiMetal *m, CTFontRef font, bool optical_tracking) {
     uint32_t fid = font_id_for_ctfont(m, font);
     if (fid == 0u) return NULL;
     for (uint32_t i = 0; i < m->font_id_count; i++) {
         if (m->font_ids[i].id == fid) {
+            if (optical_tracking) {
+                if (!m->font_ids[i].attrs_trak) {
+                    m->font_ids[i].attrs_trak = create_ctfont_attrs(m->font_ids[i].font, true);
+                }
+                return m->font_ids[i].attrs_trak;
+            }
             if (!m->font_ids[i].attrs) {
-                const void *keys[1] = { kCTFontAttributeName };
-                const void *vals[1] = { m->font_ids[i].font };
-                m->font_ids[i].attrs = CFDictionaryCreate(NULL, keys, vals, 1,
-                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                m->font_ids[i].attrs = create_ctfont_attrs(m->font_ids[i].font, false);
             }
             return m->font_ids[i].attrs;
         }
     }
     return NULL;
+}
+
+static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
+    return font_attrs_for_ctfont_mode(m, font, false);
 }
 
 // No atlas allocation in windows without text. The private texture is cleared
@@ -3403,7 +3897,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
         ? CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false)
         : CFStringCreateWithBytesNoCopy(NULL, text, len, kCFStringEncodingUTF8, false, kCFAllocatorNull);
     if (!str) return NULL;
-    CFDictionaryRef attrs = font_attrs_for_ctfont(m, font);
+    CFDictionaryRef attrs = font_attrs_for_ctfont_mode(m, font, face_optical_tracking(m, run->face));
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     if (line && __builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
@@ -3435,13 +3929,13 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
 // `line` cut with a trailing "…" to `max_w` points: an owned line, or NULL to draw it whole. A
 // cached slot keeps the cut for its last width, so a static label never re-truncates.
 static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontRef font,
-                                float max_w, double *width) {
+                                uint8_t face, float max_w, double *width) {
     if (slot && slot->trunc && slot->trunc_w == max_w) {
         *width = slot->trunc_width;
         return (CTLineRef)CFRetain(slot->trunc);
     }
     CFStringRef ell_s = CFStringCreateWithCString(NULL, "\xE2\x80\xA6", kCFStringEncodingUTF8);
-    CFDictionaryRef ea = ell_s ? font_attrs_for_ctfont(m, font) : NULL;
+    CFDictionaryRef ea = ell_s ? font_attrs_for_ctfont_mode(m, font, face_optical_tracking(m, face)) : NULL;
     CFAttributedStringRef eas = ea ? CFAttributedStringCreate(NULL, ell_s, ea) : NULL;
     CTLineRef tok = eas ? CTLineCreateWithAttributedString(eas) : NULL;
     CTLineRef trunc = tok ? CTLineCreateTruncatedLine(line, max_w, kCTLineTruncationEnd, tok) : NULL;
@@ -3606,7 +4100,8 @@ static bool shape_runs_to_glyphs(
     bool cur_has_features = false;
     bool cur_is_mono = false;
     bool cur_has_color = false;
-    float cur_asc = 0.0f, cur_desc = 0.0f, cur_cap = 0.0f;
+    float cur_asc = 0.0f, cur_desc = 0.0f, cur_lead = 0.0f, cur_cap = 0.0f;
+    bool cur_snap = false;
     for (uint32_t i = 0; i < run_count; i++) {
         const TextRun *tr = &runs[i];
         bool is_ov = (tr->align & 0x80u) != 0;
@@ -3712,7 +4207,15 @@ static bool shape_runs_to_glyphs(
             cur_has_color = (traits & kCTFontColorGlyphsTrait) != 0u;
             cur_asc = (float)CTFontGetAscent(cur_font);
             cur_desc = (float)CTFontGetDescent(cur_font);
+            cur_lead = (float)CTFontGetLeading(cur_font);
             cur_cap = (float)CTFontGetCapHeight(cur_font);
+            cur_snap = face_snap_metrics(m, cur_face);
+            if (cur_snap) {
+                float msc = (m->scale > 0.0f && isfinite(m->scale)) ? m->scale : 1.0f;
+                cur_asc = roundf(cur_asc * msc) / msc;
+                cur_desc = roundf(cur_desc * msc) / msc;
+                cur_lead = roundf(cur_lead * msc) / msc;
+            }
         } else if (m->font_id_count == FONT_ID_CAP && m->last_font_id != cur_font_id) {
             cur_font_id = font_id_for_ctfont(m, cur_font);
         }
@@ -3725,80 +4228,44 @@ static bool shape_runs_to_glyphs(
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
         if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
-            const uint8_t *run_text = text_bytes + tr->byte_off;
-            uint32_t run_len = tr->byte_len;
-            double w_milli_d = round((double)tr->rect[2] * 1000.0);
-            double h_milli_d = round((double)tr->rect[3] * 1000.0);
-            uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
-            uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
-            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
-            if (!frame) {
-                // The caller lends its text only until present returns. A cached CTFrame
-                // keeps its attributed string, so it needs an owning copy even on ASCII input.
-                CFStringRef str = CFStringCreateWithBytes(NULL, run_text, run_len,
-                                                          kCFStringEncodingUTF8, false);
-                if (!str) continue;
-                // Match Blood layout's line box: ascent + descent + leading (1.0x metric
-                // height) with no paragraph spacing. CoreText's natural line height rounds up,
-                // which would drop trailing lines from an N-line box.
-                CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
-                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
-                CGFloat line_mult = 1.0;
-                CGFloat para_space = 0.0;
-                CTParagraphStyleSetting psettings[4] = {
-                    { kCTParagraphStyleSpecifierLineHeightMultiple, sizeof(CGFloat), &line_mult },
-                    { kCTParagraphStyleSpecifierParagraphSpacing, sizeof(CGFloat), &para_space },
-                    { kCTParagraphStyleSpecifierMinimumLineHeight, sizeof(CGFloat), &line_h },
-                    { kCTParagraphStyleSpecifierMaximumLineHeight, sizeof(CGFloat), &line_h },
-                };
-                CTParagraphStyleRef pstyle = CTParagraphStyleCreate(psettings, 4);
-                const void *mkeys[2] = { kCTFontAttributeName, kCTParagraphStyleAttributeName };
-                const void *mvals[2] = { font, pstyle };
-                CFDictionaryRef attrs = pstyle ? CFDictionaryCreate(NULL, mkeys, mvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
-                CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
-                if (attrs) CFRelease(attrs);
-                if (pstyle) CFRelease(pstyle);
-                CFRelease(str);
-                if (!astr) continue;
-                CTFramesetterRef fs = CTFramesetterCreateWithAttributedString(astr);
-#ifdef UI_METAL_TEST
-                if (fs) m->txb_frame_builds++;
-#endif
-                CGMutablePathRef path = fs ? CGPathCreateMutable() : NULL;
-                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], tr->rect[3]));
-                frame = (fs && path) ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL) : NULL;
-                if (frame && __builtin_expect(m->trace.enabled, 0)) {
-                    m->trace.cur.line_builds++;
-                    m->trace.cur.frame_builds++;
+            // Blood layout's line box: ascent, descent and leading, with nothing between two lines.
+            double line_h = (double)(cur_asc + cur_desc + cur_lead);
+            if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (double)size_pt;
+            // As in selection and the scene exporter (ui.engine.lines_shown), a line shows unless it
+            // sticks out of the box by more than half a point, and the first one always does.
+            double room = fmax(floor(((double)tr->rect[3] + 0.5) / line_h), 1.0);
+            CFIndex most = room < (double)tr->byte_len ? (CFIndex)room : (CFIndex)tr->byte_len;
+            uint8_t al = tr->align & 0x03u;
+            os_unfair_lock_lock(&m->wrap_mu);
+            uint64_t built = m->wrap_builds;
+            const WrapEntry *w = wrap_text(m, text_bytes + tr->byte_off, tr->byte_len, tr->size_milli, tr->face,
+                                           tr->rect[2], (uint64_t)most);
+            CFIndex nlines = w ? MIN(CFArrayGetCount(w->lines), most) : 0;
+            for (CFIndex li = 0; ok && li < nlines; li++) {
+                CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(w->lines, li);
+                const WrapLine *row = &w->rows[li];
+                // A paragraph that reads right to left starts at the right of its box.
+                double flush = al == 1u ? 0.5 : al == 2u || row->span.dir == 2u ? 1.0 : 0.0;
+                float bx = tr->rect[0];
+                if (flush > 0.0) bx += (float)CTLineGetPenOffsetForFlush(ln, flush, (double)tr->rect[2]);
+                double top = (double)li * line_h;
+                float by;
+                if (cur_snap) {
+                    // Where a single line has its baseline.
+                    by = tr->rect[1] + (float)top + cur_lead * 0.5f + cur_asc;
+                } else {
+                    // The tallest fonts of the line and of the text, in whole points, in the middle of
+                    // the line's height: letters taller than it stick out as far above as below.
+                    double up = round(fmax(row->ascent, (double)cur_asc)), down = round(fmax(row->descent, (double)cur_desc));
+                    by = tr->rect[1] + (float)(top + ceil(up + (line_h - up - down) * 0.5 - 0.5));
                 }
-                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli, frame);
-                if (path) CGPathRelease(path);
-                if (fs) CFRelease(fs);
-                CFRelease(astr);
+                ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
             }
-            if (frame) {
-                CFArrayRef lines = CTFrameGetLines(frame);
-                CFIndex nlines = lines ? CFArrayGetCount(lines) : 0;
-                // Every line the frame holds draws: origins come in 64-line chunks of stack
-                // scratch, so a long paragraph is never cut at an arbitrary line count.
-                CGPoint origins[64];
-                uint8_t al = tr->align & 0x03u;
-                for (CFIndex first = 0; ok && first < nlines; first += 64) {
-                    CFIndex chunk = nlines - first < 64 ? nlines - first : 64;
-                    CTFrameGetLineOrigins(frame, CFRangeMake(first, chunk), origins);
-                    for (CFIndex li = 0; li < chunk; li++) {
-                        CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, first + li);
-                        float bx = tr->rect[0] + (float)origins[li].x;
-                        if (al == 1u || al == 2u) {
-                            bx += (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
-                        }
-                        float by = tr->rect[1] + tr->rect[3] - (float)origins[li].y;
-                        ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
-                        if (!ok) break;
-                    }
-                }
-                CFRelease(frame);
+            if (__builtin_expect(m->trace.enabled, 0)) {
+                m->trace.cur.line_builds += (uint32_t)(m->wrap_builds - built);
+                m->trace.cur.wrap_builds += (uint32_t)(m->wrap_builds - built);
             }
+            os_unfair_lock_unlock(&m->wrap_mu);
         } else if (cur_has_features || !try_emit_fast_single_line(m, tr, text_bytes + tr->byte_off, tr->byte_len,
                                               trim_cap, self_clipped_scroll, font, cur_font_id,
                                               cur_system_mono, cur_is_mono, cur_has_color,
@@ -3811,7 +4278,7 @@ static bool shape_runs_to_glyphs(
                 CTLineRef draw_line = line;
                 if (!self_clipped_scroll && tw > tr->rect[2] + 1.0 && tr->rect[2] > 20.0) {
                     double cut_w = tw;
-                    CTLineRef trunc = copy_truncated(m, slot, line, font, tr->rect[2], &cut_w);
+                    CTLineRef trunc = copy_truncated(m, slot, line, font, tr->face, tr->rect[2], &cut_w);
                     if (trunc) { draw_line = trunc; tw = cut_w; }
                 }
                 uint8_t al = tr->align & 0x03u;
@@ -4750,7 +5217,7 @@ static void create_offscreen_texture(UiMetal *m) {
         uint32_t pw, ph;
         offscreen_target_dims(m, &pw, &ph);
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
         td.storageMode = cpu_tex_storage_mode(m->device);
         m->offscreen_tex = [m->device newTextureWithDescriptor:td];
     }
@@ -4772,6 +5239,690 @@ static bool ensure_offscreen_texture(UiMetal *m) {
     create_offscreen_texture(m);
     atomic_store(&m->offscreen_fresh, false);
     return m->offscreen_tex != nil;
+}
+
+static float lin_to_srgb_f(float c) {
+    if (c <= 0.0f) return 0.0f;
+    if (c >= 1.0f) return 1.0f;
+    return c <= 0.0031308f ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
+}
+
+static float lg_smoothstep(float a, float b, float x) {
+    float t = (x - a) / (b - a);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float lg_lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+// The opacity of the node a liquid-glass quad belongs to, in a lane that quad_fs never reads.
+static inline float glass_opacity(const QuadInst *q) {
+    return fminf(fmaxf((float)q->border[1], 0.0f), 1.0f);
+}
+
+// A quad to draw as liquid glass, if its layer has glass draws left. One too small or too faint to
+// show what is under it stays a plain quad.
+static inline bool quad_is_liquid(const QuadInst *q) {
+    const uint32_t both = QUAD_LIQUID_GLASS | QUAD_FROST;
+    return (q->flags & both) == both && q->kind == 0u && glass_opacity(q) > 0.002f &&
+           q->rect[2] >= 1.0f && q->rect[3] >= 1.0f;
+}
+
+static uint32_t count_liquid_quads(const QuadInst *quads, uint32_t count) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < count && n < MAX_FROSTED; i++) {
+        if (quad_is_liquid(&quads[i])) n++;
+    }
+    return n;
+}
+
+// Matches `lib/gfx/src/glass.rs` (`Glass::face`) and `shaders/glass.wgsl` equation-for-equation. The
+// quad's frost, tint and border arrive multiplied by the node's opacity; the glass is built from the
+// undimmed values and faded as a whole, so a panel fading out never turns into a different material.
+static LiquidGlassUniforms build_liquid_glass_uniforms(const QuadInst *q, float vw, float vh, float scale) {
+    static const float DARK_ALPHA[3]  = { 0.2875f, 0.3985f, 0.737f };
+    static const float DARK_TINT[3]   = { 0.34f,   0.311f,  0.186f };
+    static const float LIGHT_ALPHA[3] = { 0.325f,  0.5f,    0.733f };
+    static const float LIGHT_TINT[3]  = { 0.86f,   1.04f,   0.945f };
+    static const float DETAIL[3]      = { 0.78f,   0.275f,  0.0f   };
+    float opacity = glass_opacity(q);
+    float frost_in = (float)q->border[3] / opacity;
+    bool dark = (q->flags & QUAD_LIQUID_DARK) != 0u;
+    float tint_a = (float)q->fill[3] / opacity;
+    bool has_tint = tint_a > 0.001f;
+    float tint_r = has_tint ? lin_to_srgb_f((float)q->fill[0] / (float)q->fill[3]) : 0.0f;
+    float tint_g = has_tint ? lin_to_srgb_f((float)q->fill[1] / (float)q->fill[3]) : 0.0f;
+    float tint_b = has_tint ? lin_to_srgb_f((float)q->fill[2] / (float)q->fill[3]) : 0.0f;
+    float short_side = fminf(q->rect[2], q->rect[3]);
+    float thick = lg_smoothstep(64.0f, 160.0f, short_side);
+    float frost = isfinite(frost_in) ? fminf(fmaxf(frost_in, 0.0f), 1.0f) : 0.5f;
+    float depth = frost * (1.0f + thick);
+    float t = fminf(depth, 1.0f);
+    float lab = 1.0f - fabsf(t - 0.5f) * 2.0f;
+    float alpha = dark
+        ? (t <= 0.5f ? lg_lerp(DARK_ALPHA[0], DARK_ALPHA[1], t * 2.0f) : lg_lerp(DARK_ALPHA[1], DARK_ALPHA[2], t * 2.0f - 1.0f))
+        : (t <= 0.5f ? lg_lerp(LIGHT_ALPHA[0], LIGHT_ALPHA[1], t * 2.0f) : lg_lerp(LIGHT_ALPHA[1], LIGHT_ALPHA[2], t * 2.0f - 1.0f));
+    float neutral = dark
+        ? (t <= 0.5f ? lg_lerp(DARK_TINT[0], DARK_TINT[1], t * 2.0f) : lg_lerp(DARK_TINT[1], DARK_TINT[2], t * 2.0f - 1.0f))
+        : (t <= 0.5f ? lg_lerp(LIGHT_TINT[0], LIGHT_TINT[1], t * 2.0f) : lg_lerp(LIGHT_TINT[1], LIGHT_TINT[2], t * 2.0f - 1.0f));
+    float detail_k = (t <= 0.5f ? lg_lerp(DETAIL[0], DETAIL[1], t * 2.0f) : lg_lerp(DETAIL[1], DETAIL[2], t * 2.0f - 1.0f));
+    float sided = dark ? -0.22f : 0.22f;
+    float bow = dark ? 0.396f : 0.0f;
+    float g0 = dark ? 2.161f : 1.94f;
+    float g1 = dark ? -0.665f : 0.0f;
+    float tr = has_tint ? tint_r : neutral;
+    float tg = has_tint ? tint_g : neutral;
+    float tb = has_tint ? tint_b : neutral;
+    if (has_tint) alpha *= fminf(fmaxf(tint_a, 0.0f), 1.0f);
+    alpha = 1.0f - (1.0f - alpha) * powf(0.125f, depth - t);
+    float c = sided * lab;
+    float g0_eff = lg_lerp(1.0f, g0, lab);
+    float cap = dark ? lg_lerp(0.6f, 0.35f, thick) : 1.0f;
+    float bead = dark ? 0.35f : 1.0f;
+    float r0 = (float)q->radii[0], r1 = (float)q->radii[1], r2 = (float)q->radii[2], r3 = (float)q->radii[3];
+    float max_r = fmaxf(fmaxf(r0, r1), fmaxf(r2, r3));
+    float band = 0.6f * fmaxf(max_r, 0.0f);
+    float border_w = (float)q->border[0];
+    float ink_a = (float)q->second_ink[3];
+    float ba = ink_a / opacity;
+    float br = (ba > 0.001f) ? lin_to_srgb_f((float)q->second_ink[0] / ink_a) : 0.0f;
+    float bg = (ba > 0.001f) ? lin_to_srgb_f((float)q->second_ink[1] / ink_a) : 0.0f;
+    float bb = (ba > 0.001f) ? lin_to_srgb_f((float)q->second_ink[2] / ink_a) : 0.0f;
+    float blur = (float)q->shadow[0], dy = (float)q->shadow[1], sh_a = (float)q->shadow[3];
+    bool casts = blur > 0.01f && sh_a > 0.001f;
+    LiquidGlassUniforms u = {
+        .rect = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] },
+        .viewport_pt = { vw, vh },
+        .target_px = { vw * scale, vh * scale },
+        .tone = { detail_k, c, alpha, bow * lab },
+        .tint = { tr, tg, tb, g0_eff },
+        .light = { g1 * lab, band, bead, 1.0f },
+        .params = { scale, cap, (float)(q->flags & 1u), max_r },
+        .radii = { r0, r1, r2, r3 },
+        .border_srgb = { br, bg, bb, ba },
+        .border_meta = { border_w, opacity, 0.0f, 0.0f },
+        .shadow = { casts ? blur : 0.0f, casts ? dy : 0.0f, casts ? sh_a : 0.0f,
+                    casts ? blur * 2.4f + fabsf(dy) + 2.0f : 1.0f },
+    };
+    return u;
+}
+
+// Starts both effect shaders below, which compile on first use: the sRGB curve, and the clip coverage
+// every other primitive gets from shaders.metal.inc.
+static const char kEffectMSL[] =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct FxClipRect { float4 rect; float4 radii; };\n"
+"static inline float3 fx_lin_to_srgb(float3 c) {\n"
+"    float3 lo = 12.92f * c;\n"
+"    float3 hi = 1.055f * pow(max(c, float3(0.0f)), float3(1.0f / 2.4f)) - 0.055f;\n"
+"    return select(hi, lo, c <= float3(0.0031308f));\n"
+"}\n"
+"static inline float fx_clip_cov(FxClipRect cr, float2 pt, float aa) {\n"
+"    float4 c = cr.rect;\n"
+"    if (!any(c != 0.0f)) return 1.0f;\n"
+"    float x0 = c.x, y0 = c.y, x1 = c.x + c.z, y1 = c.y + c.w;\n"
+"    if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f) ||\n"
+"        !(pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1)) return 0.0f;\n"
+"    float tl = (cr.radii.x > 0.01f && cr.radii.x < 1e9f) ? cr.radii.x : 0.0f;\n"
+"    float tr = (cr.radii.y > 0.01f && cr.radii.y < 1e9f) ? cr.radii.y : 0.0f;\n"
+"    float br = (cr.radii.z > 0.01f && cr.radii.z < 1e9f) ? cr.radii.z : 0.0f;\n"
+"    float bl = (cr.radii.w > 0.01f && cr.radii.w < 1e9f) ? cr.radii.w : 0.0f;\n"
+"    if (max(max(tl, tr), max(br, bl)) <= 0.01f) return (pt.x < x1 && pt.y < y1) ? 1.0f : 0.0f;\n"
+"    float2 qb = float2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));\n"
+"    float d = length(max(qb, float2(0.0f))) + min(max(qb.x, qb.y), 0.0f);\n"
+"    if (tl > 0.0f && pt.x < x0 + tl && pt.y < y0 + tl) d = max(d, length(pt - float2(x0 + tl, y0 + tl)) - tl);\n"
+"    if (tr > 0.0f && pt.x > x1 - tr && pt.y < y0 + tr) d = max(d, length(pt - float2(x1 - tr, y0 + tr)) - tr);\n"
+"    if (br > 0.0f && pt.x > x1 - br && pt.y > y1 - br) d = max(d, length(pt - float2(x1 - br, y1 - br)) - br);\n"
+"    if (bl > 0.0f && pt.x < x0 + bl && pt.y > y1 - bl) d = max(d, length(pt - float2(x0 + bl, y1 - bl)) - bl);\n"
+"    return clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);\n"
+"}\n";
+
+static const char kLiquidGlassMSL[] =
+"struct LGUniforms {\n"
+"    float4 rect;\n"
+"    float2 viewport_pt;\n"
+"    float2 target_px;\n"
+"    float4 tone;\n"
+"    float4 tint;\n"
+"    float4 light;\n"
+"    float4 params;\n"
+"    float4 radii;\n"
+"    float4 border_srgb;\n"
+"    float4 border_meta;\n"
+"    float4 shadow;\n"
+"};\n"
+"struct LGQuadInst { float4 rect; float4 clip; uint kind; uint flags; half4 radii; half4 border; half4 fill; half4 second_ink; half4 shadow; };\n"
+"struct LGVOut { float4 pos [[position]]; float2 pt; };\n"
+"struct LGBlurVOut { float4 pos [[position]]; float2 uv; };\n"
+"struct LGBlurUniforms { float4 step_uv; float4 clamp_uv; };\n"
+"static inline float3 lg_srgb_to_lin(float3 c) {\n"
+"    float3 lo = c / 12.92f;\n"
+"    float3 hi = pow(max((c + 0.055f) / 1.055f, float3(0.0f)), float3(2.4f));\n"
+"    return select(hi, lo, c <= float3(0.04045f));\n"
+"}\n"
+"vertex LGBlurVOut lg_blur_vs(uint vid [[vertex_id]]) {\n"
+"    float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };\n"
+"    float2 uv[3]  = { float2(0.0f, 1.0f),   float2(2.0f, 1.0f),  float2(0.0f, -1.0f) };\n"
+"    LGBlurVOut o; o.pos = float4(pos[vid], 0.0f, 1.0f); o.uv = uv[vid]; return o;\n"
+"}\n"
+"static inline float4 lg_srgb_gauss_1d(texture2d<float> tex, float2 uv, float2 step_uv, float4 cl) {\n"
+"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+"    const float inv2s2 = 1.0f / (2.0f * 7.75f * 7.75f);\n"
+"    float4 acc = float4(0.0f);\n"
+"    float wsum = 0.0f;\n"
+"    for (int i = -20; i <= 20; i++) {\n"
+"        float fi = float(i);\n"
+"        float w = exp(-fi * fi * inv2s2);\n"
+"        float2 su = clamp(uv + step_uv * fi, cl.xy, cl.zw);\n"
+"        float4 c = tex.sample(s, su);\n"
+"        float3 sr = (c.a > 1e-5f) ? (fx_lin_to_srgb(c.rgb / c.a) * c.a) : float3(0.0f);\n"
+"        acc += float4(sr, c.a) * w;\n"
+"        wsum += w;\n"
+"    }\n"
+"    float4 avg = acc / max(wsum, 1e-5f);\n"
+"    float3 st = (avg.a > 1e-5f) ? (avg.rgb / avg.a) : float3(0.0f);\n"
+"    return float4(lg_srgb_to_lin(clamp(st, 0.0f, 1.0f)) * avg.a, avg.a);\n"
+"}\n"
+"fragment float4 lg_blur_h_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant LGBlurUniforms &bu [[buffer(0)]]) {\n"
+"    return lg_srgb_gauss_1d(src, in.uv, float2(bu.step_uv.x, 0.0f), bu.clamp_uv);\n"
+"}\n"
+"fragment float4 lg_blur_v_fs(LGBlurVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant LGBlurUniforms &bu [[buffer(0)]]) {\n"
+"    return lg_srgb_gauss_1d(src, in.uv, float2(0.0f, bu.step_uv.y), bu.clamp_uv);\n"
+"}\n"
+"static inline float lg_corner_r(float2 p, float4 rad) {\n"
+"    return (p.y < 0.0f) ? ((p.x < 0.0f) ? rad.x : rad.y) : ((p.x >= 0.0f) ? rad.z : rad.w);\n"
+"}\n"
+"static inline float lg_sdf_rrect(float2 p, float2 b, float r) {\n"
+"    float rc = min(r, min(b.x, b.y));\n"
+"    float2 q = abs(p) - b + float2(rc);\n"
+"    return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f))) - rc;\n"
+"}\n"
+"static inline float2 lg_sdf_normal(float2 p, float2 b, float r) {\n"
+"    float eps = 0.25f;\n"
+"    float gx = lg_sdf_rrect(p + float2(eps, 0.0f), b, r) - lg_sdf_rrect(p - float2(eps, 0.0f), b, r);\n"
+"    float gy = lg_sdf_rrect(p + float2(0.0f, eps), b, r) - lg_sdf_rrect(p - float2(0.0f, eps), b, r);\n"
+"    float2 g = float2(gx, gy);\n"
+"    float len = length(g);\n"
+"    return (len > 1e-5f) ? (g / len) : float2(0.0f);\n"
+"}\n"
+"// The drop shadow quad_fs casts from the same box, so a glass panel lifts off the page like any other.\n"
+"static inline float lg_erf(float x) {\n"
+"    float a = abs(x), t = 1.0f / (1.0f + 0.3275911f * a);\n"
+"    float y = 1.0f - (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t * exp(-a * a);\n"
+"    return sign(x) * y;\n"
+"}\n"
+"static inline float lg_shadow(float2 p, float2 half_sz, float4 radii, float blur, bool sharp) {\n"
+"    float s = max(blur * 0.5f, 0.5f), inv_s = 1.0f / (1.41421356f * s);\n"
+"    float2 qa = abs(p);\n"
+"    if (sharp) {\n"
+"        float gx = 0.5f * (lg_erf((half_sz.x - qa.x) * inv_s) + lg_erf((half_sz.x + qa.x) * inv_s));\n"
+"        float gy = 0.5f * (lg_erf((half_sz.y - qa.y) * inv_s) + lg_erf((half_sz.y + qa.y) * inv_s));\n"
+"        return clamp(gx * gy, 0.0f, 1.0f);\n"
+"    }\n"
+"    float tx = smoothstep(-s, s, p.x), ty = smoothstep(-s, s, p.y);\n"
+"    float r = mix(mix(radii.x, radii.y, tx), mix(radii.w, radii.z, tx), ty);\n"
+"    float rad = clamp(r, 0.0f, min(half_sz.x, half_sz.y));\n"
+"    float2 q = qa - (half_sz - float2(rad));\n"
+"    float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - rad;\n"
+"    float base = 0.5f * (1.0f - lg_erf(d * inv_s));\n"
+"    float delta = 3.0f * s * s / (2.0f * max(rad, 1e-3f));\n"
+"    float arc = 0.6666667f * base + 0.3333333f * (0.5f * (1.0f - lg_erf((d + delta) * inv_s)));\n"
+"    float corner = 0.0f;\n"
+"    if (q.x > 0.0f && q.y > 0.0f) { corner = 1.0f; }\n"
+"    else if (q.y > 0.0f) { corner = clamp(0.5f + q.x * (0.5f / s), 0.0f, 1.0f); }\n"
+"    else if (q.x > 0.0f) { corner = clamp(0.5f + q.y * (0.5f / s), 0.0f, 1.0f); }\n"
+"    return clamp(mix(base, arc, corner), 0.0f, 1.0f);\n"
+"}\n"
+"static inline float lg_glass_depth(float u) {\n"
+"    if (u < 0.38f) { float rim = max(1.0f - u / 0.14f, 0.0f); return 0.55f + 0.1f * rim * rim; }\n"
+"    return u + (0.55f - u) * (1.0f - smoothstep(0.38f, 0.76f, u));\n"
+"}\n"
+"static inline float lg_glass_bead(float d) {\n"
+"    float x = (d - 0.9f) / 0.85f;\n"
+"    return 0.14f * exp(-x * x) + 0.03f * exp(-max(d - 2.0f, 0.0f) / 1.2f);\n"
+"}\n"
+"vertex LGVOut lg_vs(uint vid [[vertex_id]], constant LGUniforms &u [[buffer(0)]]) {\n"
+"    float2 lo = u.rect.xy - u.shadow.w;\n"
+"    float2 hi = u.rect.xy + u.rect.zw + u.shadow.w;\n"
+"    float2 c[6] = { float2(lo.x,lo.y), float2(hi.x,lo.y), float2(lo.x,hi.y), float2(hi.x,lo.y), float2(hi.x,hi.y), float2(lo.x,hi.y) };\n"
+"    float2 pt = c[vid];\n"
+"    float2 ndc = float2((pt.x / max(u.viewport_pt.x, 1.0f)) * 2.0f - 1.0f, 1.0f - (pt.y / max(u.viewport_pt.y, 1.0f)) * 2.0f);\n"
+"    LGVOut o; o.pos = float4(ndc, 0.0f, 1.0f); o.pt = pt; return o;\n"
+"}\n"
+"fragment float4 lg_fs(\n"
+"    LGVOut in [[stage_in]],\n"
+"    constant LGUniforms &u [[buffer(0)]],\n"
+"    device const LGQuadInst *quads [[buffer(1)]],\n"
+"    device const FxClipRect *clips [[buffer(2)]],\n"
+"    constant uint &quad_ix [[buffer(3)]],\n"
+"    constant float2 &target_px [[buffer(4)]],\n"
+"    texture2d<float> sharp_tex [[texture(0)]],\n"
+"    texture2d<float> blur_tex [[texture(1)]]\n"
+") {\n"
+"    device const LGQuadInst &q = quads[quad_ix];\n"
+"    float2 pt = in.pos.xy * (u.viewport_pt / max(target_px, float2(1.0f)));\n"
+"    float aa = 0.5f / max(u.params.x, 1.0f);\n"
+"    float clip_cov = 1.0f;\n"
+"    if ((q.flags & 32u) != 0u) {\n"
+"        uint cslot = q.flags >> 16u;\n"
+"        if (cslot >= 16384u) discard_fragment();\n"
+"        clip_cov = fx_clip_cov(clips[cslot], pt, aa);\n"
+"        if (clip_cov <= 0.0005f) discard_fragment();\n"
+"    } else if (q.clip.x != 0.0f || q.clip.y != 0.0f || q.clip.z != 0.0f || q.clip.w != 0.0f) {\n"
+"        if (pt.x < q.clip.x || pt.x >= q.clip.x + q.clip.z || pt.y < q.clip.y || pt.y >= q.clip.y + q.clip.w) discard_fragment();\n"
+"    }\n"
+"    float2 half_sz = u.rect.zw * 0.5f;\n"
+"    float2 p = pt - (u.rect.xy + half_sz);\n"
+"    float rad = lg_corner_r(p, u.radii);\n"
+"    float d = lg_sdf_rrect(p, half_sz, rad);\n"
+"    float cov = (u.params.w <= 0.01f)\n"
+"        ? ((pt.x >= u.rect.x && pt.x < u.rect.x + u.rect.z && pt.y >= u.rect.y && pt.y < u.rect.y + u.rect.w) ? 1.0f : 0.0f)\n"
+"        : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);\n"
+"    // The shadow stays outside the panel: under it, it would darken what the glass shows through.\n"
+"    float sh = 0.0f;\n"
+"    if (u.shadow.z > 0.0f && cov < 1.0f) {\n"
+"        sh = lg_shadow(p - float2(0.0f, u.shadow.y), half_sz, u.radii, u.shadow.x, u.params.w <= 0.01f) * u.shadow.z * (1.0f - cov);\n"
+"    }\n"
+"    if (cov <= 0.0005f) {\n"
+"        if (sh * clip_cov <= 0.0005f) discard_fragment();\n"
+"        return float4(0.0f, 0.0f, 0.0f, sh * clip_cov);\n"
+"    }\n"
+"    float depth = max(-d, 0.0f);\n"
+"    float2 normal = float2(0.0f);\n"
+"    float2 sample_pt = pt;\n"
+"    float band = u.light.y;\n"
+"    if (depth < max(band, 16.0f)) {\n"
+"        normal = lg_sdf_normal(p, half_sz, rad);\n"
+"        if (depth < band && band > 1e-4f) {\n"
+"            float uu = depth / band;\n"
+"            float shift = (lg_glass_depth(uu) - uu) * band * u.light.w;\n"
+"            sample_pt = pt - normal * shift;\n"
+"        }\n"
+"    }\n"
+"    float2 r_lo = u.rect.xy + float2(0.5f / max(u.params.x, 1.0f));\n"
+"    float2 r_hi = u.rect.xy + u.rect.zw - float2(0.5f / max(u.params.x, 1.0f));\n"
+"    float2 cl_pt = clamp(sample_pt, r_lo, max(r_lo, r_hi));\n"
+"    float2 uv = clamp(cl_pt / max(u.viewport_pt, float2(1.0f)), float2(0.0005f), float2(0.9995f));\n"
+"    float2 b_lo = (u.rect.xy + float2(1.0f)) / max(u.viewport_pt, float2(1.0f));\n"
+"    float2 b_hi = (u.rect.xy + u.rect.zw - float2(1.0f)) / max(u.viewport_pt, float2(1.0f));\n"
+"    float2 buv = clamp(uv, b_lo, max(b_lo, b_hi));\n"
+"    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+"    float4 sh_lin = sharp_tex.sample(s, uv);\n"
+"    float4 wd_lin = blur_tex.sample(s, buv);\n"
+"    float3 sh_srgb = fx_lin_to_srgb(sh_lin.a > 1e-5f ? (sh_lin.rgb / sh_lin.a) : float3(0.0f));\n"
+"    float3 wd_srgb = fx_lin_to_srgb(wd_lin.a > 1e-5f ? (wd_lin.rgb / wd_lin.a) : float3(0.0f));\n"
+"    float k = u.tone.x;\n"
+"    float alpha = u.tone.z;\n"
+"    float3 detail = sh_srgb - wd_srgb;\n"
+"    float3 backdrop = wd_srgb + k * detail + u.tone.y * abs(detail);\n"
+"    float a = mix(wd_lin.a, sh_lin.a, k);\n"
+"    float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);\n"
+"    float y = dot(backdrop, LUMA);\n"
+"    float3 chroma = float3(y) + (u.tint.w + u.light.x * y) * (backdrop - float3(y));\n"
+"    float3 face = (chroma * (1.0f - alpha) + u.tone.w * y * (1.0f - y)) * a;\n"
+"    float4 out_s = float4(face + u.tint.xyz * alpha, a * (1.0f - alpha) + alpha);\n"
+"    float luma = dot(out_s.rgb, LUMA);\n"
+"    float cap = u.params.y * out_s.a;\n"
+"    if (luma > cap && luma > 1e-5f) { out_s.rgb *= (cap / luma); }\n"
+"    if (depth < 16.0f) {\n"
+"        float up = normal.y * normal.y;\n"
+"        float facing = up * up * (normal.y < 0.0f ? 1.0f : 0.55f);\n"
+"        float bead = u.light.z * lg_glass_bead(depth) * facing;\n"
+"        out_s = min(out_s + float4(bead), float4(1.0f));\n"
+"    }\n"
+"    out_s.rgb = clamp(out_s.rgb, float3(0.0f), float3(out_s.a));\n"
+"    float bw = u.border_meta.x;\n"
+"    if (bw > 0.001f && u.border_srgb.a > 0.001f) {\n"
+"        float b_cov = clamp((bw - depth) / (2.0f * aa) + 0.5f, 0.0f, 1.0f);\n"
+"        float ba = u.border_srgb.a * b_cov;\n"
+"        out_s.rgb = u.border_srgb.rgb * ba + out_s.rgb * (1.0f - ba);\n"
+"        out_s.a = ba + out_s.a * (1.0f - ba);\n"
+"    }\n"
+"    float3 straight = out_s.a > 1e-5f ? (out_s.rgb / out_s.a) : float3(0.0f);\n"
+"    float4 glass = float4(lg_srgb_to_lin(straight) * out_s.a, out_s.a) * (cov * u.border_meta.y);\n"
+"    return (glass + float4(0.0f, 0.0f, 0.0f, sh)) * clip_cov;\n"
+"}\n";
+
+static const char kSrgbStrokeMSL[] =
+"struct SSFrameUniforms { float2 viewport_pt; float scale; uint frame_ix; };\n"
+"struct SSStrokeInst { float4 ctrl; float4 end_w; half4 arc; half4 ink; uint4 meta; };\n"
+"// The centre line is p0 + (2a + b t) t. win is its visible window as values of t (an arc's t is the\n"
+"// fraction of its sweep), ends the two points where that window stops, half_len half its arc length.\n"
+"struct SSVOut {\n"
+"    float4 pos [[position]];\n"
+"    uint iid [[flat]];\n"
+"    float2 a [[flat]];\n"
+"    float2 b [[flat]];\n"
+"    float2 win [[flat]];\n"
+"    float4 ends [[flat]];\n"
+"    float half_len [[flat]];\n"
+"};\n"
+"static inline float2 ss_frag_pt(float4 pos, float2 vp, float2 px, float sc) {\n"
+"    float s = max(sc, 1e-4f);\n"
+"    float2 v = max(vp, float2(1.0f));\n"
+"    float2 p = max(px, float2(1.0f));\n"
+"    return select((pos.xy * v) / p, pos.xy / s, p == v * s);\n"
+"}\n"
+"// Half the arc length from 0 to t, and the t that reaches a fraction of it (as stroke_fs measures).\n"
+"static inline float ss_speed_int(float u, float d2, float eps) {\n"
+"    float r = sqrt(u * u + d2);\n"
+"    float lt = (d2 > eps) ? (d2 * sign(u) * log(max((abs(u) + r) / sqrt(d2), 1.0f))) : 0.0f;\n"
+"    return 0.5f * (u * r + lt);\n"
+"}\n"
+"static inline float ss_arc_len(float2 a, float2 b, float t) {\n"
+"    float c2 = dot(a, a), a2 = dot(b, b);\n"
+"    if (a2 <= 1e-4f * c2) return t * length(a + (0.5f * t) * b);\n"
+"    float sa = sqrt(a2), u0 = dot(a, b) / sa, u1 = u0 + sa * t;\n"
+"    float d2 = max(c2 - u0 * u0, 0.0f), eps = 1e-10f * max(c2, a2);\n"
+"    return max((ss_speed_int(u1, d2, eps) - ss_speed_int(u0, d2, eps)) / sa, 0.0f);\n"
+"}\n"
+"static inline float ss_t_for_s(float2 a, float2 b, float total, float target) {\n"
+"    if (target <= 0.0f || target >= 1.0f || total <= 1e-6f) return target;\n"
+"    float goal = target * total, lo = 0.0f, hi = 1.0f, t = target;\n"
+"    for (int i = 0; i < 6; i++) {\n"
+"        float err = ss_arc_len(a, b, t) - goal;\n"
+"        if (abs(err) <= 1e-5f * total) return t;\n"
+"        if (err < 0.0f) { lo = t; } else { hi = t; }\n"
+"        float spd = length(a + t * b);\n"
+"        float cand = (spd > 1e-5f) ? (t - err / spd) : (0.5f * (lo + hi));\n"
+"        t = (cand > lo && cand < hi) ? cand : (0.5f * (lo + hi));\n"
+"    }\n"
+"    return t;\n"
+"}\n"
+"vertex SSVOut ss_vs(uint vid [[vertex_id]], uint iid [[instance_id]], device const SSStrokeInst *strokes [[buffer(0)]], constant SSFrameUniforms &u [[buffer(1)]]) {\n"
+"    device const SSStrokeInst &s = strokes[iid];\n"
+"    float pad = float(s.end_w.z) + 2.0f;\n"
+"    SSVOut o;\n"
+"    o.iid = iid;\n"
+"    o.a = float2(0.0f);\n"
+"    o.b = float2(0.0f);\n"
+"    o.win = float2(s.arc.xy);\n"
+"    float2 lo, hi;\n"
+"    bool point = false;\n"
+"    if (s.meta.w == 2u) {\n"
+"        float2 c = s.ctrl.xy;\n"
+"        float r = float(s.end_w.x), a0 = s.ctrl.z, sweep = s.ctrl.w - a0;\n"
+"        float2 g = a0 + sweep * o.win;\n"
+"        o.ends = float4(c + r * float2(cos(g.x), sin(g.x)), c + r * float2(cos(g.y), sin(g.y)));\n"
+"        o.half_len = 0.5f * abs(sweep) * r;\n"
+"        lo = c - (r + pad);\n"
+"        hi = c + (r + pad);\n"
+"    } else {\n"
+"        float2 p0 = s.ctrl.xy, p1 = s.ctrl.zw, p2 = s.end_w.xy, e = p2 - p0;\n"
+"        o.a = p1 - p0;\n"
+"        o.b = p0 - 2.0f * p1 + p2;\n"
+"        // A control point on the chord between the ends draws the chord: give it even speed, so t is\n"
+"        // the fraction of its length and no end of the curve stands still.\n"
+"        float ee = dot(e, e), along = dot(o.a, e);\n"
+"        if (abs(o.a.x * e.y - o.a.y * e.x) <= 0.02f * sqrt(ee) && along >= 0.0f && along <= ee && dot(o.a, o.a) <= ee) {\n"
+"            o.a = 0.5f * e;\n"
+"            o.b = float2(0.0f);\n"
+"        }\n"
+"        o.half_len = ss_arc_len(o.a, o.b, 1.0f);\n"
+"        point = o.half_len <= 1e-5f;\n"
+"        o.win = float2(ss_t_for_s(o.a, o.b, o.half_len, o.win.x), ss_t_for_s(o.a, o.b, o.half_len, o.win.y));\n"
+"        o.ends = p0.xyxy + (2.0f * o.a.xyxy + o.b.xyxy * o.win.xxyy) * o.win.xxyy;\n"
+"        lo = min(p0, min(p1, p2)) - pad;\n"
+"        hi = max(p0, max(p1, p2)) + pad;\n"
+"    }\n"
+"    // Without round caps an empty window, or a line of no length, has nothing to show.\n"
+"    if ((s.meta.z & 1u) == 0u && (point || o.win.y <= o.win.x)) hi = lo;\n"
+"    float2 pt = float2((vid == 1u || vid == 3u || vid == 4u) ? hi.x : lo.x, (vid == 2u || vid == 4u || vid == 5u) ? hi.y : lo.y);\n"
+"    float2 vp = max(u.viewport_pt, float2(1.0f));\n"
+"    o.pos = float4((pt.x / vp.x) * 2.0f - 1.0f, 1.0f - (pt.y / vp.y) * 2.0f, 0.0f, 1.0f);\n"
+"    return o;\n"
+"}\n"
+"// Distance from p to the visible window of a quadratic curve, leaving in t where it was measured.\n"
+"// Only points whose normal passes through p count, so the curve stops square at both ends. They are\n"
+"// the roots of dot(B(t) - p, B'(t)), a cubic: closed form, then Newton steps to regain what float32\n"
+"// cancels. A curve too flat for the closed form has one root, near where p falls on its chord.\n"
+"static inline float ss_bez_d(float2 p, float2 p0, float2 a, float2 b, float2 win, thread float &t) {\n"
+"    float2 d = p0 - p;\n"
+"    float aa = dot(a, a), bb = dot(b, b);\n"
+"    float4 c = float4(dot(d, a), 2.0f * aa + dot(d, b), 3.0f * dot(a, b), bb);\n"
+"    float3 r = float3(0.0f);\n"
+"    int n = 1;\n"
+"    if (bb <= 1e-3f * aa) {\n"
+"        float2 e = 2.0f * a + b;\n"
+"        r.x = -dot(d, e) / max(dot(e, e), 1e-12f);\n"
+"    } else {\n"
+"        float kk = 1.0f / max(bb, 1e-12f), kx = kk * dot(a, b), ky = kk * c.y / 3.0f, kz = kk * c.x;\n"
+"        float m = ky - kx * kx, q = kx * (2.0f * kx * kx - 3.0f * ky) + kz, h = q * q + 4.0f * m * m * m;\n"
+"        if (h >= 0.0f) {\n"
+"            float w = 0.5f * (abs(q) + sqrt(h));\n"
+"            float v = (q > 0.0f ? -1.0f : 1.0f) * pow(w, 1.0f / 3.0f);\n"
+"            r.x = (w > 0.0f ? v - m / v : 0.0f) - kx;\n"
+"        } else {\n"
+"            float z = sqrt(-m), v = acos(clamp(q / (2.0f * m * z), -1.0f, 1.0f)) / 3.0f;\n"
+"            float cs = cos(v), sn = 1.7320508f * sin(v);\n"
+"            r = float3(2.0f * cs, -sn - cs, sn - cs) * z - kx;\n"
+"            n = 3;\n"
+"        }\n"
+"    }\n"
+"    float best = 1e9f;\n"
+"    for (int i = 0; i < n; i++) {\n"
+"        float x = r[i];\n"
+"        for (int k = 0; k < 3 && bb > 0.0f; k++) {\n"
+"            float g = (3.0f * c.w * x + 2.0f * c.z) * x + c.y;\n"
+"            if (abs(g) > 1e-9f * (aa + bb)) x -= (((c.w * x + c.z) * x + c.y) * x + c.x) / g;\n"
+"        }\n"
+"        if (x < win.x || x > win.y) continue;\n"
+"        float l = length(d + (2.0f * a + b * x) * x);\n"
+"        if (l < best) { best = l; t = x; }\n"
+"    }\n"
+"    return best;\n"
+"}\n"
+"static inline float ss_stroke_d(float2 p, device const SSStrokeInst &s, SSVOut in, thread float &t) {\n"
+"    if (s.meta.w != 2u) return ss_bez_d(p, s.ctrl.xy, in.a, in.b, in.win, t);\n"
+"    float2 v = p - s.ctrl.xy;\n"
+"    float a0 = s.ctrl.z, sweep = s.ctrl.w - a0;\n"
+"    float rel = fmod(((dot(v, v) < 1e-12f) ? a0 : atan2(v.y, v.x)) - a0, 6.2831853f);\n"
+"    if (sweep >= 0.0f) { if (rel < 0.0f) rel += 6.2831853f; } else if (rel > 0.0f) { rel -= 6.2831853f; }\n"
+"    float x = (sweep == 0.0f) ? 0.0f : rel / sweep;\n"
+"    // A whole turn has no seam: rounding never leaves the last ray outside it.\n"
+"    if (abs(sweep) >= 6.28318f) x = min(x, 1.0f);\n"
+"    if (x < in.win.x || x > in.win.y) return 1e9f;\n"
+"    t = x;\n"
+"    return abs(length(v) - float(s.end_w.x));\n"
+"}\n"
+"fragment float4 ss_fs(SSVOut in [[stage_in]], device const SSStrokeInst *strokes [[buffer(0)]], constant SSFrameUniforms &u [[buffer(1)]], device const FxClipRect *clips [[buffer(2)]], constant float2 &target_px [[buffer(4)]]) {\n"
+"    device const SSStrokeInst &s = strokes[in.iid];\n"
+"    float px = 1.0f / max(u.scale, 1.0f);\n"
+"    float2 p = ss_frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
+"    float clip_cov = 1.0f;\n"
+"    uint cix = s.meta.x;\n"
+"    if (cix != 0xFFFFFFFFu && cix < 16384u) {\n"
+"        clip_cov = fx_clip_cov(clips[cix], p, 0.5f * px);\n"
+"        if (clip_cov <= 0.0005f) discard_fragment();\n"
+"    }\n"
+"    float hw = float(s.end_w.z), reach = 0.6f * px;\n"
+"    float len = float(s.end_w.w), feather = float(s.arc.z), period = float(s.arc.w);\n"
+"    bool round_cap = (s.meta.z & 1u) != 0u;\n"
+"    bool dashed = (s.meta.z & 16u) != 0u && period > 0.01f;\n"
+"    bool curved = any(in.b != 0.0f) && in.half_len > 1e-6f;\n"
+"    float t = in.win.x;\n"
+"    float dc = ss_stroke_d(p, s, in, t);\n"
+"    float de = min(length(p - in.ends.xy), length(p - in.ends.zw));\n"
+"    if (min(dc, de) > hw + reach) discard_fragment();\n"
+"    float cov = 0.0f;\n"
+"    if (!dashed && feather <= 0.01f && min(dc, round_cap ? de : dc) < hw - reach && (round_cap || de > hw + reach)) {\n"
+"        cov = 1.0f;\n"
+"    } else {\n"
+"        // 4x4 samples: a dash gap drops a sample, a feathered tail weighs it.\n"
+"        for (int i = 0; i < 16; i++) {\n"
+"            float2 sp = p + (float2(float(i & 3), float(i >> 2)) * 0.25f - 0.375f) * px;\n"
+"            t = in.win.x;\n"
+"            float d = ss_stroke_d(sp, s, in, t);\n"
+"            if (round_cap) {\n"
+"                float d0 = length(sp - in.ends.xy), d1 = length(sp - in.ends.zw);\n"
+"                if (d0 < d) { d = d0; t = in.win.x; }\n"
+"                if (d1 < d) { d = d1; t = in.win.y; }\n"
+"            }\n"
+"            if (d > hw) continue;\n"
+"            float at = curved ? ss_arc_len(in.a, in.b, t) / in.half_len : t;\n"
+"            if (dashed && fract(at * len / period) > float(s.meta.y) / 255.0f) continue;\n"
+"            float fade = 1.0f;\n"
+"            if (feather > 0.01f) fade = clamp((at - float(s.arc.x)) * max(len * u.scale, 1e-3f) / feather, 0.0f, 1.0f);\n"
+"            cov += 0.0625f * fade * fade;\n"
+"        }\n"
+"    }\n"
+"    cov *= clip_cov;\n"
+"    float a = float(s.ink.a);\n"
+"    if (cov <= 0.002f || a <= 1e-5f) discard_fragment();\n"
+"    float3 rgb = fx_lin_to_srgb(clamp(float3(s.ink.rgb) / a, 0.0f, 1.0f));\n"
+"    if (feather > 0.01f) {\n"
+"        // Half a step of noise against banding, undoing the blend's own scale by a * cov.\n"
+"        float n = fract(52.9829189f * fract(dot(in.pos.xy, float2(0.06711056f, 0.00583715f))));\n"
+"        rgb += (n - 0.5f) / (255.0f * max(a * cov, 1e-3f));\n"
+"    }\n"
+"    return float4(rgb, a * cov);\n"
+"}\n";
+
+static id<MTLLibrary> source_library(id<MTLDevice> dev, const char *msl_src, size_t len, char *err_buf, size_t err_cap);
+
+static id<MTLLibrary> effect_library(UiMetal *m, const char *body) {
+    NSString *src = [@(kEffectMSL) stringByAppendingString:@(body)];
+    char diag[512];
+    id<MTLLibrary> lib = source_library(m->device, src.UTF8String, strlen(src.UTF8String), diag, sizeof(diag));
+    if (!lib) fprintf(stderr, "ui metal effect shader error: %s\n", diag);
+    return lib;
+}
+
+// `src_rgb` weighs the colour drawn over what is there; Zero means the pass replaces it instead.
+static id<MTLRenderPipelineState> effect_pipeline(id<MTLLibrary> lib, NSString *vs, NSString *fs, MTLPixelFormat format, MTLBlendFactor src_rgb) {
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:vs];
+    pd.fragmentFunction = [lib newFunctionWithName:fs];
+    if (!pd.vertexFunction || !pd.fragmentFunction) return nil;
+    MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
+    c.pixelFormat = format;
+    c.blendingEnabled = src_rgb != MTLBlendFactorZero;
+    c.sourceRGBBlendFactor = src_rgb;
+    c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [lib.device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso) fprintf(stderr, "ui metal effect PSO error: %s\n", err.localizedDescription.UTF8String);
+    return pso;
+}
+
+static bool ensure_liquid_glass_pipeline(UiMetal *m) {
+    if (m->liquid_glass_failed) return false;
+    if (m->liquid_glass_pso) return true;
+    id<MTLLibrary> lib = effect_library(m, kLiquidGlassMSL);
+    if (lib) {
+        m->lg_blur_h_pso = effect_pipeline(lib, @"lg_blur_vs", @"lg_blur_h_fs", MTLPixelFormatBGRA8Unorm_sRGB, MTLBlendFactorZero);
+        m->lg_blur_v_pso = effect_pipeline(lib, @"lg_blur_vs", @"lg_blur_v_fs", MTLPixelFormatBGRA8Unorm_sRGB, MTLBlendFactorZero);
+        m->liquid_glass_pso = effect_pipeline(lib, @"lg_vs", @"lg_fs", MTLPixelFormatBGRA8Unorm_sRGB, MTLBlendFactorOne);
+    }
+    m->liquid_glass_failed = !m->lg_blur_h_pso || !m->lg_blur_v_pso || !m->liquid_glass_pso;
+    return !m->liquid_glass_failed;
+}
+
+static bool ensure_srgb_stroke_pipeline(UiMetal *m) {
+    if (m->srgb_stroke_failed) return false;
+    if (m->srgb_stroke_pso) return true;
+    id<MTLLibrary> lib = effect_library(m, kSrgbStrokeMSL);
+    if (lib) m->srgb_stroke_pso = effect_pipeline(lib, @"ss_vs", @"ss_fs", MTLPixelFormatBGRA8Unorm, MTLBlendFactorSourceAlpha);
+    m->srgb_stroke_failed = m->srgb_stroke_pso == nil;
+    return !m->srgb_stroke_failed;
+}
+
+#ifdef UI_METAL_TEST
+// Makes both effect shaders count as rejected by the device, or lifts that again.
+void ui_metal_test_reject_effects(UiMetal *m, bool reject) {
+    if (!m) return;
+    m->liquid_glass_failed = reject;
+    m->srgb_stroke_failed = reject;
+}
+#endif
+
+static bool ensure_blur_textures(UiMetal *m);
+
+// The textures a glass panel on `target_tex` reads: the blur targets and a sharp copy of the target.
+static bool ensure_glass_textures(UiMetal *m, id<MTLTexture> target_tex) {
+    if (!ensure_blur_textures(m)) return false;
+    if (!m->sharp_copy_tex || m->sharp_copy_tex.width != target_tex.width || m->sharp_copy_tex.height != target_tex.height) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+            width:target_tex.width height:target_tex.height mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        m->sharp_copy_tex = [m->device newTextureWithDescriptor:td];
+    }
+    return m->sharp_copy_tex != nil;
+}
+
+// The texels of a w x h target that a rect in points covers, and two more on each side for bilinear
+// taps. False when none are on the target.
+static bool rect_texels(const float rect_pt[4], float vw, float vh, NSUInteger w, NSUInteger h, MTLScissorRect *out) {
+    float kx = (float)w / vw, ky = (float)h / vh;
+    float x0 = fmaxf(floorf(rect_pt[0] * kx) - 2.0f, 0.0f);
+    float y0 = fmaxf(floorf(rect_pt[1] * ky) - 2.0f, 0.0f);
+    float x1 = fminf(ceilf((rect_pt[0] + rect_pt[2]) * kx) + 2.0f, (float)w);
+    float y1 = fminf(ceilf((rect_pt[1] + rect_pt[3]) * ky) + 2.0f, (float)h);
+    if (!(x1 > x0) || !(y1 > y0)) return false;
+    *out = (MTLScissorRect){ (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0) };
+    return true;
+}
+
+static bool encode_glass_blur_pass(id<MTLRenderPipelineState> pso, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, MTLScissorRect area, const float params[8]) {
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dst;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return false;
+    [enc setRenderPipelineState:pso];
+    [enc setScissorRect:area];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc setFragmentBytes:params length:8u * sizeof(float) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return true;
+}
+
+// Copies what `target_tex` shows under `rect_pt` to sharp_copy_tex and blurs it into blur_tex_b, both
+// only where that glass panel reads them. No tap leaves the rect, so what lies beside the panel never
+// bleeds into it. The caller has the textures and pipelines ready and no encoder open.
+static bool encode_srgb_gauss_blur(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> target_tex, const float rect_pt[4]) {
+    float vw = m->width_pt > 0u ? (float)m->width_pt : 1.0f;
+    float vh = m->height_pt > 0u ? (float)m->height_pt : 1.0f;
+    MTLScissorRect sharp, soft;
+    if (!rect_texels(rect_pt, vw, vh, target_tex.width, target_tex.height, &sharp) ||
+        !rect_texels(rect_pt, vw, vh, m->blur_w, m->blur_h, &soft)) return false;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
+    MTLOrigin at = MTLOriginMake(sharp.x, sharp.y, 0);
+    [blit copyFromTexture:target_tex sourceSlice:0 sourceLevel:0 sourceOrigin:at
+               sourceSize:MTLSizeMake(sharp.width, sharp.height, 1)
+                toTexture:m->sharp_copy_tex destinationSlice:0 destinationLevel:0 destinationOrigin:at];
+    [blit endEncoding];
+    float sx = 1.0f / (float)m->blur_w;
+    float sy = 1.0f / (float)m->blur_h;
+    float rx0 = rect_pt[0] / vw, rx1 = (rect_pt[0] + rect_pt[2]) / vw;
+    float ry0 = rect_pt[1] / vh, ry1 = (rect_pt[1] + rect_pt[3]) / vh;
+    // Each pass keeps its taps half a texel inside the rect, in the texture it reads: the full-size copy
+    // first, then the half-point target.
+    float half_px[2][2] = {
+        { 0.5f / (float)target_tex.width, 0.5f / (float)target_tex.height },
+        { 0.5f * sx, 0.5f * sy },
+    };
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        float hx = half_px[pass][0], hy = half_px[pass][1];
+        float lo_x = fminf(fmaxf(rx0 + hx, hx), 1.0f - hx);
+        float lo_y = fminf(fmaxf(ry0 + hy, hy), 1.0f - hy);
+        float params[8] = {
+            sx, sy, 0.0f, 0.0f,
+            lo_x, lo_y, fmaxf(lo_x, fminf(rx1 - hx, 1.0f - hx)), fmaxf(lo_y, fminf(ry1 - hy, 1.0f - hy)),
+        };
+        if (!encode_glass_blur_pass(pass == 0u ? m->lg_blur_h_pso : m->lg_blur_v_pso, cb,
+                                    pass == 0u ? m->sharp_copy_tex : m->blur_tex_a,
+                                    pass == 0u ? m->blur_tex_a : m->blur_tex_b, soft, params)) return false;
+    }
+    return true;
 }
 
 // The blur ping-pong targets at half-point resolution (a quarter of a Retina display's pixels).
@@ -5493,7 +6644,6 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
         atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
         if (m->icon_atlas_tex) atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
         m->scale = next_scale;
-        txb_frame_cache_clear(m);
     }
     m->width_pt = width_pt;
     m->height_pt = height_pt;
@@ -5502,6 +6652,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     m->offscreen_tex = nil;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
+    m->sharp_copy_tex = nil;
     m->blur_w = 0u;
     m->blur_h = 0u;
     m->blur_idle_frames = 0u;
@@ -5643,9 +6794,159 @@ static void draw_glyphs_range(
     draw_glyphs(m, glyph_pso, color_glyph_pso, enc, ri, start, count);
 }
 
+// Bind the active render-target pixel dimensions for frag_pt, since live CAMetalLayer
+// drawableSize can differ by 1-2 px from round(viewport_pt * scale) under sync_metal_scale.
+static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex) {
+    float px[2] = { (float)(tex ? tex.width : 1u), (float)(tex ? tex.height : 1u) };
+    [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
+}
+
+// One target being painted back to front, and the encoder open on it. A liquid-glass quad and a
+// STROKE_SRGB stroke each need the target in another form, so painting one ends the encoder and the
+// next draw reopens the target where it left off.
+typedef struct {
+    id<MTLCommandBuffer>        cb;
+    id<MTLTexture>              tex;       // BGRA8Unorm_sRGB, which blends in linear light
+    id<MTLTexture>              srgb_view; // the same texels as BGRA8Unorm, which blends their sRGB values
+    id<MTLRenderCommandEncoder> enc;
+    bool                        enc_srgb;
+    bool                        failed;    // an encoder could not be made: the frame has a hole, drop it
+} LayerPass;
+
+static void pass_end(LayerPass *p) {
+    [p->enc endEncoding];
+    p->enc = nil;
+}
+
+static void pass_open(LayerPass *p, bool srgb, MTLLoadAction load) {
+    pass_end(p);
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = srgb ? p->srgb_view : p->tex;
+    rpd.colorAttachments[0].loadAction = load;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    // Clear to alpha=0 so macOS NSVisualEffectView vibrancy shines through sidebar!
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    p->enc = [p->cb renderCommandEncoderWithDescriptor:rpd];
+    p->enc_srgb = srgb;
+    if (!p->enc) p->failed = true;
+    bind_target_px(p->enc, p->tex);
+}
+
+// The encoder to draw on next: STROKE_SRGB strokes ask for `srgb`, everything else does not.
+static id<MTLRenderCommandEncoder> pass_enc(LayerPass *p, bool srgb) {
+    if (!p->enc || p->enc_srgb != srgb) pass_open(p, srgb, MTLLoadActionLoad);
+    return p->enc;
+}
+
+// Whether STROKE_SRGB strokes can blend in sRGB on this target. Otherwise they draw as plain strokes.
+static bool pass_blends_srgb(UiMetal *m, LayerPass *p) {
+    if (!p->srgb_view && !p->tex.framebufferOnly && ensure_srgb_stroke_pipeline(m)) {
+        p->srgb_view = [p->tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    }
+    return p->srgb_view != nil;
+}
+
+// Draws one liquid-glass quad over what the target holds so far, blurred under that quad alone. False
+// leaves it to the plain quad pipeline: the target can't be read back, or a shader or texture is missing.
+static bool draw_liquid_glass(UiMetal *m, LayerPass *p, uint32_t ri, uint32_t quad_ix) {
+    const InstanceSlot *slot = &m->slots[ri];
+    if (p->tex.framebufferOnly || !ensure_liquid_glass_pipeline(m) || !ensure_glass_textures(m, p->tex)) return false;
+    LiquidGlassUniforms gu = build_liquid_glass_uniforms(
+        (const QuadInst *)slot->quads.items + quad_ix, (float)m->width_pt, (float)m->height_pt, m->scale
+    );
+    pass_end(p);
+    bool blurred = encode_srgb_gauss_blur(m, p->cb, p->tex, gu.rect);
+    id<MTLRenderCommandEncoder> enc = pass_enc(p, false);
+    if (!blurred) return false;
+    [enc setRenderPipelineState:m->liquid_glass_pso];
+    [enc setVertexBytes:&gu length:sizeof(gu) atIndex:0];
+    [enc setFragmentBytes:&gu length:sizeof(gu) atIndex:0];
+    [enc setFragmentBuffer:slot->quads.buffer offset:0 atIndex:1];
+    [enc setFragmentBuffer:slot->clips.buffer offset:0 atIndex:2];
+    [enc setFragmentBytes:&quad_ix length:sizeof(quad_ix) atIndex:3];
+    [enc setFragmentTexture:m->sharp_copy_tex atIndex:0];
+    [enc setFragmentTexture:m->blur_tex_b atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    return true;
+}
+
+// Draws quads in order, the first `*glass_left` liquid-glass ones as glass over the quads before them.
+static void draw_layer_quads(
+    UiMetal *m, LayerPass *p, uint32_t ri, const FrameUniforms *u,
+    id<MTLRenderPipelineState> quad_pso, const UiMaterialPipelines *mats,
+    uint32_t start, uint32_t count, uint32_t *glass_left
+) {
+    const InstanceSlot *slot = &m->slots[ri];
+    const QuadInst *quads = slot->quads.items;
+    uint32_t end = start + count;
+    for (uint32_t i = start; i < end && *glass_left > 0u; i++) {
+        if (!quad_is_liquid(&quads[i])) continue;
+        (*glass_left)--;
+        draw_quads_range(pass_enc(p, false), quads, slot->quads.buffer, slot->clips.buffer, u, quad_pso, mats, start, i - start);
+        start = draw_liquid_glass(m, p, ri, i) ? i + 1u : i;
+    }
+    draw_quads_range(pass_enc(p, false), quads, slot->quads.buffer, slot->clips.buffer, u, quad_pso, mats, start, end - start);
+}
+
+static inline bool stroke_is_srgb(const StrokeInst *s) {
+    return (s->meta[2] & STROKE_SRGB_BIT) != 0u;
+}
+
+// The box a stroke can paint: around its circle or its three points, half its width and a point more.
+static void stroke_box(const StrokeInst *s, float box[4]) {
+    float pad = s->end_w[2] + 1.0f;
+    if (s->meta[3] == 2u) {
+        pad += s->end_w[0];
+        box[0] = box[2] = s->ctrl[0];
+        box[1] = box[3] = s->ctrl[1];
+    } else {
+        for (uint32_t k = 0u; k < 2u; k++) {
+            box[k] = fminf(s->ctrl[k], fminf(s->ctrl[k + 2u], s->end_w[k]));
+            box[k + 2u] = fmaxf(s->ctrl[k], fmaxf(s->ctrl[k + 2u], s->end_w[k]));
+        }
+    }
+    box[0] -= pad; box[1] -= pad; box[2] += pad; box[3] += pad;
+}
+
+// Draws strokes in order. STROKE_SRGB ones need a pass of their own, so strokes go in groups, each as
+// long as no plain stroke overlaps an sRGB one before it: a group's plain strokes can then all draw
+// first and its sRGB strokes together after them, for one change of pass however the two alternate.
+static void draw_layer_strokes(
+    UiMetal *m, LayerPass *p, uint32_t ri, const FrameUniforms *u,
+    id<MTLRenderPipelineState> stroke_pso, uint32_t start, uint32_t count, bool srgb
+) {
+    const StrokeInst *strokes = m->slots[ri].strokes.items;
+    uint32_t end = start + count;
+    if (!srgb && count > 0u) draw_strokes(m, stroke_pso, pass_enc(p, false), ri, start, count, u);
+    while (srgb && start < end) {
+        float seen[4] = { INFINITY, INFINITY, -INFINITY, -INFINITY };
+        uint32_t stop = start;
+        for (; stop < end; stop++) {
+            float b[4];
+            stroke_box(&strokes[stop], b);
+            if (stroke_is_srgb(&strokes[stop])) {
+                seen[0] = fminf(seen[0], b[0]); seen[1] = fminf(seen[1], b[1]);
+                seen[2] = fmaxf(seen[2], b[2]); seen[3] = fmaxf(seen[3], b[3]);
+            } else if (b[0] < seen[2] && b[2] > seen[0] && b[1] < seen[3] && b[3] > seen[1]) {
+                break;
+            }
+        }
+        for (uint32_t pass = 0u; pass < 2u; pass++) {
+            bool want = pass == 1u;
+            for (uint32_t i = start; i < stop;) {
+                uint32_t from = i;
+                while (i < stop && stroke_is_srgb(&strokes[i]) == want) i++;
+                if (i > from) draw_strokes(m, want ? m->srgb_stroke_pso : stroke_pso, pass_enc(p, want), ri, from, i - from, u);
+                while (i < stop && stroke_is_srgb(&strokes[i]) != want) i++;
+            }
+        }
+        start = stop;
+    }
+}
+
 static void draw_layer(
     UiMetal *m,
-    id<MTLRenderCommandEncoder> enc,
+    LayerPass *p,
     uint32_t ri,
     const FrameUniforms *u,
     const UiMetalPipelines *psos,
@@ -5658,20 +6959,23 @@ static void draw_layer(
     uint32_t g_start, uint32_t g_count,
     uint32_t max_band,
     const uint32_t band_mask[UI_BAND_MASK_WORDS],
-    const UiLayerBands *bands
+    const UiLayerBands *bands,
+    uint32_t glass_n,
+    bool srgb_strokes
 ) {
     const InstanceSlot *slot = &m->slots[ri];
     const QuadInst *qdst = slot->quads.items;
     const TriInst *tdst = slot->tris.items;
     const ImageInst *idst = slot->images.items;
     const StrokeInst *sdst = slot->strokes.items;
+    bool srgb = srgb_strokes && pass_blends_srgb(m, p);
     if (max_band == 0u) {
-        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, q_start, q_count);
-        draw_tris(m, psos->state[PIPE_TRI], enc, ri, t_start, t_count, u);
-        draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, i_start, i_count, slot->clips.buffer, u);
-        draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u);
-        draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, ic_start, ic_count, u);
-        draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u);
+        draw_layer_quads(m, p, ri, u, psos->state[PIPE_QUAD], mats, q_start, q_count, &glass_n);
+        draw_tris(m, psos->state[PIPE_TRI], pass_enc(p, false), ri, t_start, t_count, u);
+        draw_images(m, psos->state[PIPE_IMAGE], pass_enc(p, false), slot->images.buffer, idst, i_start, i_count, slot->clips.buffer, u);
+        draw_layer_strokes(m, p, ri, u, psos->state[PIPE_STROKE], s_start, s_count, srgb);
+        if (ic_count > 0u) draw_icons_range(m, psos->state[PIPE_ICON], pass_enc(p, false), ri, ic_start, ic_count, u);
+        if (g_count > 0u) draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], pass_enc(p, false), ri, g_start, g_count, u);
         return;
     }
     uint32_t qi = q_start, qe = q_start + q_count;
@@ -5682,45 +6986,38 @@ static void draw_layer(
         if (qi < qe) {
             uint32_t q_end = ui_quad_band_end(qdst, qi, qe, b);
             if (q_end > qi) {
-                draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, qi, q_end - qi);
+                draw_layer_quads(m, p, ri, u, psos->state[PIPE_QUAD], mats, qi, q_end - qi, &glass_n);
                 qi = q_end;
             }
         }
         if (ti < te) {
             uint32_t t_end = ui_tri_band_end(tdst, ti, te, b);
             if (t_end > ti) {
-                draw_tris(m, psos->state[PIPE_TRI], enc, ri, ti, t_end - ti, u);
+                draw_tris(m, psos->state[PIPE_TRI], pass_enc(p, false), ri, ti, t_end - ti, u);
                 ti = t_end;
             }
         }
         if (ii < ie) {
             uint32_t i_end = ui_image_band_end(idst, ii, ie, b);
             if (i_end > ii) {
-                draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, ii, i_end - ii, slot->clips.buffer, u);
+                draw_images(m, psos->state[PIPE_IMAGE], pass_enc(p, false), slot->images.buffer, idst, ii, i_end - ii, slot->clips.buffer, u);
                 ii = i_end;
             }
         }
         if (si < se) {
             uint32_t s_end = ui_stroke_band_end(sdst, si, se, b);
             if (s_end > si) {
-                draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, si, s_end - si, u);
+                draw_layer_strokes(m, p, ri, u, psos->state[PIPE_STROKE], si, s_end - si, srgb);
                 si = s_end;
             }
         }
         if (bands->icons.count[b] > 0u) {
-            draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, bands->icons.start[b], bands->icons.count[b], u);
+            draw_icons_range(m, psos->state[PIPE_ICON], pass_enc(p, false), ri, bands->icons.start[b], bands->icons.count[b], u);
         }
         if (bands->glyphs.count[b] > 0u) {
-            draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, bands->glyphs.start[b], bands->glyphs.count[b], u);
+            draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], pass_enc(p, false), ri, bands->glyphs.start[b], bands->glyphs.count[b], u);
         }
     }
-}
-
-// Bind the active render-target pixel dimensions for frag_pt, since live CAMetalLayer
-// drawableSize can differ by 1-2 px from round(viewport_pt * scale) under sync_metal_scale.
-static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex) {
-    float px[2] = { (float)(tex ? tex.width : 1u), (float)(tex ? tex.height : 1u) };
-    [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
 }
 
 static bool encode_frame_passes(
@@ -5748,32 +7045,24 @@ static bool encode_frame_passes(
         pthread_mutex_unlock(&m->pso_mu);
     }
 
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = target_tex;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-    // Clear to alpha=0 so macOS NSVisualEffectView vibrancy shines through sidebar!
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-
-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-    if (!enc) return false;
-    bind_target_px(enc, target_tex);
-
+    LayerPass base = { .cb = cb, .tex = target_tex };
+    pass_open(&base, false, MTLLoadActionClear);
     draw_layer(
-        m, enc, ri, &u, &psos, &mats,
+        m, &base, ri, &u, &psos, &mats,
         0u, f->base_q_end,
         0u, f->base_t_count,
         0u, f->base_i_count,
         0u, f->base_s_count,
         0u, f->base_ic_count,
         0u, f->base_g_count,
-        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands
+        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands,
+        f->base_liq_n, f->base_srgb_s
     );
     if (frost && ensure_blur_textures(m)) {
         // Close the base pass, blur it at half-point resolution (three spacings, both directions),
         // then reopen the target and lay the blur inside each frosted quad before the overlay draws.
-        [enc endEncoding];
-        enc = nil;
+        // Liquid-glass quads blur for themselves as the overlay reaches them.
+        pass_end(&base);
         float sx = 1.0f / (float)m->blur_w;
         float sy = 1.0f / (float)m->blur_h;
         bool blurred = encode_blur_pass(psos.state[PIPE_BLUR], cb, target_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
@@ -5782,13 +7071,7 @@ static bool encode_frame_passes(
             && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 3.2f * sy)
             && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 6.0f * sx, 0.0f)
             && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 6.0f * sy);
-        MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
-        op.colorAttachments[0].texture = target_tex;
-        op.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        op.colorAttachments[0].storeAction = MTLStoreActionStore;
-        enc = [cb renderCommandEncoderWithDescriptor:op];
-        if (!enc) return false;
-        bind_target_px(enc, target_tex);
+        id<MTLRenderCommandEncoder> enc = pass_enc(&base, false);
         if (blurred && m->slots[ri].quads.buffer && m->slots[ri].clips.buffer) {
             [enc setRenderPipelineState:psos.state[PIPE_FROST]];
             [enc setFragmentTexture:m->blur_tex_b atIndex:0];
@@ -5803,31 +7086,29 @@ static bool encode_frame_passes(
             }
         }
     }
+    LayerPass above = { .cb = cb, .tex = overlay_tex };
+    LayerPass *over = split_overlay ? &above : &base;
     if (split_overlay) {
-        [enc endEncoding];
-        enc = nil;
-        MTLRenderPassDescriptor *orpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        orpd.colorAttachments[0].texture = overlay_tex;
-        orpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-        orpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        orpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-        enc = [cb renderCommandEncoderWithDescriptor:orpd];
-        if (!enc) return false;
-        bind_target_px(enc, overlay_tex);
+        pass_end(&base);
+        pass_open(&above, false, MTLLoadActionClear);
     }
     if (!skip_overlay) {
+        // A split overlay is a layer of its own with nothing under it to refract, so its glass quads
+        // draw plain.
         draw_layer(
-            m, enc, ri, &u, &psos, &mats,
+            m, over, ri, &u, &psos, &mats,
             f->ov_q_start, f->ov_q_count,
             f->base_t_count, f->ov_t_count,
             f->base_i_count, f->ov_i_count,
             f->ov_s_start, f->ov_s_count,
             f->ov_ic_start, f->ov_ic_count,
             f->ov_g_start, f->ov_g_count,
-            f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands
+            f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands,
+            split_overlay ? 0u : f->ov_liq_n, f->ov_srgb_s
         );
     }
-    [enc endEncoding];
+    pass_end(over);
+    if (base.failed || above.failed) return false;
 
     pthread_mutex_lock(&m->post_pass_mu);
     if (post_pass_on && m->post_pass_fn && target_tex) {
@@ -6174,7 +7455,6 @@ uint64_t ui_metal_render_frame(
                 if (m->atlas_tex) m->atlas_needs_clear = true;
                 if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
                 clear_font_ids(m);
-                txb_frame_cache_clear(m);
                 m->glyph_blit_n = 0;
                 m->glyph_stage_used = 0;
                 for (uint32_t i = 0; i < m->large_glyph_count; i++) m->large_glyph_tex[i] = nil;
@@ -6285,6 +7565,9 @@ uint64_t ui_metal_render_frame(
         uint32_t ov_q_start = base_q_end;
         qn = ov_q_start + ov_q_count;
 
+        uint32_t base_liq_n = count_liquid_quads(qdst, base_q_end);
+        uint32_t ov_liq_n = count_liquid_quads(qdst + ov_q_start, ov_q_count);
+
         // Overlay quads flagged QUAD_FROST frost what the base layer drew under them (border.w the opacity).
         FrostUniforms frost[MAX_FROSTED];
         uint32_t frost_quad[MAX_FROSTED];
@@ -6292,7 +7575,7 @@ uint64_t ui_metal_render_frame(
         for (uint32_t i = ov_q_start; i < ov_q_start + ov_q_count && frost_n < MAX_FROSTED; i++) {
             const QuadInst *q = &qdst[i];
             float fa = (float)q->border[3];
-            if ((q->flags & QUAD_FROST) == 0u || q->kind == 1u || (q->kind == 0u && (float)q->fill[3] >= 0.996f) || !(fa > 0.004f) || !(q->rect[2] >= 1.0f) || !(q->rect[3] >= 1.0f)) continue;
+            if ((q->flags & QUAD_FROST) == 0u || (q->flags & QUAD_LIQUID_GLASS) != 0u || q->kind == 1u || (q->kind == 0u && (float)q->fill[3] >= 0.996f) || !(fa > 0.004f) || !(q->rect[2] >= 1.0f) || !(q->rect[3] >= 1.0f)) continue;
             frost_quad[frost_n] = i;
             frost[frost_n++] = (FrostUniforms){
                 .rect = { q->rect[0], q->rect[1], q->rect[2], q->rect[3] },
@@ -6304,12 +7587,6 @@ uint64_t ui_metal_render_frame(
                 .pad = { 0.0f, 0.0f },
             };
         }
-        // The blur or a custom post-pass may read the drawable back, so ensure a shader may read it. A
-        // hook set after this check waits for the next frame, whose drawable is readable.
-        pthread_mutex_lock(&m->post_pass_mu);
-        bool post_pass_on = m->post_pass_fn != NULL;
-        pthread_mutex_unlock(&m->post_pass_mu);
-        if (((frost_n > 0 && !m->overlay_layer) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
 
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
         // clips shaped below for IconRuns and TextRuns follow them, so neither overwrites the other.
@@ -6334,14 +7611,13 @@ uint64_t ui_metal_render_frame(
         // paint_live emits base strokes before overlay strokes, each naming one of the frame's
         // clips; when all strokes sit in band 0, copy in one memcpy, otherwise partition by band.
         uint32_t base_s_count = 0u, base_s_max_band = 0u, ov_s_start = 0u, ov_s_count = 0u, ov_s_max_band = 0u;
+        bool base_srgb_s = false, ov_srgb_s = false;
         uint32_t base_s_mask[UI_BAND_MASK_WORDS] = { 0 };
         uint32_t ov_s_mask[UI_BAND_MASK_WORDS] = { 0 };
         if (sn > 0u) {
-            bool unbanded = true;
-            for (uint32_t i = 0u; i < sn; i++) {
-                if ((strokes[i].meta[2] & UI_STROKE_BAND_MASK) != 0u) { unbanded = false; break; }
-            }
-            if (unbanded && strokes_direct(strokes, sn, stroke_count, slot->strokes.capacity, fb_cn, &base_s_count)) {
+            uint32_t bits = 0u;
+            for (uint32_t i = 0u; i < sn; i++) bits |= strokes[i].meta[2];
+            if ((bits & UI_STROKE_BAND_MASK) == 0u && strokes_direct(strokes, sn, stroke_count, slot->strokes.capacity, fb_cn, &base_s_count)) {
                 memcpy(sdst, strokes, (size_t)sn * sizeof(StrokeInst));
                 ov_s_start = base_s_count;
                 ov_s_count = sn - base_s_count;
@@ -6353,6 +7629,23 @@ uint64_t ui_metal_render_frame(
                                             &ov_s_count, &ov_s_max_band, ov_s_mask);
                 ov_s_start = base_s_count;
             }
+            if ((bits & STROKE_SRGB_BIT) != 0u) {
+                for (uint32_t i = 0u; i < base_s_count && !base_srgb_s; i++) base_srgb_s = stroke_is_srgb(&sdst[i]);
+                for (uint32_t i = 0u; i < ov_s_count && !ov_srgb_s; i++) ov_srgb_s = stroke_is_srgb(&sdst[ov_s_start + i]);
+            }
+        }
+
+        // Glass, frost and a custom post-pass read the target back, and STROKE_SRGB strokes draw through
+        // a second view of it: a framebufferOnly drawable allows neither. A hook set after this check
+        // waits for the next frame, whose drawable is readable.
+        pthread_mutex_lock(&m->post_pass_mu);
+        bool post_pass_on = m->post_pass_fn != NULL;
+        pthread_mutex_unlock(&m->post_pass_mu);
+        if (!use_offscreen) {
+            bool base_open = post_pass_on || base_liq_n > 0u || base_srgb_s;
+            bool ov_open = frost_n > 0u || ov_liq_n > 0u || ov_srgb_s;
+            if ((base_open || (ov_open && !m->overlay_layer)) && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
+            if (ov_srgb_s && m->overlay_layer.framebufferOnly) m->overlay_layer.framebufferOnly = NO;
         }
 
         // Pre-scan icons and text runs for band occupancy per layer so unbanded frames keep the
@@ -6485,6 +7778,9 @@ uint64_t ui_metal_render_frame(
             t_tr_p = t;
         }
 
+        os_unfair_lock_lock(&m->wrap_mu);
+        m->wrap_epoch++;
+        os_unfair_lock_unlock(&m->wrap_mu);
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
@@ -6695,6 +7991,8 @@ uint64_t ui_metal_render_frame(
             .base_s_count = base_s_count,
             .ov_s_start = ov_s_start,
             .ov_s_count = ov_s_count,
+            .base_srgb_s = base_srgb_s,
+            .ov_srgb_s = ov_srgb_s,
             .base_ic_count = base_ic_count,
             .ov_ic_start = ov_ic_start,
             .ov_ic_count = ov_ic_count,
@@ -6703,6 +8001,8 @@ uint64_t ui_metal_render_frame(
             .ov_g_count = ov_g_count,
             .has_mono_glyphs = has_mono_glyphs,
             .has_color_glyphs = has_color_glyphs,
+            .base_liq_n = base_liq_n,
+            .ov_liq_n = ov_liq_n,
             .frost_n = frost_n,
             .uniforms = u,
         };
@@ -6751,7 +8051,8 @@ uint64_t ui_metal_render_frame(
         } else {
             release_idle_buffer(&m->glyph_stage[ri], slot_idle);
         }
-        if (frost_n > 0u && !overlay_tex && !skip_overlay_on_base && !target_tex.framebufferOnly) {
+        bool ov_blurs = (frost_n > 0u || ov_liq_n > 0u) && !overlay_tex && !skip_overlay_on_base;
+        if ((base_liq_n > 0u || ov_blurs) && !target_tex.framebufferOnly) {
             m->blur_idle_frames = 0u;
         } else if (m->blur_tex_a || m->blur_tex_b) {
             if (m->blur_idle_frames < IDLE_RELEASE_FRAMES) {
@@ -6759,6 +8060,7 @@ uint64_t ui_metal_render_frame(
             } else {
                 m->blur_tex_a = nil;
                 m->blur_tex_b = nil;
+                m->sharp_copy_tex = nil;
                 m->blur_w = 0u;
                 m->blur_h = 0u;
             }
@@ -6880,7 +8182,7 @@ uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
 // Let ImageIO choose its usual filters for images and shaded surfaces.
 static bool flat_ui_frame(const UiMetal *m) {
     const UiLastFrame *f = &m->last_frame;
-    if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n) return false;
+    if (!f->valid || f->base_i_count || f->ov_i_count || f->base_ic_count || f->ov_ic_count || f->has_color_glyphs || f->frost_n || f->base_liq_n || f->ov_liq_n) return false;
     const QuadInst *quads = m->slots[f->ri].quads.items;
     for (uint32_t i = 0; i < f->base_q_end + f->ov_q_count; i++) {
         if (quads[i].kind != 0 || quads[i].shadow[3] > 0) return false;
@@ -7171,6 +8473,11 @@ void ui_metal_destroy(UiMetal *m) {
     m->materials.cached_valid = false;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
+    m->sharp_copy_tex = nil;
+    m->liquid_glass_pso = nil;
+    m->lg_blur_h_pso = nil;
+    m->lg_blur_v_pso = nil;
+    m->srgb_stroke_pso = nil;
     for (uint32_t i = 0; i < UI_MAX_EXTERNAL; i++) m->externals[i] = nil;
     m->overlay_layer = nil;
     m->overlay_dirty = false;
@@ -7183,7 +8490,8 @@ void ui_metal_destroy(UiMetal *m) {
     m->glyph_fallback_tex = nil;
     free(m->glyph_blits);
     m->glyph_blits = NULL;
-    txb_frame_cache_clear(m);
+    wrap_cache_clear(m);
+    if (m->wrap_words) CFRelease(m->wrap_words);
     if (m->txb_raster_ctx) {
         CGContextRelease(m->txb_raster_ctx);
         m->txb_raster_ctx = NULL;

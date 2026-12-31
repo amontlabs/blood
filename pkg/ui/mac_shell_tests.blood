@@ -2456,3 +2456,29 @@ test "ui.system_dark reports the macOS appearance without a window, and nothing 
         if dark { assert theme is .Some(.Dark) } else { assert theme is .Some(.Light) }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn embed_webview_nav_allocates_nothing(sh: ui.Window, op: u8) -> bool needs { ui.WindowHost } {
+    sh.embed_webview_nav(1u64, op)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn embed_webview_close_allocates_nothing(sh: ui.Window, id: u64) needs { ui.WindowHost } {
+    sh.embed_webview_close(id)
+}
+
+priv fn assert_no_embed_webview(sh: ui.Window) needs { ui.WindowHost } {
+    assert !sh.embed_webview_sync(1u64, "https://example.com", 0.0, 0.0, 160.0, 90.0, true)
+    assert !embed_webview_nav_allocates_nothing(sh, ui.WEBVIEW_NAV_RELOAD)
+    assert sh.embed_webview_url(1u64) == ""
+    embed_webview_close_allocates_nothing(sh, 0u64)
+}
+
+test "Window.embed_webview_* fail closed on closed and headless windows" {
+    provide { ui.WindowHost } {
+        assert_no_embed_webview(ui.Window.headless(ui.tokens.Theme.Dark))
+        let headless = ui.Window.open(200.0, 120.0, "webview", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        defer headless.close()
+        assert_no_embed_webview(headless)
+    }
+}

@@ -240,6 +240,12 @@ pub struct ClientConfig {
     pub ca_file: Option<str> = .None,
     pub verify: VerifyMode = .VerifyPeer,
     pub transport: TransportConfig = TransportConfig {},
+    /// Also offers the hybrid Ed448 + ML-DSA-44 signature scheme (private-use code point `0xfe48`) and
+    /// accepts server certificates with hybrid keys.
+    ///
+    /// Hybrid certificates are usually self-signed, so pair this with `.InsecureSkipVerify` and pin
+    /// `peer_spki_der` after connecting.
+    pub hybrid_sigalg: bool = false,
 }
 
 /// Default maximum concurrent handshaking and established peers accepted by `Server`.
@@ -255,6 +261,9 @@ pub struct ServerConfig {
     ///
     /// Defaults to `DEFAULT_MAX_CONNECTIONS` (`1024`). Must be at least `1` when passed to `Server.bind`.
     pub max_connections: u64 = DEFAULT_MAX_CONNECTIONS,
+    /// Accepts a hybrid Ed448 + ML-DSA-44 certificate and seed key in `cert_pem` and `key_pem`, and
+    /// signs handshakes with scheme `0xfe48`. Clients that do not offer the scheme are refused.
+    pub hybrid_sigalg: bool = false,
 }
 
 /// Details of a QUIC `CONNECTION_CLOSE` (transport or application layer).

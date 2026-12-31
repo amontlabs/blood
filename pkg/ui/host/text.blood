@@ -66,9 +66,21 @@ priv fn txa_host_reply(got: u64, slots: [f32]) -> Option<ui.FontMetrics> {
 pub service HostTextProbe {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32
     fn metrics(handle: u64, size_pt: f32, face: u8) -> Option<ui.FontMetrics>
+    /// The lines the host draws `text` on, as `ui.WindowHost.wrap_text` gives them: zero when it
+    /// leaves breaking to Blood.
+    fn wrap(
+        _handle: u64,
+        _text: [u8],
+        _size_pt: f32,
+        _face: u8,
+        _width: f32,
+        _limit: u64,
+        mut _lines: [ui.engine.WrappedSpan],
+        mut _widest: [f32],
+    ) -> u64 { 0u64 }
 }
 
-/// Live `HostTextProbe` backed by `ui.WindowHost.measure_text` and `ui.WindowHost.font_metrics`.
+/// Live `HostTextProbe` backed by `ui.WindowHost.measure_text`, `font_metrics` and `wrap_text`.
 pub layer HostTextProbe.Live: HostTextProbe needs { ui.WindowHost } {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u8) -> f32 {
         measure_host_text(handle, text, size_pt, face)
@@ -77,6 +89,18 @@ pub layer HostTextProbe.Live: HostTextProbe needs { ui.WindowHost } {
         let slots: [f32; 4] = [0.0; 4]
         let got = ui.WindowHost.font_metrics(handle, size_pt, face.to_u64(), mut slots)
         txa_host_reply(got, slots)
+    }
+    fn wrap(
+        handle: u64,
+        text: [u8],
+        size_pt: f32,
+        face: u8,
+        width: f32,
+        limit: u64,
+        mut lines: [ui.engine.WrappedSpan],
+        mut widest: [f32],
+    ) -> u64 {
+        ui.WindowHost.wrap_text(handle, text, size_pt, face.to_u64(), width, limit, mut lines, mut widest)
     }
 }
 
@@ -519,8 +543,9 @@ priv fn fit_word_line_bounded(
     (cur, acc_w)
 }
 
-/// Zero-allocation pull cursor yielding wrapped `(line_lo, line_hi, width)` spans over `bytes`,
-/// shared by `HostText.wrap` (measurement) and `expand_single_line_runs_with` (emission).
+/// Zero-allocation pull cursor yielding wrapped `(line_lo, line_hi, width)` spans over `bytes`, for
+/// hosts that leave breaking to Blood: shared by `HostText.wrap` (measurement), `host_wrap_lines_probe`
+/// (selection and export) and `expand_single_line_runs_with` (emission).
 priv struct WrapCursor {
     priv hi: u64
     priv pos: u64
@@ -733,7 +758,18 @@ pub fn HostText.line(t: ui.engine.HostText, font: ui.Font, bytes: Vec<u8>, at: u
     }
 }
 
-/// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `HostTextProbe`.
+/// `lines` of `w`-wide wrapped text. Hosts draw a run on more than one line only when it is taller
+/// than `RUN_WRAP_HEIGHT_RATIO`: two lines of a font with little height between them get that much.
+@budget(max_heap_allocs: 0)
+priv fn wrapped_ink(resolved: TxaMetrics, mc: MeasureCtx, w: f32, lines: u64) -> ui.engine.GlyphMetrics {
+    let ink = txa_ink(resolved, mc.sc, w, lines)
+    let drawn_pt = ui.engine.size_pt_to_milli(mc.size_pt).to_f32() / 16.0
+    let least = drawn_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO + 0.01
+    if lines > 1u64 && ink.h < least { ui.engine.GlyphMetrics { h: least, ..ink } } else { ink }
+}
+
+/// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `HostTextProbe`: on
+/// the lines the host draws, or on those of `WrapCursor` when it leaves breaking to Blood.
 @budget(max_heap_allocs: 0)
 pub fn HostText.wrap_with(t: ui.engine.HostText, font: ui.Font, bytes: [u8], at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics needs { ui.engine.HostTextProbe } {
     let mc = MeasureCtx { t, size_pt: font.effective_pt(), sc: font.effective_scale(), face: font.face }
@@ -742,6 +778,12 @@ pub fn HostText.wrap_with(t: ui.engine.HostText, font: ui.Font, bytes: [u8], at:
     let lo = if at.to_u64() <= n { at.to_u64() } else { n }
     let raw_hi = lo + len.to_u64()
     let hi = if raw_hi <= n { raw_hi } else { n }
+    if t.handle != 0u64 {
+        let unread: [ui.engine.WrappedSpan; 0] = []
+        let needs: [f32; 1] = [0.0]
+        let host_lines = HostTextProbe.wrap(t.handle, bytes[lo..hi], mc.size_pt, mc.face, width, 0u64, mut unread, mut needs)
+        if host_lines > 0u64 { return wrapped_ink(resolved, mc, needs[0u64], host_lines) }
+    }
     let cache = span_cache_new()
     let cur = wrap_cursor_new(mc, bytes, lo, hi, ui.nonneg_f32(width), mut cache)
     let widest: f32 = 0.0
@@ -750,7 +792,7 @@ pub fn HostText.wrap_with(t: ui.engine.HostText, font: ui.Font, bytes: [u8], at:
         if line.2 > widest { widest = line.2 }
         lines = lines + 1u64
     }
-    txa_ink(resolved, mc.sc, widest, lines)
+    wrapped_ink(resolved, mc, widest, lines)
 }
 
 /// Measures `len` bytes of `bytes` from `at` in `font`, wrapped to `width`, via `WindowHost`.
@@ -776,6 +818,18 @@ pub const TEXT_CUT_SLACK_PT: f32 = 0.05
 priv const ELLIPSIS_UTF8: [u8; 3] = [0xE2u8, 0x80u8, 0xA6u8]
 /// Fixed stack buffer size used by `measure_joined` for zero-alloc `HostText` spans <= 1024 bytes.
 priv const JOINED_STACK_BYTES: u64 = 1024u64
+
+/// How many of `bytes` come before the white space at their end.
+@budget(max_heap_allocs: 0)
+fn trimmed_len(bytes: [u8]) -> u64 {
+    let n = bytes.len
+    while n > 0u64 {
+        let at = snap_utf8_scalar_down(bytes, 0u64, n - 1u64)
+        if !std.text.is_whitespace(std.text.Char(txa_decode(bytes, at, n).0)) { break }
+        n = at
+    }
+    n
+}
 
 /// Scans `span` for embedded line breaks (`CR`, `LF`, `CRLF`, `U+0085`, `U+2028`, `U+2029`).
 /// Returns `(has_break, first_break_start, last_break_end)` where `first_break_start` is the
@@ -1602,8 +1656,8 @@ priv fn ensure_expanded_prefix(
 /// Expands wrapped `TextRun`s (matching `text_run_is_wrapped`) and single-line runs wider than
 /// `max_run_dp` logical points (or longer than `MAX_MEASURE_SINGLE_STR` bytes) into contiguous
 /// single-line runs in `out`, capped at `max_runs`, sharing `HostText.wrap`'s exact cursor and
-/// UAX #29 cluster boundaries. Returns `false` when no run required expansion so callers can
-/// submit `runs` directly without copying.
+/// UAX #29 cluster boundaries. A host that breaks text itself keeps its wrapped runs whole. Returns
+/// `false` when no run required expansion so callers can submit `runs` directly without copying.
 pub fn expand_single_line_runs_with(
     t: ui.engine.HostText,
     runs: [ui.engine.TextRun],
@@ -1665,6 +1719,13 @@ pub fn expand_frame_runs_with(
         let r_hi = r_lo + r_len
         let cache = span_cache_new()
         if ui.engine.text_run_is_wrapped(tr.align, size_pt, rh0) {
+            let unread: [ui.engine.WrappedSpan; 0] = []
+            let unasked: [f32; 0] = []
+            if t.handle != 0u64 && HostTextProbe.wrap(t.handle, bytes[r_lo..r_hi], size_pt, tr.face, rw0, 1u64, mut unread, mut unasked) > 0u64 {
+                // It draws the run on the very lines that layout measured.
+                if expanded { out.push(tr) }
+                continue
+            }
             ensure_expanded_prefix(runs, i, max_runs, mut expanded, mut out)
             if out.len() >= max_runs { break }
             let clip = resolve_run_clip_bounds(tr, clips, sx, sy)
@@ -1776,9 +1837,9 @@ service HostTextOps {
     fn cache_token() -> u64
 }
 
-/// Internal to `pkg/ui`: collects wrapped line byte spans using `WrapCursor` so `selectable_text`
-/// shares bit-for-bit identical line breaks and `line_h` with `HostText.wrap` and `expand_frame_runs_with`.
-/// Stops early once `max_lines` (when non-zero) visible lines have been collected.
+/// Internal to `pkg/ui`: collects the lines `HostText.wrap` measures at `width`, which are the ones
+/// drawn, so `selectable_text` and the scene exporter see the same breaks. Returns their height.
+/// Stops early once `max_lines` (when non-zero) lines have been collected.
 priv fn host_wrap_lines_probe(
     t: ui.engine.HostText,
     font: ui.Font,
@@ -1798,6 +1859,16 @@ priv fn host_wrap_lines_probe(
     let raw_hi = lo + len.to_u64()
     let hi = if raw_hi <= n { raw_hi } else { n }
     let avail = (hi - lo).to_u32()
+    if t.handle != 0u64 {
+        let text = bytes[lo..hi]
+        let unread: [f32; 0] = []
+        let host_lines = HostTextProbe.wrap(t.handle, text, mc.size_pt, mc.face, width, max_lines, mut out.view_of_mut(), mut unread)
+        if host_lines > 0u64 {
+            for _k in 0u64..host_lines { out.push(ui.engine.WrappedSpan { byte_lo: 0u32, trim_hi: 0u32, byte_hi: 0u32, width: 0.0 }) }
+            let _ = HostTextProbe.wrap(t.handle, text, mc.size_pt, mc.face, width, max_lines, mut out.view_of_mut(), mut unread)
+            return lh
+        }
+    }
     let cache = span_cache_new()
     let cur = wrap_cursor_new(mc, bytes, lo, hi, ui.nonneg_f32(width), mut cache)
     let space_w = cur.space_w
@@ -1925,8 +1996,8 @@ fn text_empty<T: ui.engine.TextSystem>(t: T, font: ui.Font) -> ui.engine.GlyphMe
     HostTextOps.empty(font) ?? ui.engine.TextSystem.empty(t, font)
 }
 
-/// Internal to `pkg/ui`: dispatches wrapped line collection to `LiveHostText`'s `WrapCursor`
-/// (returning `.Some(line_h)`), or `.None` under `NoHostText` so `select.blood` uses `TextSystem`.
+/// Internal to `pkg/ui`: dispatches wrapped line collection to `LiveHostText` (returning
+/// `.Some(line_h)`), or `.None` under `NoHostText` so `select.blood` uses `TextSystem`.
 fn text_wrap_lines(
     font: ui.Font,
     bytes: Vec<u8>,

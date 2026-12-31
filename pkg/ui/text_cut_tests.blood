@@ -787,6 +787,45 @@ test "TEXT_CUT_SLACK_PT prevents Fixed(measured + pad) fractional exact-fit labe
     }
 }
 
+/// Labels of ten letters and six spaces, 7 points each: next to their name, how wide and high they
+/// are, and the text of the run they are drawn with.
+priv const LOOSE_ENDS: [(str, ui.Sizing, ui.Sizing, str); 6] = [
+    ("letters fit", .Fixed(80.0), .Fixed(16.0), "abcdefghij"),
+    ("letters just fit", .Fixed(70.0), .Fixed(16.0), "abcdefghij"),
+    ("not even letters fit", .Fixed(40.0), .Fixed(16.0), "abcdefghij"),
+    ("all fits", .Fixed(112.0), .Fixed(16.0), "abcdefghij      "),
+    ("all fits but for a rounding", .Fixed(111.5), .Fixed(16.0), "abcdefghij      "),
+    // Without a host, spaces wrap to lines of their own.
+    ("all wraps", .Fixed(40.0), .Hug, "abcdefghij      "),
+]
+
+priv fn draw_loose_ends(_s: u64, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for (key, w, h, _) in LOOSE_ENDS { v.text_box(key, "abcdefghij      ", w, h, ui.StyleId.none()) }
+        // Text that never wraps, and the label of a button.
+        v.text_box("capped", "abcdefghij      ", .Fixed(80.0), .Hug, v.style(ui.Style { text_trim: .Cap }))
+        v.button_box("button", "abcdefghij      ", .Fixed(80.0), .Hug, v.style(ui.Style { pad: ui.Insets.all(2.0) }), Msg.Noop)
+        v.text_box("spaces", "      ", .Fixed(30.0), .Fixed(16.0), ui.StyleId.none())
+    }
+}
+
+test "white space at the end of a line is left out of its run where it has no room, and costs no ellipsis" {
+    let w = ui.Scene.open<Msg>(32u64, 200.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_loose_ends)
+    let runs = sh.core.fb.runs
+    // The label of nothing but spaces has nothing left to draw.
+    assert runs.len() == LOOSE_ENDS.len() + 2u64
+    for i in 0u64..runs.len() {
+        let want = if i < LOOSE_ENDS.len() { LOOSE_ENDS[i].3 } else { "abcdefghij" }
+        assert run_text_of(sh.core.fb, w.slab.v.decl, runs[i]) == want
+    }
+    for cut in w.slab.shown.text_cuts { assert !cut.span.ellipsis && cut.span.suffix_len == 0u32 }
+    // Assistive technology still reads all of it.
+    assert w.a11y.speak(ui.key("root").child("letters fit")) == "abcdefghij      , text"
+}
+
 priv struct LargeParaApp { para: str, badge: str }
 
 priv fn large_para_draw(s: LargeParaApp, mut v: ui.View<Msg>) {

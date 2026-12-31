@@ -616,6 +616,11 @@ void ui_metal_resize(UiMetal *m, uint32_t w, uint32_t h, float scale) { (void)m;
 float ui_metal_measure_text(UiMetal *m, const uint8_t *p, uint64_t n, float pt, uint32_t w, const uint8_t *f, uint64_t fl) {
     (void)m; (void)p; (void)n; (void)pt; (void)w; (void)f; (void)fl; return 0.0f;
 }
+uint64_t ui_metal_wrap_text(UiMetal *m, const uint8_t *p, uint64_t n, float pt, uint64_t face, float w,
+    uint64_t limit, WrappedSpan *lines, uint64_t cap, float *widest, uint64_t wcap) {
+    (void)m; (void)p; (void)n; (void)pt; (void)face; (void)w; (void)limit;
+    (void)lines; (void)cap; (void)widest; (void)wcap; return 0;
+}
 bool ui_metal_font_metrics(UiMetal *m, float pt, uint32_t face, float out[4]) {
     (void)m; (void)pt; (void)face; memset(out, 0, 16); return true;
 }

@@ -288,11 +288,12 @@ priv fn has_visible_shadow(st: ui.Style, alpha: f32) -> bool {
 }
 
 /// True when a surface needs a separate clear-fill rect to cast its drop shadow: gradient and glass
-/// quads use the `shadow` lanes of `QuadInst` for their own direction and rim parameters.
+/// quads use the `shadow` lanes of `QuadInst` for their own direction and rim parameters. Liquid
+/// glass keeps its shadow in those lanes, as a second one would show through the panel.
 @inline
 @budget(max_heap_allocs: 0)
 priv fn has_backing_shadow(st: ui.Style, alpha: f32) -> bool {
-    !st.vibrancy && (st.gradient is .Some(_) || is_glass_style(st)) && has_visible_shadow(st, alpha)
+    !st.vibrancy && (st.gradient is .Some(_) || is_glass_style(st)) && !is_liquid_style(st) && has_visible_shadow(st, alpha)
 }
 
 /// Size to the upper bounds before clipping. Scrolling more of the same
@@ -876,6 +877,30 @@ pub fn is_glass_style(st: ui.Style) -> bool {
     !(st.glass is .Flat) || st.glass_rim is .Some(_)
 }
 
+/// True when `st` paints as liquid glass; a vibrancy hole or a gradient replaces the glass.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn is_liquid_style(st: ui.Style) -> bool {
+    !st.vibrancy && st.gradient is .None && (st.glass is ui.Glass.LiquidDark | ui.Glass.LiquidLight)
+}
+
+/// The blur strength of liquid glass that sets no `Style.frost` of its own.
+priv const LIQUID_FROST: f32 = 0.5
+
+/// How strongly `st`, on a node of opacity `alpha`, blurs what lies under it; `0.0` leaves it sharp.
+/// Liquid glass blurs on both layers, any other surface only on the overlay, over the base layer.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn backdrop_frost(st: ui.Style, alpha: f32) -> f32 {
+    if is_liquid_style(st) {
+        (if st.frost > 0.0 { st.frost } else { LIQUID_FROST }) * alpha
+    } else if st.overlay {
+        st.frost * alpha
+    } else {
+        0.0
+    }
+}
+
 @derive(Copy, Eq)
 pub enum FocusRing { Off, On }
 
@@ -925,7 +950,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
     if !touches_clip(at, clip, quad_reach(shown.style[i], focus)) { return false }
     let clear = ui.Color.clear()
     let overlay = shown.style[i].overlay
-    let frost: f32 = if overlay { shown.style[i].frost * alpha } else { 0.0 }
+    let frost = backdrop_frost(shown.style[i], alpha)
     let is_glass = is_glass_style(shown.style[i])
     let vibrancy = shown.style[i].vibrancy
     let border_w = ui.nonneg_f32(shown.style[i].border_w)
@@ -992,8 +1017,10 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             .Some(bc) => bc
             .None => if border_w > 0.0 { theme_palette(theme).border } else { clear }
         }
-        let q = if !is_glass {
-            ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, border_w, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
+        let is_liquid = is_liquid_style(shown.style[i])
+        let q = if !is_glass || is_liquid {
+            let rect_q = ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, border_w, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
+            if is_liquid { ui.engine.liquid_glass(rect_q, shown.style[i].glass is ui.Glass.LiquidDark, alpha) } else { rect_q }
         } else {
             let kind: u32 = if shown.style[i].glass is ui.Glass.Pill { ui.engine.QUAD_GLASS_PILL } else { ui.engine.QUAD_GLASS }
             let rim_ink = if state_border is .Some(_) || border_w > 0.0 { b_col } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) }
@@ -1004,11 +1031,8 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
             ui.engine.glass_quad(at, clip, kind, flags, eff_radius, fill, rim_ink, rim, alpha)
         }
         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
-        if frost > 0.0 {
-            fb.quads.push(apply_quad_clip(ui.engine.frosted(q2, frost), clip, clip_r, mut fb))
-        } else {
-            fb.quads.push(apply_quad_clip(q2, clip, clip_r, mut fb))
-        }
+        let q3 = if frost > 0.0 { ui.engine.frosted(q2, frost) } else { q2 }
+        fb.quads.push(apply_quad_clip(q3, clip, clip_r, mut fb))
     }
     true
 }
